@@ -709,7 +709,8 @@ gp_gather_own_qual(Relation rel)
 	StringInfoData keys;
 	int			i;
 
-	if (!gp_policy_get(rel->rd_id, &policy) || policy.replicated ||
+	if (gp_read_unowned ||
+		!gp_policy_get(rel->rd_id, &policy) || policy.replicated ||
 		policy.kind != GP_POLICY_HASH || policy.nbuckets <= 0 ||
 		policy.map == NULL || policy.keys == NULL)
 		return NULL;

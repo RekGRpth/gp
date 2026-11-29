@@ -74,6 +74,7 @@ extern int	gp_segment_id;
 extern int	gp_row_segment;
 /* Analyze the tables the cluster has changed past the threshold */
 extern bool gp_autoanalyze;
+extern bool gp_read_unowned;
 /* The coordinator inserts the rows of its own share of a table itself */
 extern bool gp_local_routing;
 extern char *gp_database;

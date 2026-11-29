@@ -417,7 +417,8 @@ group rides in the remote SQL as an array, and a row answers when
 `gp.row_owned()` names the segment that runs the read — the gathered
 reads and the slices alike — so the rows that a broken move left on a
 foreign segment keep out of the answers while they sit there, and a
-keyed read answers the row of the owner once.
+keyed read answers the row of the owner once.  The setting
+`gp.read_unowned` turns the ownership off, for maintenance only.
 The conditions of the query and the projection run on the coordinator, so the
 result is always correct, if not always cheap: all rows of the table come,
 none is chosen on the segments, and the planner does not yet know how many
