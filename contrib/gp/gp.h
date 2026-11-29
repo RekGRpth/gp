@@ -175,6 +175,7 @@ extern void gp_autoanalyze_check(void);
 /* move.c */
 extern void gp_gate_bucket_shared(int colocation_id, int bucket);
 extern void gp_gate_group_shared(int colocation_id);
+extern void gp_gate_group_exclusive(int colocation_id);
 extern void gp_gate_move(int colocation_id, int bucket);
 
 /* motion.c */

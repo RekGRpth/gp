@@ -169,6 +169,16 @@ REVOKE ALL ON FUNCTION gp.move_bucket(regclass, int, int) FROM PUBLIC;
 -- coordinator: the copy holds the rows of the coordinator's own share of
 -- every coordinator-share table, and they belong to the coordinator
 -- alone.  Returns the number of the truncated tables.  Superusers only
+-- The sweep of the foreign rows: the rows that a broken move left on
+-- a foreign segment go away from every segment of the cluster, and a
+-- cluster that a crash left behind becomes clean in one call
+CREATE FUNCTION gp.repair_moves()
+RETURNS int8
+AS 'MODULE_PATHNAME', 'gp_repair_moves'
+LANGUAGE C VOLATILE;
+
+REVOKE ALL ON FUNCTION gp.repair_moves() FROM PUBLIC;
+
 CREATE FUNCTION gp.expand_cleanup(segment_id int)
 RETURNS int
 AS 'MODULE_PATHNAME', 'gp_expand_cleanup'
