@@ -948,8 +948,8 @@ by the patch and `contrib/gp`.
    advisory locks of the group: a write of the moving bucket waits,
    a write that runs on the segments holds the whole group, for it may
    touch any bucket of it, and the writes of the other buckets answer
-   under the copy.  The copy goes while the readers answer, and a short
-   window of the switch holds them, so no read doubles a row and no
+   under the copy.  The readers answer the whole move: the reads name
+   the owner of their rows by the map, so no read doubles a row and no
    write loses one; a move that a crash broke in the middle repeats:
    the copy starts clean on the new segment.
 

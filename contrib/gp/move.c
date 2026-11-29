@@ -3,14 +3,14 @@
  * move.c
  *		Moving a bucket of a colocation group to another segment
  *
- * A bucket moves in two phases.  The rows of the bucket copy from the
- * old segment of the bucket to the new one while the readers answer:
- * the copy stays uncommitted on the new segment, and every row of the
- * bucket reads from one place, the old one.  Then a short window holds
- * the readers while the copy commits, the bucket's row of the map
- * switches, and the rows go away from the old segment: no read doubles
- * a row.  The copy starts clean on the new segment, so a move that a
- * crash broke in the middle repeats, a bucket never doubling.
+ * A bucket moves in three steps: the rows of the bucket copy from the
+ * old segment of the bucket to the new one, the copy commits, the
+ * bucket's row of the map switches, and the rows go away from the old
+ * segment.  The readers answer the whole move: a read names the owner
+ * of its rows by the map, so the rows of the copy stay out of the
+ * reads until the map names them, and no read doubles a row.  The copy
+ * starts clean on the new segment, so a move that a crash broke in the
+ * middle repeats, a bucket never doubling.
  * The move gates the writes by the advisory locks of the group: a write
  * of the moving bucket waits, the writes of the other buckets answer,
  * and the readers answer too — the map commits in one transaction, so a
@@ -667,20 +667,11 @@ gp_move_bucket(PG_FUNCTION_ARGS)
 		(void) gp_move_exec(from, "COMMIT");
 
 		/*
-		 * The window of the switch: the readers of the tables wait while
-		 * the copy commits on the new segment, the map switches, and the
-		 * rows go away from the old segment -- the three together keep
-		 * every read on one side of the switch, and no read doubles a
-		 * row.  A reader of an open transaction holds the window while
-		 * its transaction lasts
+		 * The copy commits before the map switches: the reads answer by
+		 * the owner the map names, so the rows of the copy keep out of
+		 * them until the switch names the new segment, and the rows of
+		 * the old segment keep out of them after it
 		 */
-		for (int k = 0; k < ntables; k++)
-		{
-			Relation	rel = table_open(tables[k].relid, AccessExclusiveLock);
-
-			table_close(rel, AccessExclusiveLock);
-		}
-
 		if (!gp_move_exec(to, "COMMIT"))
 			ereport(ERROR,
 					errcode(ERRCODE_CONNECTION_FAILURE),
