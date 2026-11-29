@@ -66,16 +66,16 @@ diag "planted: $n1 rows of $b1 on $foreign1, $n2 rows of $b2 on $foreign2";
 seg($foreign1)->safe_psql('postgres', "INSERT INTO t (a, b) VALUES $vals1");
 seg($foreign2)->safe_psql('postgres', "INSERT INTO t (a, b) VALUES $vals2");
 
-# The gathered reads keep the foreign rows out; the reads that replay
-# the query on a segment answer them still
+# The reads keep the foreign rows out: the gathered ones and the ones
+# that replay the query on a segment alike
 my @rows = split(/\n/, run('SELECT a FROM t'));
 is(scalar(@rows), 30,
 	'the gather keeps the foreign rows out of the answer');
-is(run('SELECT count(*) FROM t'), 30 + $n1 + $n2,
-	'the aggregate of a slice answers the foreign rows still');
+is(run('SELECT count(*) FROM t'), 30,
+	'the aggregate of a slice keeps them out too');
 
 # One call sweeps every segment: the rows of every foreign bucket go
-# away, of both tables of the group
+# away from the disks, of both tables of the group
 my $uvals1 = run("SELECT string_agg('(' || a || ',' || d::text || ')', ', ') "
 				 . "FROM u WHERE gp.bucket(1024, a) = $b1");
 my $uvals2 = run("SELECT string_agg('(' || a || ',' || d::text || ')', ', ') "
