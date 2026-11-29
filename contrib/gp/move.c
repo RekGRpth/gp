@@ -43,11 +43,13 @@
 #include "utils/memutils.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/array.h"
 #include "utils/rel.h"
 
 #include "gp.h"
 
 PG_FUNCTION_INFO_V1(gp_move_bucket);
+PG_FUNCTION_INFO_V1(gp_repair_moves);
 
 /* The columns of a table that move, with the text output of every one */
 typedef struct GpMoveTable
@@ -82,6 +84,180 @@ gp_move_exec(PGconn *conn, const char *sql)
 	if (res != NULL)
 		PQclear(res);
 	return ok;
+}
+
+
+/*
+ * The sweep of the foreign rows: every row whose bucket the map names
+ * for another segment goes away from the segment that runs the
+ * delete.  The gathered reads keep such rows out of the answers
+ * already; the sweep takes them off the disk, so the reads that replay
+ * a query on a segment -- the aggregates of a slice -- do not answer
+ * them either, and a cluster that a broken move left behind becomes
+ * clean in one call.  Returns the rows it removed
+ */
+Datum
+gp_repair_moves(PG_FUNCTION_ARGS)
+{
+	GpSegment  *segments = NULL;
+	int			nsegments = 0;
+	int32	   *groupids = NULL;
+	int			ngroups = 0;
+	MemoryContext oldcxt = CurrentMemoryContext;
+	MemoryContext repaircxt = AllocSetContextCreate(TopMemoryContext,
+													"gp repair moves",
+													ALLOCSET_DEFAULT_SIZES);
+	int64		rows = 0;
+
+	if (gp_role != GP_ROLE_COORDINATOR || !IsUnderPostmaster)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("the rows are repaired on the coordinator only"));
+	if (!superuser())
+		ereport(ERROR,
+				errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				errmsg("the rows are repaired for superusers only"));
+
+	/*
+	 * Everything the sweep remembers lives in this context: the
+	 * contexts of the SPI call die with SPI_finish
+	 */
+	MemoryContextSwitchTo(repaircxt);
+	SPI_connect();
+	{
+		int			ntables;
+		TupleDesc	rd;
+		SPITupleTable *tuptable;
+
+		/*
+		 * The ids of the groups go to the context of the repair first,
+		 * for the next query of the SPI replaces the table of answers
+		 */
+		if (SPI_execute("SELECT DISTINCT colocation_id FROM "
+						"gp.distribution_policy WHERE kind = 'hash' "
+						"ORDER BY colocation_id",
+						false, 0) != SPI_OK_SELECT)
+			elog(ERROR, "could not read the colocation groups");
+		ngroups = SPI_processed;
+		groupids = palloc_array(int32, ngroups);
+		for (int g = 0; g < ngroups; g++)
+		{
+			bool		isnull;
+
+			groupids[g] = DatumGetInt32(SPI_getbinval(SPI_tuptable->vals[g],
+													  SPI_tuptable->tupdesc,
+													  1, &isnull));
+		}
+
+		if (SPI_execute("SELECT p.relid, c.nbuckets, c.map, "
+						"p.key_columns "
+						"FROM gp.distribution_policy p "
+						"JOIN gp.colocation_groups c USING (colocation_id) "
+						"WHERE p.kind = 'hash' "
+						"ORDER BY c.colocation_id, p.relid",
+						false, 0) != SPI_OK_SELECT)
+			elog(ERROR, "could not read the distributed tables");
+		ntables = SPI_processed;
+		rd = SPI_tuptable->tupdesc;
+		tuptable = SPI_tuptable;
+
+		for (int g = 0; g < ngroups; g++)
+			gp_gate_group_exclusive(groupids[g]);
+
+		for (int k = 0; k < ntables; k++)
+		{
+			HeapTuple	rt = tuptable->vals[k];
+			bool		isnull;
+			Oid			relid = DatumGetObjectId(SPI_getbinval(rt, rd, 1,
+															   &isnull));
+			int			nbuckets = DatumGetInt32(SPI_getbinval(rt, rd, 2,
+															   &isnull));
+			ArrayType  *map = DatumGetArrayTypeP(SPI_getbinval(rt, rd, 3,
+															   &isnull));
+			ArrayType  *keys = DatumGetArrayTypeP(SPI_getbinval(rt, rd, 4,
+															   &isnull));
+			Relation	rel = table_open(relid, ShareUpdateExclusiveLock);
+			TupleDesc	tupdesc = RelationGetDescr(rel);
+			char	   *relqual = quote_qualified_identifier(
+				get_namespace_name(RelationGetNamespace(rel)),
+				RelationGetRelationName(rel));
+			StringInfoData mapstr;
+			StringInfoData keystr;
+			int			nkeys;
+			Datum	   *keyvals;
+			bool	   *keynulls;
+
+			initStringInfo(&mapstr);
+			for (int b = 0; b < nbuckets; b++)
+			{
+				int32		owner = ((int32 *) ARR_DATA_PTR(map))[b];
+
+				appendStringInfo(&mapstr, "%s%d", b > 0 ? "," : "", owner);
+			}
+			deconstruct_array(keys, INT2OID, sizeof(int16), true, 's',
+							  &keyvals, &keynulls, &nkeys);
+			initStringInfo(&keystr);
+			for (int i = 0; i < nkeys; i++)
+			{
+				AttrNumber	attnum = DatumGetInt16(keyvals[i]);
+
+				appendStringInfo(&keystr, "%s%s", i > 0 ? ", " : "",
+								 quote_identifier(NameStr(
+									 TupleDescAttr(tupdesc, attnum - 1)->attname)));
+			}
+			table_close(rel, ShareUpdateExclusiveLock);
+
+			nsegments = gp_segments_get(&segments);
+			for (int i = 0; i < nsegments; i++)
+			{
+				const char *connkeys[5] = {"host", "port", "dbname",
+										   "connect_timeout", NULL};
+				const char *vals[5];
+				char		portstr[16];
+				PGconn	   *conn;
+				PGresult   *res;
+
+				snprintf(portstr, sizeof(portstr), "%d",
+						 segments[i].port);
+				vals[0] = segments[i].host;
+				vals[1] = portstr;
+				vals[2] = gp_database;
+				vals[3] = "30";
+				vals[4] = NULL;
+				conn = PQconnectdbParams(connkeys, vals, 1);
+				if (conn == NULL || PQstatus(conn) != CONNECTION_OK)
+					ereport(ERROR,
+							errcode(ERRCODE_CONNECTION_FAILURE),
+							errmsg("could not connect to segment %d for the repair",
+								   segments[i].segment_id),
+							errdetail("%s", conn != NULL ?
+									  pchomp(PQerrorMessage(conn)) :
+									  "no connection"));
+				res = libpqsrv_exec(conn,
+									psprintf("DELETE FROM ONLY %s "
+											 "WHERE NOT gp.row_owned(%d, "
+											 "ARRAY[%s]%s%s)",
+											 relqual, nbuckets, mapstr.data,
+											 keystr.len > 0 ? ", " : "",
+											 keystr.data),
+									PG_WAIT_EXTENSION);
+				if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
+					ereport(ERROR,
+							errcode(ERRCODE_CONNECTION_FAILURE),
+							errmsg("could not repair %s on segment %d",
+								   relqual, segments[i].segment_id),
+							errdetail("%s", pchomp(PQerrorMessage(conn))));
+				rows += strtoll(PQcmdTuples(res), NULL, 10);
+				PQclear(res);
+				PQfinish(conn);
+			}
+		}
+	}
+	SPI_finish();
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(repaircxt);
+
+	PG_RETURN_INT64(rows);
 }
 
 /* The columns of a moving table, read and remembered */
@@ -173,6 +349,20 @@ gp_gate_group_shared(int colocation_id)
 
 	GP_GATE_TAG(tag, colocation_id, -1);
 	(void) LockAcquire(&tag, ShareLock, false, false);
+}
+
+/*
+ * The exclusive lock of the whole group: the sweep of the foreign rows
+ * takes it, for its deletes may meet a write of the group that runs on
+ * the segments and may touch any bucket of it
+ */
+void
+gp_gate_group_exclusive(int colocation_id)
+{
+	LOCKTAG		tag;
+
+	GP_GATE_TAG(tag, colocation_id, -1);
+	(void) LockAcquire(&tag, ExclusiveLock, false, false);
 }
 
 /*
