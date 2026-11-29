@@ -74,6 +74,13 @@ is(scalar(@rows), 30,
 is(run('SELECT count(*) FROM t'), 30,
 	'the aggregate of a slice keeps them out too');
 
+# The reads answer the foreign rows again while the ownership is off:
+# the switch is for maintenance only, and it answers the doubles
+is(run("SET gp.read_unowned = on; SELECT count(*) FROM t"), 30 + $n1 + $n2,
+	'the reads answer the foreign rows while the ownership is off');
+is(run("SET gp.read_unowned = off; SELECT count(*) FROM t"), 30,
+	'and keep them out when the ownership is back on');
+
 # One call sweeps every segment: the rows of every foreign bucket go
 # away from the disks, of both tables of the group
 my $uvals1 = run("SELECT string_agg('(' || a || ',' || d::text || ')', ', ') "

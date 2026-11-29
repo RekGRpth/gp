@@ -1833,7 +1833,8 @@ gp_slice_own_sql(Query *remote)
 	rte = rt_fetch(linitial_node(RangeTblRef,
 								 remote->jointree->fromlist)->rtindex,
 				   remote->rtable);
-	if (rte->rtekind != RTE_RELATION ||
+	if (gp_read_unowned ||
+		rte->rtekind != RTE_RELATION ||
 		!gp_policy_get(rte->relid, &policy) || policy.replicated ||
 		policy.kind != GP_POLICY_HASH || policy.nbuckets <= 0 ||
 		policy.map == NULL || policy.keys == NULL)

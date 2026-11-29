@@ -112,6 +112,7 @@ gp_dispatches_bump(void)
 int			gp_segment_id = 0;
 int			gp_row_segment = 0;
 bool		gp_autoanalyze = false;
+bool		gp_read_unowned = false;
 bool		gp_local_routing = false;
 static int	gp_requester_segment = 0;
 char	   *gp_database = NULL;
@@ -255,6 +256,17 @@ _PG_init(void)
 							   gp_check_dispatch_oids,
 							   gp_assign_dispatch_oids,
 							   NULL);
+
+	DefineCustomBoolVariable("gp.read_unowned",
+							 "Lets the reads answer the rows of a foreign segment.",
+							 "The gathered reads and the slices answer by the owner of the rows; this turns the ownership off, for maintenance only.",
+							 &gp_read_unowned,
+							 false,
+							 PGC_SUSET,
+							 GUC_NOT_IN_SAMPLE,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	DefineCustomBoolVariable("gp.dispatch_oids_session",
 							 "Keeps the OIDs of gp.dispatch_oids for the next transaction.",
