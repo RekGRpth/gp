@@ -1837,12 +1837,7 @@ gp_slice_own_sql(Query *remote)
 		!gp_policy_get(rte->relid, &policy) || policy.replicated ||
 		policy.kind != GP_POLICY_HASH || policy.nbuckets <= 0 ||
 		policy.map == NULL || policy.keys == NULL)
-	{
-		elog(WARNING, "OWNSQL refuse rtekind=%d policy=%d rep=%d kind=%d nb=%d",
-			 (int) rte->rtekind, (int) OidIsValid(rte->relid),
-			 (int) policy.replicated, (int) policy.kind, policy.nbuckets);
 		return NULL;
-	}
 
 	rel = table_open(rte->relid, AccessShareLock);
 	tupdesc = RelationGetDescr(rel);
