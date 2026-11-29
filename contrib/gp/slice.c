@@ -1803,6 +1803,64 @@ gp_limit_value(const Node *node, bool *ok)
  * plan it replaces, and its SQL is the query without its sort; a literal
  * limit of the query rides along
  */
+/*
+ * The ownership of the rows of a hash table, as the text of a
+ * condition the query the slice replays carries: the map of the group
+ * rides in the query as an array, and a row answers when the map names
+ * the segment that runs it.  NULL for a query the condition does not
+ * fit -- a level that scans one hash table plain, with no grouping and
+ * no distinct of its own
+ */
+static char *
+gp_slice_own_sql(Query *remote)
+{
+	RangeTblEntry *rte;
+
+	GpPolicy	policy;
+	Relation	rel;
+	TupleDesc	tupdesc;
+	StringInfoData map;
+	StringInfoData keys;
+	int			i;
+
+	if (remote->jointree == NULL || !IsA(remote->jointree, FromExpr) ||
+		list_length(remote->jointree->fromlist) != 1 ||
+		!IsA(linitial(remote->jointree->fromlist), RangeTblRef) ||
+		remote->groupClause != NIL || remote->havingQual != NULL ||
+		remote->hasWindowFuncs || remote->distinctClause != NIL ||
+		remote->hasTargetSRFs || remote->setOperations != NULL)
+		return NULL;
+	rte = rt_fetch(linitial_node(RangeTblRef,
+								 remote->jointree->fromlist)->rtindex,
+				   remote->rtable);
+	if (rte->rtekind != RTE_RELATION ||
+		!gp_policy_get(rte->relid, &policy) || policy.replicated ||
+		policy.kind != GP_POLICY_HASH || policy.nbuckets <= 0 ||
+		policy.map == NULL || policy.keys == NULL)
+	{
+		elog(WARNING, "OWNSQL refuse rtekind=%d policy=%d rep=%d kind=%d nb=%d",
+			 (int) rte->rtekind, (int) OidIsValid(rte->relid),
+			 (int) policy.replicated, (int) policy.kind, policy.nbuckets);
+		return NULL;
+	}
+
+	rel = table_open(rte->relid, AccessShareLock);
+	tupdesc = RelationGetDescr(rel);
+	initStringInfo(&map);
+	for (i = 0; i < policy.nbuckets; i++)
+		appendStringInfo(&map, "%s%d", i > 0 ? "," : "", policy.map[i]);
+	initStringInfo(&keys);
+	for (i = 0; i < policy.nkeys; i++)
+		appendStringInfo(&keys, "%s%s", i > 0 ? ", " : "",
+						 quote_identifier(NameStr(
+							 TupleDescAttr(tupdesc,
+										   policy.keys[i] - 1)->attname)));
+	table_close(rel, AccessShareLock);
+	return psprintf("gp.row_owned(%d, ARRAY[%s]%s%s)",
+					policy.nbuckets, map.data,
+					keys.len > 0 ? ", " : "", keys.data);
+}
+
 static CustomScan *
 gp_slice_make(Plan *src, Query *original, bool replicated, bool motion,
 			  List *sortClause)
@@ -1815,6 +1873,8 @@ gp_slice_make(Plan *src, Query *original, bool replicated, bool motion,
 	ListCell   *lc;
 	int			pos = 0;
 	char	   *limits = NULL;
+	char	   *own = NULL;
+	char	   *ownjoin = "";
 
 	/*
 	 * A junk column is a grouping or a sort key that is not selected.  With
@@ -1910,9 +1970,14 @@ gp_slice_make(Plan *src, Query *original, bool replicated, bool motion,
 	cscan->scan.plan.total_cost = src->total_cost;
 	cscan->scan.plan.plan_rows = src->plan_rows;
 	cscan->scan.plan.plan_width = src->plan_width;
+	own = gp_slice_own_sql(remote);
+	if (own != NULL)
+		ownjoin = remote->jointree->quals != NULL ? " AND " : " WHERE ";
 	cscan->custom_scan_tlist = copyObject(origtlist);
-	cscan->custom_private = list_make4(makeString(psprintf("%s%s",
+	cscan->custom_private = list_make4(makeString(psprintf("%s%s%s%s",
 														   pg_get_querydef(gp_slice_time_copy(remote), false),
+														   ownjoin,
+														   own != NULL ? own : "",
 														   limits ? limits : "")),
 									   makeBoolean(replicated),
 									   makeBoolean(motion),
@@ -6567,11 +6632,20 @@ gp_slice_partial_finish(Agg *agg, GpPartialState *state,
 						Query *remote, bool motion,
 						List *final_target, List *final_qual, int only)
 {
-	CustomScan *cscan = gp_slice_partial_cscan(agg, state,
-											   pg_get_querydef(gp_slice_time_copy(remote), false),
-											   remote->targetList, motion,
-											   gp_slice_autonomous(remote),
-											   only);
+	char	   *sql;
+	char	   *own;
+	CustomScan *cscan;
+
+	sql = pg_get_querydef(gp_slice_time_copy(remote), false);
+	own = gp_slice_own_sql(remote);
+	if (own != NULL)
+		sql = psprintf("%s %s %s", sql,
+					   remote->jointree->quals != NULL ? "AND" : "WHERE",
+					   own);
+	cscan = gp_slice_partial_cscan(agg, state, sql,
+								   remote->targetList, motion,
+								   gp_slice_autonomous(remote),
+								   only);
 
 	return gp_slice_partial_combine(agg, state, agg->plan.lefttree, cscan,
 									final_target, final_qual);

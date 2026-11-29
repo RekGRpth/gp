@@ -67,9 +67,6 @@ my $vals = run("SELECT string_agg('(' || a || ',' || quote_literal(b) "
 			   . "|| ')', ', ') FROM t "
 			   . "WHERE gp.bucket(1024, a) = $b2");
 ok(length($vals) > 0, 'the second bucket has rows to leave behind');
-my ($lsum, $ln) = split /\|/, run("SELECT coalesce(sum(a), 0) || '|' "
-								  . "|| count(*) FROM t "
-								  . "WHERE gp.bucket(1024, a) = $b2");
 seg(2)->safe_psql('postgres', "INSERT INTO t (a, b) VALUES $vals");
 my $uvals = run("SELECT string_agg('(' || a || ',' || d::text || ')', ', ') "
 				. "FROM u WHERE gp.bucket(1024, a) = $b2");
@@ -79,17 +76,17 @@ ok(seg(2)->safe_psql('postgres', "SELECT count(*) > 0 FROM t "
 					 . "WHERE gp.bucket(1024, a) = $b2"),
 	'segment 2 holds the rows the broken move left');
 
-# The reads answer every row on every segment while the map still
-# names the old owner: the rows the broken move left double the bucket,
-# until the move of the bucket lands on their segment and starts clean
-is(run('SELECT sum(a), count(*) FROM t'), (465 + $lsum) . '|' . (30 + $ln),
-	'the rows the broken move left double the bucket until the heal');
+# The reads answer by the owner of the rows, the aggregates beside the
+# gathered reads: the rows the broken move left keep out of the answers
+# while they sit there
+is(run('SELECT sum(a), count(*) FROM t'), '465|30',
+	'the rows the broken move left keep out of the answers');
 
-# The move of the bucket to a third segment does not take the doubles
-# away, for their segment is not the one the move lands on
+# The move of the bucket to a third segment keeps the whole too, and
+# the rows of the broken move sit on segment 2 still
 run("SELECT gp.move_bucket('t', $b2, 3)");
-is(run('SELECT sum(a), count(*) FROM t'), (465 + $lsum) . '|' . (30 + $ln),
-	'and they double it still, for the move went to another segment');
+is(run('SELECT sum(a), count(*) FROM t'), '465|30',
+	'the move to a third segment keeps the whole');
 
 # The move to the segment that holds the leftovers starts clean: the
 # rows go away with the copy, and the bucket never doubles
