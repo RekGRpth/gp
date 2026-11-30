@@ -37,12 +37,12 @@ run('CREATE TABLE lo AS SELECT * FROM o');
 
 # The anti-join keeps a customer of one segment even when its orders sit
 # on another: no row is kept twice.  The probe of the sublink is
-# distributed by its own key, not by the correlation key, so the slice
-# cannot promise the fragment reads the probe whole: the coordinator
-# answers (same_answers checks below stay)
-unlike(plan_for('SELECT k FROM c WHERE NOT EXISTS (
+# distributed by its own key, not by the correlation key, so the probe
+# redistributes by its column of the correlation through the map of the
+# customer, whose own key places it (same_answers checks below stay)
+like(plan_for('SELECT k FROM c WHERE NOT EXISTS (
 	SELECT * FROM o WHERE o.k = c.k) ORDER BY k'), qr/GpSlice/,
-	'an anti join driven by a sublink probes a foreign key: the coordinator answers');
+	'an anti join driven by a sublink probes a foreign key on the segments');
 is(run('SELECT count(*) FROM c WHERE NOT EXISTS (
 	SELECT * FROM o WHERE o.k = c.k)'),
 	run('SELECT count(*) FROM lc WHERE NOT EXISTS (
