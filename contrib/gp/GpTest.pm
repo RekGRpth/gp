@@ -16,8 +16,9 @@ use PostgreSQL::Test::Cluster;
 our @EXPORT_OK = qw(same_answers start_cluster);
 
 # Start a coordinator and the given number of segments (three by default),
-# with the standard settings of the gp tests.  A segment is a node named
-# segment-N-PORT, the name it gets as cluster_name.  Extra configuration
+# with the standard settings of the gp tests.  A node is named with its
+# port, coordinator-PORT and segment-N-PORT, the name it gets as
+# cluster_name.  Extra configuration
 # of the coordinator and of every segment joins the standard one; the
 # segment extra may use $segment_id, which the helper substitutes, or be
 # a code reference it calls with the number of the segment.  Returns the
@@ -29,7 +30,9 @@ sub start_cluster
 	my $coordinator_conf = $opts{coordinator_conf} // '';
 	my $segment_conf = $opts{segment_conf} // '';
 
-	my $coordinator = PostgreSQL::Test::Cluster->new('coordinator');
+	my $coordinator_port = PostgreSQL::Test::Cluster::get_free_port();
+	my $coordinator = PostgreSQL::Test::Cluster->new(
+		"coordinator-$coordinator_port", port => $coordinator_port);
 	$coordinator->init;
 	$coordinator->append_conf(
 		'postgresql.conf',
