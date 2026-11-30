@@ -2082,6 +2082,89 @@ gp_slice_join_pair_list(List *conds, GpJoinTable *table1,
 	return false;
 }
 
+/*
+ * The column of the moving table that a condition equates with the given
+ * key column of the staying one, at the top of an AND or below it, with
+ * each Var at its own query level; zero when no condition pairs them
+ */
+static AttrNumber
+gp_slice_join_pair_column(Node *qual, Query *condquery, int cond_depth,
+						  List *ancestors, GpJoinTable *stay,
+						  GpJoinTable *move, AttrNumber key)
+{
+	OpExpr	   *op;
+	Var		   *var1;
+	Var		   *var2;
+
+	if (qual == NULL)
+		return InvalidAttrNumber;
+	if (IsA(qual, BoolExpr) && ((BoolExpr *) qual)->boolop == AND_EXPR)
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((BoolExpr *) qual)->args)
+		{
+			AttrNumber	attno = gp_slice_join_pair_column(lfirst(lc),
+														  condquery, cond_depth,
+														  ancestors, stay, move,
+														  key);
+
+			if (attno != InvalidAttrNumber)
+				return attno;
+		}
+		return InvalidAttrNumber;
+	}
+	if (!IsA(qual, OpExpr))
+		return InvalidAttrNumber;
+	op = (OpExpr *) qual;
+	if (list_length(op->args) != 2 ||
+		get_opname(op->opno) == NULL ||
+		strcmp(get_opname(op->opno), "=") != 0)
+		return InvalidAttrNumber;
+	if (!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return InvalidAttrNumber;
+	var1 = (Var *) linitial(op->args);
+	var2 = (Var *) lsecond(op->args);
+
+	if (var2->varattno > 0 &&
+		gp_slice_join_var_owned(var1, condquery, cond_depth, ancestors,
+								stay, key) &&
+		gp_slice_join_var_owned(var2, condquery, cond_depth, ancestors,
+								move, var2->varattno))
+		return var2->varattno;
+	if (var1->varattno > 0 &&
+		gp_slice_join_var_owned(var2, condquery, cond_depth, ancestors,
+								stay, key) &&
+		gp_slice_join_var_owned(var1, condquery, cond_depth, ancestors,
+								move, var1->varattno))
+		return var1->varattno;
+	return InvalidAttrNumber;
+}
+
+/* The column of the moving table paired with the key column, over every
+ * condition */
+static AttrNumber
+gp_slice_join_pair_column_list(List *conds, GpJoinTable *stay,
+							   GpJoinTable *move, AttrNumber key)
+{
+	ListCell   *lc;
+
+	foreach(lc, conds)
+	{
+		GpJoinCond *cond = lfirst(lc);
+		AttrNumber	attno;
+
+		/* Do not confuse equal RT indexes of unrelated query levels */
+		if (cond->query != stay->query && cond->query != move->query)
+			continue;
+		attno = gp_slice_join_pair_column(cond->qual, cond->query, cond->depth,
+										  cond->ancestors, stay, move, key);
+		if (attno != InvalidAttrNumber)
+			return attno;
+	}
+	return InvalidAttrNumber;
+}
+
 static bool gp_slice_join_from_depth(Query *parse, int depth, List *ancestors,
 									 List **tables, List **conds);
 
@@ -2630,6 +2713,98 @@ gp_slice_join_redistributable(Query *parse, List *tables, List *conds,
 	}
 	*stay = first;
 	return true;
+}
+
+static bool gp_slice_hashable(Oid typid);
+
+/*
+ * Whether a two-way inner join redistributes the moving side by the
+ * columns of the join: the conditions pair every key column of the
+ * staying table with a plain column of the moving one, so the pairs that
+ * match hash to one segment by the map of the staying table.  The moving
+ * table hashes by the columns of the join, which need not be its own key
+ * of the distribution; the columns of the move go to keyatts.
+ */
+static bool
+gp_slice_join_redistributable_columns(List *tables, List *conds,
+									  GpJoinTable **stayp, GpJoinTable **movep,
+									  AttrNumber **keyatts)
+{
+	GpJoinTable *stay;
+	GpJoinTable *move;
+	AttrNumber *atts;
+	Relation	rel1;
+	Relation	rel2;
+	bool		paired;
+	bool		ok;
+
+	if (list_length(tables) != 2)
+		return false;
+
+	/* Either side can stay: its whole key pairs with columns of the other */
+	for (int side = 0; side < 2; side++)
+	{
+		stay = side == 0 ? linitial(tables) : lsecond(tables);
+		move = side == 0 ? lsecond(tables) : linitial(tables);
+		if (stay->depth != 0 || move->depth != 0 ||
+			stay->policy.replicated || move->policy.replicated ||
+			stay->policy.colocation_id == 0 || stay->policy.nkeys == 0)
+			continue;
+
+		atts = palloc_array(AttrNumber, stay->policy.nkeys);
+		paired = true;
+		for (int i = 0; i < stay->policy.nkeys; i++)
+		{
+			AttrNumber	attno = gp_slice_join_pair_column_list(conds, stay, move,
+															   stay->policy.keys[i]);
+
+			if (attno == InvalidAttrNumber)
+			{
+				paired = false;
+				break;
+			}
+			atts[i] = attno;
+		}
+		if (!paired)
+			continue;
+
+		/*
+		 * The pairs that match must hash to one place: the columns of the
+		 * move hash the way the key columns of the stay do, and a collation
+		 * of its own would hash them another way than the equality of the
+		 * join reads them
+		 */
+		rel1 = table_open(rt_fetch(stay->rti, stay->query->rtable)->relid,
+						  AccessShareLock);
+		rel2 = table_open(rt_fetch(move->rti, move->query->rtable)->relid,
+						  AccessShareLock);
+		ok = true;
+		for (int i = 0; i < stay->policy.nkeys && ok; i++)
+		{
+			Form_pg_attribute katt = TupleDescAttr(RelationGetDescr(rel1),
+												   stay->policy.keys[i] - 1);
+			Form_pg_attribute matt = TupleDescAttr(RelationGetDescr(rel2),
+												   atts[i] - 1);
+
+			if (katt->atttypid != matt->atttypid ||
+				!gp_slice_hashable(matt->atttypid) ||
+				(katt->attcollation != InvalidOid &&
+				 katt->attcollation != DEFAULT_COLLATION_OID) ||
+				(matt->attcollation != InvalidOid &&
+				 matt->attcollation != DEFAULT_COLLATION_OID))
+				ok = false;
+		}
+		table_close(rel1, AccessShareLock);
+		table_close(rel2, AccessShareLock);
+		if (!ok)
+			continue;
+
+		*stayp = stay;
+		*movep = move;
+		*keyatts = atts;
+		return true;
+	}
+	return false;
 }
 
 /* Whether any join of the tree is a full one */
@@ -4656,6 +4831,8 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 	ListCell   *lc;
 	JoinType	jointype;
 	bool		redistributing;
+	bool		columns = false;
+	AttrNumber *keyatts = NULL;
 	bool		multiway = false;
 	bool		outer_same = false;
 	bool		outer_mixed = false;
@@ -4763,12 +4940,36 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 	{
 		redistributing = gp_slice_join_redistributable(original, tables, conds,
 													   &stay, &moves);
-		if (!redistributing && list_length(tables) > 2)
+
+		/*
+		 * A two-way inner join whose conditions pair the whole key of one
+		 * side with plain columns of the other can move that other side by
+		 * the columns of the join: the rows of a pair hash to one segment
+		 * by the map of the staying side, whatever key the moving side is
+		 * distributed by.  The move answers when the moving side is the
+		 * smaller one: the broadcast of the smaller side sends it to every
+		 * segment, the move sends every row to the one segment of its pair
+		 */
+		if (!redistributing && jointype == JOIN_INNER &&
+			!original->hasSubLinks && !gp_slice_join_derived(original) &&
+			gp_slice_join_redistributable_columns(tables, conds, &stay, &move,
+												  &keyatts))
+		{
+			double		rows;
+			double		other_rows;
+
+			if (gp_slice_join_rows(original, move, &rows) &&
+				gp_slice_join_rows(original, stay, &other_rows) &&
+				rows <= other_rows)
+				columns = true;
+		}
+		if (!redistributing && !columns && list_length(tables) > 2)
 			multiway = gp_slice_join_broadcast_component(original, tables, conds,
 														&stay, &moves);
-		else if (!redistributing && !gp_slice_join_broadcastable(tables))
+		else if (!redistributing && !columns &&
+				 !gp_slice_join_broadcastable(tables))
 			return false;
-		if (!redistributing && list_length(tables) > 2 && !multiway)
+		if (!redistributing && !columns && list_length(tables) > 2 && !multiway)
 			return false;
 	}
 	if ((list_length(tables) != 2 || original->hasSubLinks ||
@@ -4800,6 +5001,10 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 				move = linitial(moves);
 			}
 		}
+	}
+	else if (columns)
+	{
+		/* The direction of the move is fixed by the key of the stay */
 	}
 	else if (multiway)
 		*agg_stay = stay;
@@ -4834,6 +5039,13 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 					if (!gp_slice_redistribute_rte(original, stay, move, false))
 						return false;
 				}
+			}
+			else if (columns)
+			{
+				if (!gp_slice_redistribute_rte_keys(original, stay, move, false,
+													stay->policy.nkeys, keyatts,
+													NULL, false))
+					return false;
 			}
 			else if (multiway)
 			{
