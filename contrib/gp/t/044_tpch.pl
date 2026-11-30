@@ -37,8 +37,11 @@ sub local_sql
 my $tpch_dir = dirname(__FILE__) . '/tpch';
 run(slurp_file("$tpch_dir/setup.sql"));
 
+# q18 kept its slice through a motion-less fall-through that answered a
+# join of foreign tables a segment at a time; the fall-through is closed,
+# and the semi join of its IN waits for a motion of its own
 my %slice = map { $_ => 1 }
-  qw(q01 q02 q03 q04 q05 q06 q10 q11 q12 q14 q15 q17 q18 q19
+  qw(q01 q02 q03 q04 q05 q06 q07 q09 q10 q11 q12 q14 q15 q17 q19
      q21 q22);
 foreach my $number (1 .. 22)
 {

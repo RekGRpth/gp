@@ -7202,6 +7202,15 @@ gp_slice_subquery_walk(Query *parse, Plan **planp, bool sort_above)
 				return gp_locus_make(GP_LOCUS_COORDINATOR);
 			motion = true;
 		}
+		else if (!gp_slice_join_colocated(candidate, tables, conds))
+
+			/*
+			 * A join that is not colocated reads the foreign tables a
+			 * segment at a time without its motion: the coordinator
+			 * answers, as the plan of a join without a motion is no
+			 * slice
+			 */
+			return gp_locus_make(GP_LOCUS_COORDINATOR);
 		replicated = replicated || single_segment;
 		if (subquery->hasAggs && !replicated)
 		{
@@ -7251,6 +7260,7 @@ typedef struct GpPartialAgg
 typedef struct GpPartialKey
 {
 	Expr	   *expr;			/* the expression grouped by */
+	Node	   *planned;		/* its form in the plan, for the mutator */
 	Index		pos;
 	Index		ressortgroupref;	/* its mark in the grouping */
 } GpPartialKey;
@@ -7779,6 +7789,7 @@ gp_partial_mutator(Node *node, GpPartialState *state)
 		GpPartialKey *key = lfirst(lc);
 
 		if (equal(key->expr, node) ||
+			(key->planned != NULL && equal(key->planned, node)) ||
 			(IsA(key->expr, Var) && IsA(node, Var) &&
 			 ((Var *) key->expr)->varno == ((Var *) node)->varno &&
 			 ((Var *) key->expr)->varattno == ((Var *) node)->varattno))
@@ -7956,10 +7967,38 @@ gp_slice_partial_combine(Agg *agg, GpPartialState *state, Plan *below,
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 		TargetEntry *out;
-		Node	   *expr;
+		Node	   *expr = NULL;
+		ListCell   *lk;
 
+		/*
+		 * A grouping column of the final aggregate reads its column of
+		 * the answer by the mark of the grouping: the forms of an
+		 * expression in the parse tree and in the plan differ, and the
+		 * mutator below matches them one node at a time
+		 */
+		if (tle->ressortgroupref != 0)
+		{
+			ListCell   *lk2;
+
+			foreach(lk2, state->keys)
+			{
+				GpPartialKey *key = lfirst(lk2);
+
+				if (key->ressortgroupref == tle->ressortgroupref)
+				{
+					expr = (Node *) makeVar(OUTER_VAR, key->pos,
+											exprType((Node *) tle->expr),
+											exprTypmod((Node *) tle->expr),
+											exprCollation((Node *) tle->expr),
+											0);
+					break;
+				}
+			}
+		}
 		state->below_seen = NIL;
-		expr = gp_partial_mutator((Node *) tle->expr, state);
+		if (expr == NULL)
+			expr = gp_partial_mutator((Node *) tle->expr, state);
+		(void) lk;
 
 		if (!state->ok)
 			return false;
@@ -9283,11 +9322,9 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	Agg		   *agg;
 	Query	   *remote;
 
-	if (!IsA(plan, Agg) || gp_slice_join_derived_cuts(original))
-		return false;
+	if (!IsA(plan, Agg) || gp_slice_join_derived_cuts(original)) return false;
 	agg = (Agg *) plan;
-	if (agg->numCols != list_length(original->groupClause))
-		return false;
+	if (agg->numCols != list_length(original->groupClause)) return false;
 
 	state.aggs = NIL;
 	state.avgs = NIL;
@@ -9297,40 +9334,57 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	state.nextaggno = 0;
 	state.below = NULL;
 	state.ok = true;
-	foreach(lc, original->groupClause)
 	{
-		SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
-		TargetEntry *tle = get_sortgroupclause_tle(sc, original->targetList);
-		GpPartialKey *key = palloc0(sizeof(GpPartialKey));
+		int			i = 0;
 
-		/*
-		 * Only plain columns group the answer of the segments: an
-		 * expression of the planned aggregate no longer matches its
-		 * parse form here, and a half-matched rewrite reads the columns
-		 * of the answer with the types of the join
-		 */
-		if (!IsA(tle->expr, Var))
-			return false;
-		key->expr = tle->expr;
+		foreach(lc, original->groupClause)
 		{
-			Var		   *var = (Var *) key->expr;
-			RangeTblEntry *group = rt_fetch(var->varno, original->rtable);
+			SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
+			TargetEntry *tle = get_sortgroupclause_tle(sc, original->targetList);
+			GpPartialKey *key = palloc0(sizeof(GpPartialKey));
 
-			if (group->rtekind == RTE_GROUP && var->varattno > 0)
-				key->expr = list_nth(group->groupexprs, var->varattno - 1);
+			key->expr = tle->expr;
+			if (IsA(key->expr, Var))
+			{
+				Var		   *var = (Var *) key->expr;
+				RangeTblEntry *group = rt_fetch(var->varno, original->rtable);
+
+				if (group->rtekind == RTE_GROUP && var->varattno > 0)
+					key->expr = list_nth(group->groupexprs, var->varattno - 1);
+			}
+
+			/*
+			 * The expression of the key rides into the SQL of the
+			 * segments: a volatile one would answer differently there.
+			 * The mutator of the final aggregate matches the nodes of
+			 * the plan, whose form of the key the planned input of the
+			 * aggregate carries; a form of another type would mistype
+			 * the column of the answer
+			 */
+			if (contain_volatile_functions((Node *) key->expr))
+				return false;
+			if (i < agg->numCols && agg->plan.lefttree != NULL &&
+				agg->grpColIdx[i] > 0 &&
+				agg->grpColIdx[i] <= list_length(agg->plan.lefttree->targetlist))
+			{
+				TargetEntry *ptle = list_nth(agg->plan.lefttree->targetlist,
+											 agg->grpColIdx[i] - 1);
+
+				if (exprType((Node *) ptle->expr) != exprType((Node *) key->expr))
+					return false;
+				key->planned = (Node *) ptle->expr;
+			}
+			state.npos++;
+			key->pos = state.npos;
+			key->ressortgroupref = tle->ressortgroupref;
+			state.keys = lappend(state.keys, key);
+			i++;
 		}
-		if (!IsA(key->expr, Var))
-			return false;
-		state.npos++;
-		key->pos = state.npos;
-		key->ressortgroupref = tle->ressortgroupref;
-		state.keys = lappend(state.keys, key);
 	}
 	gp_partial_walker((Node *) original->targetList, &state);
 	if (state.ok)
 		gp_partial_walker((Node *) original->havingQual, &state);
-	if (!state.ok || (state.aggs == NIL && state.avgs == NIL))
-		return false;
+	if (!state.ok || (state.aggs == NIL && state.avgs == NIL)) return false;
 
 	remote = copyObject(original);
 	remote->targetList = NIL;
@@ -9366,12 +9420,10 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	gp_partial_walker((Node *) agg->plan.targetlist, &finalstate);
 	if (finalstate.ok)
 		gp_partial_walker((Node *) agg->plan.qual, &finalstate);
-	if (!finalstate.ok || finalstate.aggs == NIL)
-		return false;
+	if (!finalstate.ok || finalstate.aggs == NIL) return false;
 
 	if (!gp_slice_partial_finish(agg, &finalstate, remote, motion,
-								 agg->plan.targetlist, agg->plan.qual, 0))
-		return false;
+								 agg->plan.targetlist, agg->plan.qual, 0)) return false;
 	/* Partial groups from different segments are not sorted by group key */
 	agg->aggstrategy = AGG_HASHED;
 	if (original->sortClause != NIL && !sort_above)

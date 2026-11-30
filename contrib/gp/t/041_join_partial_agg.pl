@@ -54,8 +54,8 @@ like(plan_for('SELECT t1.g, count(*) FROM t1 JOIN t2 ON t1.a + 0 = t2.a GROUP BY
 	qr/GpSlice/, 'redistribution can follow a broadcast join');
 
 run('SET enable_mergejoin = off');
-unlike(plan_for('SELECT t1.g * 2 AS y, count(*) FROM t1 JOIN t2 ON t1.a = t2.a GROUP BY 1'),
-	qr/GpSlice/, 'an aggregate grouped by an expression over a join stays on the coordinator');
+like(plan_for('SELECT t1.g * 2 AS y, count(*) FROM t1 JOIN t2 ON t1.a = t2.a GROUP BY 1'),
+	qr/GpSlice/, 'an aggregate grouped by an expression over a join rides the segments');
 
 my @queries = (
 	'SELECT sum(t1.v + t2.v) FROM t1 JOIN t2 ON t1.a = t2.a',
