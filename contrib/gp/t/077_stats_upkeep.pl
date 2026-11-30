@@ -51,6 +51,18 @@ for my $stmt (
 	is(size_of(), '1000/true', "the sizes survive: $stmt");
 }
 
+# A statement that runs its work in transactions of its own returns with
+# none open, and the import makes its own; one that touches no table or
+# only the catalogs of the system imports nothing.  Neither warns
+for my $stmt ('REINDEX SCHEMA public', 'REINDEX SCHEMA pg_catalog',
+			  'VACUUM (ONLY_DATABASE_STATS)', 'VACUUM')
+{
+	my ($stdout, $stderr) = ('', '');
+	$coordinator->psql('postgres', $stmt, stdout => \$stdout, stderr => \$stderr);
+	is($stderr, '', "no warnings: $stmt");
+	is(size_of(), '1000/true', "the sizes survive: $stmt");
+}
+
 # The column statistics come back with the sizes
 is(run("SELECT count(*) FROM pg_stats WHERE schemaname = 'public' "
 	   . "AND tablename = 't'"), '2', 'the column statistics survive');
