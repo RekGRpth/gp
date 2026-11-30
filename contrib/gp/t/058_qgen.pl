@@ -117,7 +117,7 @@ order by
 limit 100
 SQL
 
-foreach my $query ([$q01, 'q01'], [$q06, 'q06'])
+foreach my $query ([$q01, 'q01'], [$q06, 'q06'], [$q18, 'q18'])
 {
 	my ($sql, $name) = @$query;
 	my $plan = run('EXPLAIN (COSTS OFF) ' . $sql);
@@ -125,19 +125,6 @@ foreach my $query ([$q01, 'q01'], [$q06, 'q06'])
 	like($plan, qr/GpSlice/, "$name rides the segments");
 	same_answers($coordinator, \@segments, $sql, local_sql($sql),
 		"$name returns the same answer as on local tables",
-		'SET search_path = tpch; SET enable_mergejoin = off; ' .
-		'SET statement_timeout = 120000; ');
-}
-
-# The semi join of the IN of q18 waits for a motion of its own: the
-# motion-less slice it rode answered a join of foreign tables a segment
-# at a time, and the fall-through that built it is closed
-{
-	my $plan = run('EXPLAIN (COSTS OFF) ' . $q18);
-
-	unlike($plan, qr/GpSlice/, 'q18 keeps the coordinator fallback');
-	same_answers($coordinator, \@segments, $q18, local_sql($q18),
-		'q18 returns the same answer as on local tables',
 		'SET search_path = tpch; SET enable_mergejoin = off; ' .
 		'SET statement_timeout = 120000; ');
 }

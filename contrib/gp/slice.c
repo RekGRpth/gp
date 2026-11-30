@@ -9334,52 +9334,57 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	state.nextaggno = 0;
 	state.below = NULL;
 	state.ok = true;
+	foreach(lc, original->groupClause)
 	{
-		int			i = 0;
+		SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *tle = get_sortgroupclause_tle(sc, original->targetList);
+		GpPartialKey *key = palloc0(sizeof(GpPartialKey));
+		int			j;
 
-		foreach(lc, original->groupClause)
+		key->expr = tle->expr;
+		if (IsA(key->expr, Var))
 		{
-			SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
-			TargetEntry *tle = get_sortgroupclause_tle(sc, original->targetList);
-			GpPartialKey *key = palloc0(sizeof(GpPartialKey));
+			Var		   *var = (Var *) key->expr;
+			RangeTblEntry *group = rt_fetch(var->varno, original->rtable);
 
-			key->expr = tle->expr;
-			if (IsA(key->expr, Var))
+			if (group->rtekind == RTE_GROUP && var->varattno > 0)
+				key->expr = list_nth(group->groupexprs, var->varattno - 1);
+		}
+
+		/*
+		 * The expression of the key rides into the SQL of the segments: a
+		 * volatile one would answer differently there.  The mutator of
+		 * the final aggregate matches the nodes of the plan, whose form
+		 * of the key the planned input of the aggregate carries; the
+		 * grouping of the plan may order its columns otherwise than the
+		 * query, so the mark of the grouping finds the column, and a
+		 * form of another type would mistype the column of the answer
+		 */
+		if (contain_volatile_functions((Node *) key->expr))
+			return false;
+		if (agg->plan.lefttree != NULL)
+		{
+			for (j = 0; j < agg->numCols; j++)
 			{
-				Var		   *var = (Var *) key->expr;
-				RangeTblEntry *group = rt_fetch(var->varno, original->rtable);
+				TargetEntry *ptle;
 
-				if (group->rtekind == RTE_GROUP && var->varattno > 0)
-					key->expr = list_nth(group->groupexprs, var->varattno - 1);
-			}
-
-			/*
-			 * The expression of the key rides into the SQL of the
-			 * segments: a volatile one would answer differently there.
-			 * The mutator of the final aggregate matches the nodes of
-			 * the plan, whose form of the key the planned input of the
-			 * aggregate carries; a form of another type would mistype
-			 * the column of the answer
-			 */
-			if (contain_volatile_functions((Node *) key->expr))
-				return false;
-			if (i < agg->numCols && agg->plan.lefttree != NULL &&
-				agg->grpColIdx[i] > 0 &&
-				agg->grpColIdx[i] <= list_length(agg->plan.lefttree->targetlist))
-			{
-				TargetEntry *ptle = list_nth(agg->plan.lefttree->targetlist,
-											 agg->grpColIdx[i] - 1);
-
+				if (agg->grpColIdx[j] <= 0 ||
+					agg->grpColIdx[j] > list_length(agg->plan.lefttree->targetlist))
+					continue;
+				ptle = list_nth(agg->plan.lefttree->targetlist,
+								agg->grpColIdx[j] - 1);
+				if (ptle->ressortgroupref != sc->tleSortGroupRef)
+					continue;
 				if (exprType((Node *) ptle->expr) != exprType((Node *) key->expr))
 					return false;
 				key->planned = (Node *) ptle->expr;
+				break;
 			}
-			state.npos++;
-			key->pos = state.npos;
-			key->ressortgroupref = tle->ressortgroupref;
-			state.keys = lappend(state.keys, key);
-			i++;
 		}
+		state.npos++;
+		key->pos = state.npos;
+		key->ressortgroupref = tle->ressortgroupref;
+		state.keys = lappend(state.keys, key);
 	}
 	gp_partial_walker((Node *) original->targetList, &state);
 	if (state.ok)
