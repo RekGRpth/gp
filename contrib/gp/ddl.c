@@ -1250,6 +1250,19 @@ gp_process_utility(PlannedStmt *pstmt, const char *queryString,
 			relation = ((AlterTableStmt *) parsetree)->relation;
 		gp_check_unique(RangeVarGetRelid(relation, NoLock, true));
 	}
+
+	/*
+	 * The maintenance of a table counts the rows it sees, and the copy of a
+	 * distributed table here is empty: the run of the statement above has
+	 * written zeros over the statistics of the cluster, and the import of
+	 * the statistics runs again
+	 */
+	if (gp_role == GP_ROLE_COORDINATOR && dispatch_depth == 0 &&
+		IsUnderPostmaster &&
+		(IsA(parsetree, IndexStmt) || IsA(parsetree, ReindexStmt) ||
+		 IsA(parsetree, RepackStmt) ||
+		 (IsA(parsetree, VacuumStmt) && ((VacuumStmt *) parsetree)->is_vacuumcmd)))
+		gp_stats_refresh(parsetree);
 }
 
 /*

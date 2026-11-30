@@ -69,7 +69,7 @@ my @queries = (
 	'SELECT a, sum(v) FROM t GROUP BY GROUPING SETS ((a)) ORDER BY a',
 	'SELECT a, b, count(*) FROM m GROUP BY GROUPING SETS ((a, b)) ORDER BY a, b',
 	'SELECT a, b, count(*) FROM m GROUP BY GROUPING SETS ((a, b), (a, b, v)) ORDER BY a, b, count(*)',
-	'SELECT a, count(*) FROM m GROUP BY GROUPING SETS ((a, b), (a)) ORDER BY a',
+	'SELECT a, count(*) FROM m GROUP BY GROUPING SETS ((a, b), (a)) ORDER BY a, count(*)',
 	'SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), ()) ORDER BY a',
 	'SELECT a, count(*) FROM t GROUP BY ROLLUP(a) ORDER BY a',
 	'SELECT a, count(*) FROM t GROUP BY CUBE(a) ORDER BY a',

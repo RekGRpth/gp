@@ -24,6 +24,7 @@
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_index.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -509,6 +510,174 @@ gp_autoanalyze_check(void)
 				errmsg("the automatic analyze of the cluster failed"),
 				errdetail("The statistics stay as they were; the next "
 						  "statement checks again."));
+	}
+	PG_END_TRY();
+}
+
+/* The relids of every distributed table */
+static List *
+gp_stats_all_relids(void)
+{
+	List	   *relids = NIL;
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	SPI_connect();
+	if (SPI_execute("SELECT relid FROM gp.distribution_policy ORDER BY relid",
+					true, 0) != SPI_OK_SELECT)
+		elog(ERROR, "could not list the distributed relations");
+	MemoryContextSwitchTo(oldcontext);
+	for (uint64 i = 0; i < SPI_processed; i++)
+	{
+		bool		isnull;
+		Oid			relid = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i],
+													SPI_tuptable->tupdesc, 1, &isnull));
+
+		if (!isnull)
+			relids = lappend_oid(relids, relid);
+	}
+	SPI_finish();
+	return relids;
+}
+
+/*
+ * The statistics of the cluster after the maintenance of a table.  CREATE
+ * INDEX, REINDEX, CLUSTER and VACUUM count the rows they see and write the
+ * count into the pg_class row of the table; the copy of a distributed table
+ * on the coordinator is empty, so the run of such a statement here writes
+ * zeros over the statistics of the cluster, and the planner starts to price
+ * every gather of the table at a row.  The import runs again for the
+ * distributed tables the statement touched.  A failure warns and leaves the
+ * zeros: the statement itself has done its work
+ */
+void
+gp_stats_refresh(Node *parsetree)
+{
+	List	   *relids = NIL;
+	List	   *distributed = NIL;
+	ListCell   *lc;
+	MemoryContext ctx = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		/* The tables whose pg_class the statement may have written */
+		switch (nodeTag(parsetree))
+		{
+			case T_IndexStmt:
+				{
+					IndexStmt  *stmt = (IndexStmt *) parsetree;
+					Oid			relid = RangeVarGetRelid(stmt->relation,
+														 NoLock, true);
+
+					if (OidIsValid(relid))
+						relids = lappend_oid(relids, relid);
+				}
+				break;
+			case T_ReindexStmt:
+				{
+					ReindexStmt *stmt = (ReindexStmt *) parsetree;
+					Oid			relid;
+
+					/* A schema or the database rebuilds too many to name */
+					if (stmt->kind == REINDEX_OBJECT_SCHEMA ||
+						stmt->kind == REINDEX_OBJECT_DATABASE)
+					{
+						relids = gp_stats_all_relids();
+						break;
+					}
+					/* The system catalogs stay as they are */
+					if (stmt->kind != REINDEX_OBJECT_INDEX &&
+						stmt->kind != REINDEX_OBJECT_TABLE)
+						break;
+					relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+					if (stmt->kind == REINDEX_OBJECT_INDEX && OidIsValid(relid))
+					{
+						/*
+						 * The statement names the index; the statistics
+						 * belong to its table
+						 */
+						HeapTuple	tuple = SearchSysCache1(INDEXRELID,
+															ObjectIdGetDatum(relid));
+
+						relid = InvalidOid;
+						if (HeapTupleIsValid(tuple))
+						{
+							relid = ((Form_pg_index) GETSTRUCT(tuple))->indrelid;
+							ReleaseSysCache(tuple);
+						}
+					}
+					if (OidIsValid(relid))
+						relids = lappend_oid(relids, relid);
+				}
+				break;
+			case T_RepackStmt:
+				{
+					RepackStmt *stmt = (RepackStmt *) parsetree;
+
+					if (stmt->relation == NULL)
+						relids = gp_stats_all_relids();
+					else if (stmt->relation->relation != NULL)
+					{
+						Oid			relid = RangeVarGetRelid(stmt->relation->relation,
+															 NoLock, true);
+
+						if (OidIsValid(relid))
+							relids = lappend_oid(relids, relid);
+					}
+				}
+				break;
+			case T_VacuumStmt:
+				{
+					VacuumStmt *stmt = (VacuumStmt *) parsetree;
+
+					if (stmt->rels == NIL)
+						relids = gp_stats_all_relids();
+					else
+					{
+						ListCell   *lc2;
+
+						foreach(lc2, stmt->rels)
+						{
+							VacuumRelation *vrel = lfirst_node(VacuumRelation, lc2);
+							Oid			relid = RangeVarGetRelid(vrel->relation,
+																NoLock, true);
+
+							if (OidIsValid(relid))
+								relids = lappend_oid(relids, relid);
+						}
+					}
+				}
+				break;
+			default:
+				break;
+		}
+
+		/* Only the distributed tables pay for the import */
+		foreach(lc, relids)
+		{
+			GpPolicy	policy;
+
+			if (gp_policy_get(lfirst_oid(lc), &policy))
+				distributed = lappend_oid(distributed, lfirst_oid(lc));
+		}
+
+		if (distributed != NIL)
+		{
+			SPI_connect();
+			foreach(lc, distributed)
+				gp_stats_import(lfirst_oid(lc));
+			SPI_finish();
+			CommandCounterIncrement();
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(ctx);
+		FlushErrorState();
+		ereport(WARNING,
+				errcode(ERRCODE_INTERNAL_ERROR),
+				errmsg("could not restore the statistics of the cluster"),
+				errdetail("The statistics of a table may count its empty "
+						  "copy on the coordinator; ANALYZE restores them."));
 	}
 	PG_END_TRY();
 }
