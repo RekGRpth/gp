@@ -66,6 +66,14 @@ like(plan_for('SELECT ps_partkey, ps_availqty FROM ps, sup, nat WHERE ps_suppkey
 like(plan_for('SELECT l_orderkey, (SELECT avg(l_quantity) FROM li l2 WHERE l2.l_partkey + 0 = li.l_partkey) FROM li'),
 	qr/GpSlice/, 'a correlation by an expression broadcasts the probe');
 
+# A derived table of the fromlist reads its base table by the pairing of
+# its join: the placement keeps every group of the grouping whole on its
+# segment, the way it places the probes of sublinks
+like(plan_for('SELECT p_container, sum(l_quantity) FROM li, pt, (SELECT l_partkey AS k, 2.0*avg(l_quantity) AS a FROM li GROUP BY l_partkey) s WHERE pt.p_partkey = li.l_partkey AND li.l_partkey = s.k AND l_quantity < s.a GROUP BY p_container'),
+	qr/GpSlice/, 'the unnested shape of q17 slices');
+like(plan_for('SELECT count(*) FROM pt, (SELECT l_partkey AS k, avg(l_quantity) AS a FROM li GROUP BY l_partkey) s WHERE s.k = pt.p_partkey'),
+	qr/GpSlice/, 'an aggregate over a join with a derived table slices');
+
 my @queries = (
 	['SELECT p_container, sum(l_quantity) FROM li, pt WHERE p_partkey = l_partkey AND l_quantity < (SELECT 2.0*avg(l_quantity) FROM li l2 WHERE l2.l_partkey = li.l_partkey) GROUP BY p_container ORDER BY p_container',
 	 'SELECT p_container, sum(l_quantity) FROM local_li li, local_pt pt WHERE p_partkey = l_partkey AND l_quantity < (SELECT 2.0*avg(l_quantity) FROM local_li l2 WHERE l2.l_partkey = li.l_partkey) GROUP BY p_container ORDER BY p_container'],
@@ -77,6 +85,10 @@ my @queries = (
 	 'SELECT ps_partkey, ps_availqty FROM local_ps ps, local_sup sup, local_nat nat WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = \'N1\' AND ps_availqty > (SELECT 0.5*sum(l_quantity) FROM local_li WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey) ORDER BY ps_partkey, ps_availqty'],
 	['SELECT l_orderkey, (SELECT avg(l_quantity) FROM li l2 WHERE l2.l_partkey + 0 = li.l_partkey) FROM li ORDER BY l_orderkey',
 	 'SELECT l_orderkey, (SELECT avg(l_quantity) FROM local_li l2 WHERE l2.l_partkey + 0 = li.l_partkey) FROM local_li li ORDER BY l_orderkey'],
+	['SELECT p_container, sum(l_quantity) FROM li, pt, (SELECT l_partkey AS k, 2.0*avg(l_quantity) AS a FROM li GROUP BY l_partkey) s WHERE pt.p_partkey = li.l_partkey AND li.l_partkey = s.k AND l_quantity < s.a GROUP BY p_container ORDER BY p_container',
+	 'SELECT p_container, sum(l_quantity) FROM local_li li, local_pt pt, (SELECT l_partkey AS k, 2.0*avg(l_quantity) AS a FROM local_li x GROUP BY l_partkey) s WHERE pt.p_partkey = li.l_partkey AND li.l_partkey = s.k AND l_quantity < s.a GROUP BY p_container ORDER BY p_container'],
+	['SELECT count(*), sum(s.a) FROM pt, (SELECT l_partkey AS k, avg(l_quantity) AS a FROM li GROUP BY l_partkey) s WHERE s.k = pt.p_partkey',
+	 'SELECT count(*), sum(s.a) FROM local_pt pt, (SELECT l_partkey AS k, avg(l_quantity) AS a FROM local_li x GROUP BY l_partkey) s WHERE s.k = pt.p_partkey'],
 );
 foreach my $pair (@queries)
 {
