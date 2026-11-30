@@ -5929,6 +5929,440 @@ gp_slice_join_derived_cuts(Query *parse)
 }
 
 /*
+ * Whether the expression of the one output column of a scalar aggregate
+ * sublink answers NULL when its aggregates have no rows: a constant, an
+ * aggregate whose answer over no rows is NULL, and the strict calls over
+ * them.  count answers 0 over no rows, and a coalesce of an aggregate
+ * answers its second argument, so neither unnests
+ */
+static bool
+gp_slice_unnest_expr_null(Node *node)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Const))
+		return true;
+	if (IsA(node, Aggref))
+	{
+		Aggref	   *agg = (Aggref *) node;
+		HeapTuple	tup;
+		bool		ok = false;
+
+		if (agg->aggkind != AGGKIND_NORMAL)
+			return false;
+		tup = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg->aggfnoid));
+		if (HeapTupleIsValid(tup))
+		{
+			/* No initial value: the answer over no rows is NULL */
+			ok = heap_attisnull(tup, Anum_pg_aggregate_agginitval, NULL);
+			ReleaseSysCache(tup);
+		}
+		return ok;
+	}
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+
+		if (!op_strict(op->opno))
+			return false;
+		foreach(lc, op->args)
+		{
+			if (!gp_slice_unnest_expr_null(lfirst(lc)))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *func = (FuncExpr *) node;
+
+		if (func->funcretset || !func_strict(func->funcid))
+			return false;
+		foreach(lc, func->args)
+		{
+			if (!gp_slice_unnest_expr_null(lfirst(lc)))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(node, RelabelType))
+		return gp_slice_unnest_expr_null((Node *) ((RelabelType *) node)->arg);
+	if (IsA(node, CoerceViaIO))
+		return gp_slice_unnest_expr_null((Node *) ((CoerceViaIO *) node)->arg);
+	return false;
+}
+
+/* One equality of the correlation of a scalar sublink: a plain column of
+ * the probe against a variable of the query above */
+typedef struct GpUnnestPair
+{
+	OpExpr	   *op;				/* the equality, its operator joins again */
+	Var		   *probe;			/* the column of the probe */
+	Var		   *outer;			/* the variable of the query above */
+} GpUnnestPair;
+
+/*
+ * Split the conditions of a scalar aggregate sublink: the equalities of a
+ * plain column of the probe with a variable of the query above become the
+ * pairs of the correlation, every other condition must keep off the query
+ * above to stay with the derived table
+ */
+static bool
+gp_slice_unnest_quals(Node *qual, Index probe_rti, List **pairs, List **rest)
+{
+	List	   *args;
+	ListCell   *lc;
+
+	if (qual == NULL)
+		return true;
+	if (IsA(qual, BoolExpr) && ((BoolExpr *) qual)->boolop == AND_EXPR)
+		args = ((BoolExpr *) qual)->args;
+	else
+		args = list_make1(qual);
+	foreach(lc, args)
+	{
+		Node	   *arg = lfirst(lc);
+		OpExpr	   *op = NULL;
+		Var		   *probe = NULL;
+		Var		   *outer = NULL;
+
+		if (IsA(arg, OpExpr))
+		{
+			OpExpr	   *o = (OpExpr *) arg;
+
+			if (list_length(o->args) == 2 &&
+				get_opname(o->opno) != NULL &&
+				strcmp(get_opname(o->opno), "=") == 0 &&
+				IsA(linitial(o->args), Var) && IsA(lsecond(o->args), Var))
+			{
+				Var		   *v1 = (Var *) linitial(o->args);
+				Var		   *v2 = (Var *) lsecond(o->args);
+
+				if (v1->varlevelsup == 0 && v1->varno == probe_rti &&
+					v1->varattno > 0 && v2->varlevelsup == 1)
+				{
+					op = o;
+					probe = v1;
+					outer = v2;
+				}
+				else if (v2->varlevelsup == 0 && v2->varno == probe_rti &&
+						 v2->varattno > 0 && v1->varlevelsup == 1)
+				{
+					op = o;
+					probe = v2;
+					outer = v1;
+				}
+			}
+		}
+		if (op != NULL)
+		{
+			GpUnnestPair *pair = palloc_object(GpUnnestPair);
+
+			pair->op = op;
+			pair->probe = probe;
+			pair->outer = outer;
+			*pairs = lappend(*pairs, pair);
+			continue;
+		}
+		if (contain_vars_of_level(arg, 1))
+			return false;		/* a correlation of another form */
+		*rest = lappend(*rest, arg);
+	}
+	return true;
+}
+
+/*
+ * Unnest one scalar aggregate sublink of a WHERE conjunct into a join of
+ * a grouped derived table: the strict operator of the conjunct drops the
+ * rows the NULL of the empty answer dropped, and the groups of the
+ * derived table answer the rows the sublink answered.  The probe of the
+ * sublink becomes a derived table of the fromlist, the shape the slices
+ * place
+ */
+static bool
+gp_slice_unnest_one(Query *parse, Node *conj, Node **replacement)
+{
+	OpExpr	   *op = (OpExpr *) conj;
+	SubLink    *sub;
+	Query	   *q;
+	RangeTblEntry *probe_rte;
+	TargetEntry *tle;
+	List	   *pairs = NIL;
+	List	   *rest = NIL;
+	Index		probe_rti;
+	List	   *colnames = NIL;
+	Query	   *derived;
+	ListCell   *lc;
+	int			resno;
+	RangeTblEntry *s_rte;
+	Alias	   *alias;
+	Index		s_rti;
+	Var		   *aggvar;
+	Node	   *newconj;
+	ListCell   *lp;
+
+	if (!IsA(conj, OpExpr))
+		return false;
+	if (!op_strict(op->opno) || list_length(op->args) != 2)
+		return false;
+	if (IsA(linitial(op->args), SubLink))
+		sub = (SubLink *) linitial(op->args);
+	else if (IsA(lsecond(op->args), SubLink))
+		sub = (SubLink *) lsecond(op->args);
+	else
+		return false;
+	if (sub->subLinkType != EXPR_SUBLINK || sub->testexpr != NULL ||
+		!IsA(sub->subselect, Query))
+		return false;
+	q = (Query *) sub->subselect;
+
+	/* The one aggregate of one table, and nothing that cuts or reshapes */
+	if (q->commandType != CMD_SELECT || !q->hasAggs ||
+		list_length(q->targetList) != 1 ||
+		q->groupClause != NIL || q->groupingSets != NIL ||
+		q->havingQual != NULL || q->distinctClause != NIL ||
+		q->sortClause != NIL || q->limitCount != NULL ||
+		q->limitOffset != NULL || q->cteList != NIL ||
+		q->setOperations != NULL || q->hasWindowFuncs || q->hasSubLinks ||
+		q->rowMarks != NIL || q->rtable == NIL ||
+		!IsA(q->jointree, FromExpr) ||
+		list_length(q->jointree->fromlist) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef))
+		return false;
+	probe_rte = rt_fetch(((RangeTblRef *) linitial(q->jointree->fromlist))->rtindex,
+						 q->rtable);
+	if (probe_rte->rtekind != RTE_RELATION || probe_rte->tablesample != NULL)
+		return false;
+	probe_rti = ((RangeTblRef *) linitial(q->jointree->fromlist))->rtindex;
+	tle = linitial_node(TargetEntry, q->targetList);
+	if (tle->resjunk || !gp_slice_unnest_expr_null((Node *) tle->expr) ||
+		contain_vars_of_level((Node *) tle->expr, 1))
+		return false;
+	if (!gp_slice_unnest_quals(q->jointree->quals, probe_rti, &pairs, &rest) ||
+		pairs == NIL)
+		return false;
+
+	/* The derived table: the groups of the columns of the correlation */
+	derived = copyObject(q);
+	derived->jointree->quals = NULL;
+	if (rest != NIL)
+	{
+		if (list_length(rest) == 1)
+			derived->jointree->quals = linitial(rest);
+		else
+		{
+			BoolExpr   *and = makeNode(BoolExpr);
+
+			and->boolop = AND_EXPR;
+			and->args = rest;
+			and->location = -1;
+			derived->jointree->quals = (Node *) and;
+		}
+	}
+	resno = 1;
+	foreach(lp, pairs)
+	{
+		GpUnnestPair *pair = lfirst(lp);
+		TargetEntry *gtle;
+		SortGroupClause *sc;
+		Oid			sortop;
+		Oid			eqop;
+
+		get_sort_group_operators(pair->probe->vartype, true, true, false,
+								 &sortop, &eqop, NULL, NULL);
+		if (!OidIsValid(eqop))
+			return false;
+		resno++;
+		gtle = makeTargetEntry((Expr *) copyObject((Node *) pair->probe), resno,
+							   get_attname(rt_fetch(probe_rti, q->rtable)->relid,
+										   pair->probe->varattno, true),
+							   false);
+		gtle->ressortgroupref = resno - 1;
+		derived->targetList = lappend(derived->targetList, gtle);
+		sc = makeNode(SortGroupClause);
+		sc->tleSortGroupRef = gtle->ressortgroupref;
+		sc->eqop = eqop;
+		sc->sortop = sortop;
+		sc->nulls_first = false;
+		derived->groupClause = lappend(derived->groupClause, sc);
+	}
+
+	/* The columns of the derived table, for the alias of its RTE */
+	colnames = NIL;
+	foreach(lc, derived->targetList)
+	{
+		TargetEntry *dtle = lfirst_node(TargetEntry, lc);
+
+		colnames = lappend(colnames,
+						   makeString(pstrdup(dtle->resname != NULL ?
+											  dtle->resname : "?column?")));
+	}
+
+	/* The derived table joins the fromlist of the query */
+	s_rte = makeNode(RangeTblEntry);
+	s_rte->rtekind = RTE_SUBQUERY;
+	s_rte->subquery = derived;
+	alias = makeAlias("gp_unnest", colnames);
+	s_rte->alias = alias;
+	s_rte->eref = copyObject(alias);
+	s_rte->inFromCl = true;
+	s_rte->rellockmode = 0;
+	parse->rtable = lappend(parse->rtable, s_rte);
+	s_rti = list_length(parse->rtable);
+	{
+		RangeTblRef *ref = makeNode(RangeTblRef);
+
+		ref->rtindex = s_rti;
+		parse->jointree->fromlist = lappend(parse->jointree->fromlist, ref);
+	}
+
+	/* The pairs of the correlation become the conditions of the join */
+	resno = 1;
+	foreach(lp, pairs)
+	{
+		GpUnnestPair *pair = lfirst(lp);
+		OpExpr	   *join = copyObject(pair->op);
+		Var		   *svar = copyObject(pair->probe);
+		Var		   *ovar = copyObject(pair->outer);
+
+		resno++;
+		svar->varno = s_rti;
+		svar->varattno = resno;
+		svar->varlevelsup = 0;
+		svar->varnosyn = s_rti;
+		svar->varattnosyn = svar->varattno;
+		ovar->varlevelsup = 0;
+		join->args = list_make2(svar, ovar);
+		if (parse->jointree->quals == NULL)
+			parse->jointree->quals = (Node *) join;
+		else if (IsA(parse->jointree->quals, BoolExpr) &&
+				 ((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
+			((BoolExpr *) parse->jointree->quals)->args =
+				lappend(((BoolExpr *) parse->jointree->quals)->args,
+						join);
+		else
+		{
+			BoolExpr   *and = makeNode(BoolExpr);
+
+			and->boolop = AND_EXPR;
+			and->args = list_make2(parse->jointree->quals, join);
+			and->location = -1;
+			parse->jointree->quals = (Node *) and;
+		}
+	}
+
+	/* The conjunct compares with the aggregate of the derived table now */
+	aggvar = makeVar(s_rti, 1, exprType((Node *) tle->expr),
+					 exprTypmod((Node *) tle->expr),
+					 exprCollation((Node *) tle->expr), 0);
+	newconj = copyObject(conj);
+	if (IsA(linitial(((OpExpr *) newconj)->args), SubLink))
+		linitial(((OpExpr *) newconj)->args) = aggvar;
+	else
+		lsecond(((OpExpr *) newconj)->args) = aggvar;
+	*replacement = newconj;
+	return true;
+}
+
+/* The sublinks of an expression tree, their subselects unnested in turn */
+static bool
+gp_slice_unnest_sublinks_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sub = (SubLink *) node;
+
+		if (IsA(sub->subselect, Query))
+			gp_slice_unnest((Query *) sub->subselect);
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		gp_slice_unnest((Query *) node);
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_unnest_sublinks_walker,
+								  context);
+}
+
+/*
+ * Unnest the scalar aggregate sublinks of the WHERE conjuncts of the
+ * query: the sublinks become derived tables of the fromlist, which the
+ * slices place, and the per-row evaluation of the subplans goes away.
+ * The subqueries of the query unnest their own sublinks the same way
+ */
+void
+gp_slice_unnest(Query *parse)
+{
+	List	   *snapshot;
+	ListCell   *lc;
+	bool		rewritten = false;
+
+	if (parse->jointree == NULL)
+		return;
+
+	/* The queries below unnest their own sublinks first */
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+			gp_slice_unnest(rte->subquery);
+	}
+	gp_slice_unnest_sublinks_walker((Node *) parse->jointree->quals, NULL);
+	gp_slice_unnest_sublinks_walker((Node *) parse->targetList, NULL);
+
+	if (parse->jointree->quals == NULL)
+		return;
+	if (IsA(parse->jointree->quals, BoolExpr) &&
+		((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
+		snapshot = list_copy(((BoolExpr *) parse->jointree->quals)->args);
+	else
+		snapshot = list_make1(parse->jointree->quals);
+
+	/*
+	 * The rewrites append the conditions of the joins to the quals of the
+	 * query: the snapshot keeps the walk off the cells that grow
+	 */
+	foreach(lc, snapshot)
+	{
+		Node	   *old = lfirst(lc);
+		Node	   *replacement = NULL;
+
+		if (!gp_slice_unnest_one(parse, old, &replacement))
+			continue;
+		if (parse->jointree->quals == old)
+			parse->jointree->quals = replacement;
+		else if (IsA(parse->jointree->quals, BoolExpr) &&
+				 ((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
+		{
+			ListCell   *lr;
+
+			foreach(lr, ((BoolExpr *) parse->jointree->quals)->args)
+			{
+				if (lfirst(lr) == old)
+				{
+					lfirst(lr) = replacement;
+					break;
+				}
+			}
+		}
+		rewritten = true;
+	}
+	if (!rewritten)
+		return;
+
+	/* The sublinks that stay decide the mark of the query */
+	parse->hasSubLinks = gp_slice_cte_join_has_sublink((Node *) parse->jointree->quals, NULL) ||
+		gp_slice_cte_join_has_sublink((Node *) parse->targetList, NULL) ||
+		gp_slice_cte_join_has_sublink(parse->havingQual, NULL);
+}
+
+/*
  * Whether the query is a join the segments can compute: distributed tables
  * joined so that every row of the join is on one segment — hashed tables
  * of one colocation group connected by the whole key, with replicated

@@ -174,6 +174,9 @@ extern void gp_analyze(VacuumStmt *stmt);
 extern void gp_autoanalyze_check(void);
 extern void gp_stats_refresh(Node *parsetree);
 
+/* slice.c */
+extern void gp_slice_unnest(Query *parse);
+
 /* move.c */
 extern void gp_gate_bucket_shared(int colocation_id, int bucket);
 extern void gp_gate_group_shared(int colocation_id);

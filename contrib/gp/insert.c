@@ -1001,6 +1001,14 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 								boundParams, es);
 	}
 
+	/*
+	 * A scalar aggregate sublink of a WHERE conjunct unnests into a join
+	 * of a grouped derived table, the shape the slices place; the
+	 * detections below see the rewritten query
+	 */
+	if (IsUnderPostmaster && parse->commandType == CMD_SELECT)
+		gp_slice_unnest(parse);
+
 	agg_original = gp_slice_agg_query(parse);
 	if (agg_original == NULL)
 		join_original = gp_slice_join_query(parse);
