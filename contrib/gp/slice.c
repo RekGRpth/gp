@@ -1872,6 +1872,7 @@ gp_slice_make(Plan *src, Query *original, bool replicated, bool motion,
 	char	   *own = NULL;
 	char	   *ownjoin = "";
 
+
 	/*
 	 * A junk column is a grouping or a sort key that is not selected.  With
 	 * no ORDER BY it is not needed by anything above, so it is dropped from
@@ -2925,6 +2926,169 @@ gp_slice_probe_pairs(GpJoinTable *probe, List *tables, List *conds)
 	return pairs;
 }
 
+/*
+ * The placement pairs of a table inside a derived table of the fromlist:
+ * an output column of the derived table that reads a plain column of the
+ * probe, equated by a condition of the outer level with a plain column of
+ * a table of the outer level.  The rows of a group of the derived table
+ * share the values of its grouping columns, so a placement by the paired
+ * columns keeps every group whole on its segment
+ */
+static List *
+gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
+					   List *conds)
+{
+	List	   *pairs = NIL;
+	List	   *outers = NIL;
+	Index		drti = 0;
+	ListCell   *lc;
+
+	foreach(lc, original->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery == probe->query)
+		{
+			drti = foreach_current_index(lc) + 1;
+			break;
+		}
+	}
+	if (drti == 0)
+		return NIL;
+
+	/*
+	 * A cut of the rows of the derived table is a cut of its share on
+	 * every segment, not of the whole: no placement of the pairing keeps
+	 * the answer
+	 */
+	if (probe->query->limitCount != NULL || probe->query->limitOffset != NULL)
+		return NIL;
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (table->depth == 0 && !table->policy.replicated)
+			outers = lappend(outers, table);
+	}
+	foreach(lc, conds)
+	{
+		GpJoinCond *cond = lfirst(lc);
+		Node	   *qual = cond->qual;
+		List	   *andargs = NIL;
+		ListCell   *lq;
+
+		if (cond->query != original)
+		{
+			continue;
+		}
+		if (qual == NULL)
+			continue;
+		if (IsA(qual, BoolExpr) && ((BoolExpr *) qual)->boolop == AND_EXPR)
+			andargs = ((BoolExpr *) qual)->args;
+		else
+			andargs = list_make1(qual);
+		foreach(lq, andargs)
+		{
+			Node	   *arg = lfirst(lq);
+			OpExpr	   *op;
+			Var		   *dvar = NULL;
+			Var		   *ovar = NULL;
+			GpJoinTable *outer = NULL;
+			TargetEntry *tle;
+			ListCell   *lo;
+			int			i;
+
+			if (!IsA(arg, OpExpr))
+				continue;
+			op = (OpExpr *) arg;
+			if (list_length(op->args) != 2 ||
+				get_opname(op->opno) == NULL ||
+				strcmp(get_opname(op->opno), "=") != 0 ||
+				!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+				continue;
+			for (i = 0; i < 2; i++)
+			{
+				Var		   *v1 = i == 0 ? (Var *) linitial(op->args) :
+					(Var *) lsecond(op->args);
+				Var		   *v2 = i == 0 ? (Var *) lsecond(op->args) :
+					(Var *) linitial(op->args);
+
+				if (v1->varlevelsup != 0 || v1->varno != drti ||
+					v1->varattno <= 0)
+					continue;
+				foreach(lo, outers)
+				{
+					if (v2->varattno > 0 &&
+						gp_slice_join_var_owned(v2, cond->query, cond->depth,
+												cond->ancestors, lfirst(lo),
+												v2->varattno))
+					{
+						dvar = v1;
+						ovar = v2;
+						outer = lfirst(lo);
+						break;
+					}
+				}
+				if (outer != NULL)
+					break;
+			}
+			if (outer == NULL)
+			{
+				continue;
+			}
+
+			/* The output column must read a plain column of the probe */
+			if (dvar->varattno > list_length(probe->query->targetList))
+				continue;
+			tle = list_nth(probe->query->targetList, dvar->varattno - 1);
+			if (tle->resjunk || !IsA(tle->expr, Var))
+				continue;
+			{
+				Var		   *base = (Var *) tle->expr;
+				RangeTblEntry *group = rt_fetch(base->varno,
+												probe->query->rtable);
+
+				/* The parser points a grouping of GROUP BY at its RTE */
+				if (group->rtekind == RTE_GROUP && base->varattno > 0 &&
+					base->varattno <= list_length(group->groupexprs))
+				{
+					Node	   *expr = list_nth(group->groupexprs,
+												base->varattno - 1);
+
+					if (!IsA(expr, Var))
+						continue;
+					base = (Var *) expr;
+				}
+				if (base->varlevelsup != 0 || base->varno != probe->rti ||
+					base->varattno <= 0)
+					continue;
+				{
+					GpProbePair *pair = palloc_object(GpProbePair);
+
+					pair->outer = outer;
+					pair->outerattno = ovar->varattno;
+					pair->probeattno = base->varattno;
+					pairs = lappend(pairs, pair);
+				}
+			}
+		}
+	}
+	return pairs;
+}
+
+/* The placement pairs of a depth-one table: the correlation of a sublink,
+ * or the join of a derived table of the fromlist */
+static List *
+gp_slice_probe_pairs_any(GpJoinTable *probe, Query *original, List *tables,
+						 List *conds)
+{
+	List	   *pairs = gp_slice_probe_pairs(probe, tables, conds);
+
+	if (pairs == NIL)
+		pairs = gp_slice_derived_pairs(probe, original, tables, conds);
+	return pairs;
+}
+
 /* Where the rows of a table of the outer level sit after the motion of the
  * join: the map of the owner places them by the hash of the columns */
 typedef struct GpProbePlace
@@ -3018,17 +3182,19 @@ gp_slice_probe_pair_hashes(List *pairs, GpProbePlace *place, GpJoinTable *probe)
 }
 
 /*
- * The motion of a join whose correlated sublinks probe by columns that are
- * no key of the probe.  The rows an outer row can match must sit on the
- * segment of the outer row: the table the correlation reads is placed by
- * the hash of the correlation columns — by its own key, by the move of the
- * join, or by a move of its own when it is the one table of the outer
- * level — and the probe is redistributed by its own columns of the
- * correlation through the same map.  A condition of the correlation over
- * any other column is a filter of the segment and asks for no placement
+ * The motion of a join whose depth-one tables — the probes of correlated
+ * sublinks and the base tables of derived tables of the fromlist — read
+ * rows by columns that are no key of their own.  The rows an outer row
+ * can match must sit on the segment of the outer row: the table the
+ * correlation or the join of the derived table reads is placed by the
+ * hash of the paired columns — by its own key, by the move of the join,
+ * or by a move of its own when it is the one table of the outer level —
+ * and the depth-one table is redistributed by its own columns of the
+ * pairing through the same map.  A condition of a correlation over any
+ * other column is a filter of the segment and asks for no placement
  */
 static bool
-gp_slice_join_probe_motion(Query *original, List *tables, List *conds)
+gp_slice_join_probe_motion(Query *original, List *tables, List *conds, bool dry)
 {
 	List	   *outers = NIL;
 	List	   *probes = NIL;
@@ -3042,6 +3208,8 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds)
 	bool		redistributing = false;
 	ListCell   *lc;
 
+	if (!gp_slice_join_load_policies(original, tables))
+		return false;
 	foreach(lc, tables)
 	{
 		GpJoinTable *table = lfirst(lc);
@@ -3135,14 +3303,21 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds)
 	foreach(lc, probes)
 	{
 		GpJoinTable *probe = lfirst(lc);
-		List	   *pairs = gp_slice_probe_pairs(probe, tables, conds);
+		List	   *pairs = gp_slice_probe_pairs_any(probe, original, tables,
+													  conds);
 		GpJoinTable *referenced = NULL;
 		GpProbePlace *place = NULL;
 		AttrNumber *scratch = NULL;
 		ListCell   *lp;
 
+		/*
+		 * A depth-one table without a pairing keeps to the motions of the
+		 * whole tables: an uncorrelated sublink gathers whole there, and a
+		 * derived table reads its rows in the join itself, which no
+		 * placement of ours promises
+		 */
 		if (pairs == NIL)
-			continue;
+			return false;
 		foreach(lp, pairs)
 		{
 			GpProbePair *pair = lfirst(lp);
@@ -3202,7 +3377,8 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds)
 	foreach(lc, probes)
 	{
 		GpJoinTable *probe = lfirst(lc);
-		List	   *pairs = gp_slice_probe_pairs(probe, tables, conds);
+		List	   *pairs = gp_slice_probe_pairs_any(probe, original, tables,
+													  conds);
 		GpProbePlace *place = NULL;
 		AttrNumber *probe_atts = NULL;
 		ListCell   *lp;
@@ -3230,6 +3406,10 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds)
 			rewrites = lappend(rewrites, m);
 		}
 	}
+
+	/* The detection asks whether the placement can be built, not for it */
+	if (dry)
+		return true;
 
 	/* The motion of the outer level, then the probes */
 	if (columns)
@@ -5691,6 +5871,64 @@ gp_slice_join_agg_keys(Agg *agg, List *tables, Query *original,
 }
 
 /*
+ * The checks of the detection for the motions of the whole tables.  The
+ * detection skips them when depth-one tables ride along, for their
+ * placement decides at the plan; the motion of the whole tables runs only
+ * when the placement could not be built and these allow it
+ */
+static bool
+gp_slice_join_whole_ok(Query *parse, List *tables, List *conds)
+{
+	GpJoinTable *stay;
+	List	   *moves;
+
+	if (gp_slice_join_derived(parse) &&
+		!gp_slice_join_outer_mixed_level(parse) &&
+		(!gp_slice_join_all_inner_levels(tables) ||
+		 !gp_slice_join_motion_affordable(parse, tables, conds)))
+	{
+		if (!parse->hasAggs || parse->groupClause == NIL ||
+			!gp_slice_join_motion_affordable(parse, tables, conds) ||
+			gp_slice_join_derived_full(parse))
+			return false;
+	}
+	if (!gp_slice_join_colocated(parse, tables, conds) &&
+		list_length(tables) > 2 &&
+		!gp_slice_join_broadcast_component(parse, tables, conds,
+										   &stay, &moves) &&
+		!gp_slice_join_redistributable(parse, tables, conds,
+									   &stay, &moves) &&
+		!gp_slice_join_broadcastable(tables))
+		return false;
+	return true;
+}
+
+/*
+ * Whether a derived table of the fromlist cuts or reshapes its rows: a
+ * partial aggregate re-executes the derived table on every segment, and a
+ * cut of its rows there is a cut of a share, not of the whole
+ */
+static bool
+gp_slice_join_derived_cuts(Query *parse)
+{
+	ListCell   *lc;
+
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		Query	   *sub = rte->subquery;
+
+		if (rte->rtekind != RTE_SUBQUERY || sub == NULL)
+			continue;
+		if (sub->limitCount != NULL || sub->limitOffset != NULL ||
+			sub->hasWindowFuncs || sub->setOperations != NULL ||
+			sub->distinctClause != NIL || sub->groupingSets != NIL)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Whether the query is a join the segments can compute: distributed tables
  * joined so that every row of the join is on one segment — hashed tables
  * of one colocation group connected by the whole key, with replicated
@@ -5703,6 +5941,8 @@ gp_slice_join_query(Query *parse)
 {
 	List	   *tables = NIL;
 	List	   *conds = NIL;
+	bool		nested = false;
+	ListCell   *lc;
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
 		return NULL;
@@ -5719,20 +5959,40 @@ gp_slice_join_query(Query *parse)
 		return NULL;
 	if (list_length(tables) < 2)
 		return NULL;
+
+	/*
+	 * The base tables of derived tables and the probes of sublinks are
+	 * placed by the plan of the join, which the checks of the detection
+	 * cannot see
+	 */
+	foreach(lc, tables)
+	{
+		if (((GpJoinTable *) lfirst(lc))->depth > 0)
+		{
+			nested = true;
+			break;
+		}
+	}
+
 	/*
 	 * Large derived joins wait for a cost bound on their nested Motion.  A
 	 * derived outer join cannot be rewritten into Motion at the top level,
 	 * but a grouped aggregate over it can redistribute the whole derived
-	 * answer, unless a full join keeps it whole on one segment alone.
+	 * answer, unless a full join keeps it whole on one segment alone.  A
+	 * join whose depth-one tables the placement of the probes can answer
+	 * passes either way: the plan builds the motion the detection only
+	 * asks about here
 	 */
 	if (gp_slice_join_derived(parse) &&
 		!gp_slice_join_outer_mixed_level(parse) &&
 		(!gp_slice_join_all_inner_levels(tables) ||
 		 !gp_slice_join_motion_affordable(parse, tables, conds)))
 	{
-		if (!parse->hasAggs || parse->groupClause == NIL ||
-			!gp_slice_join_motion_affordable(parse, tables, conds) ||
-			gp_slice_join_derived_full(parse))
+		if ((!parse->hasAggs || parse->groupClause == NIL ||
+			 !gp_slice_join_motion_affordable(parse, tables, conds) ||
+			 gp_slice_join_derived_full(parse)) &&
+			(!nested ||
+			 !gp_slice_join_probe_motion(parse, tables, conds, true)))
 			return NULL;
 	}
 	if (!gp_slice_join_colocated(parse, tables, conds))
@@ -5740,13 +6000,16 @@ gp_slice_join_query(Query *parse)
 		GpJoinTable *stay;
 		List	   *moves;
 
-		if (gp_dispatch_in_xact() ||
-			(list_length(tables) > 2 &&
-			 !gp_slice_join_broadcast_component(parse, tables, conds,
-											 &stay, &moves) &&
-			 !gp_slice_join_redistributable(parse, tables, conds,
-											&stay, &moves) &&
-			 !gp_slice_join_broadcastable(tables)))
+		if (gp_dispatch_in_xact())
+			return NULL;
+		if (list_length(tables) > 2 &&
+			!gp_slice_join_broadcast_component(parse, tables, conds,
+											   &stay, &moves) &&
+			!gp_slice_join_redistributable(parse, tables, conds,
+										   &stay, &moves) &&
+			!gp_slice_join_broadcastable(tables) &&
+			(!nested ||
+			 !gp_slice_join_probe_motion(parse, tables, conds, true)))
 			return NULL;
 	}
 
@@ -5937,6 +6200,7 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt)
 	bool		motion = false;
 	bool		kept_rows = false;
 	bool		probes_keyed;
+	bool		colocated;
 	GpJoinTable *agg_stay = NULL;
 	GpLocus	locus;
 	List	   *tables = NIL;
@@ -6004,6 +6268,7 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			return false;
 	}
 	probes_keyed = gp_slice_join_probes_keyed(tables, conds);
+	colocated = gp_slice_join_colocated(original, tables, conds);
 
 	/*
 	 * Over libpq the fragment deparses the query and the segment replays it
@@ -6014,7 +6279,7 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	 * whole, so over libpq the slices of joins that need a motion are
 	 * refused, and the coordinator answers
 	 */
-	if (!gp_slice_join_colocated(original, tables, conds) &&
+	if (!colocated &&
 		(locus.kind == GP_LOCUS_COORDINATOR || original->hasSubLinks))
 	{
 		if (!probes_keyed)
@@ -6026,15 +6291,34 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			 * correlation through the same map
 			 */
 			if (!original->hasSubLinks ||
-				!gp_slice_join_probe_motion(original, tables, conds))
+				!gp_slice_join_probe_motion(original, tables, conds, false))
 				return false;
 		}
 		else
 		{
-			bool		motion_ok = gp_slice_join_motion(original, tables, conds,
-													 &single_segment, &agg_stay,
-													 &kept_rows);
+			bool		motion_ok = false;
+			ListCell   *lt;
 
+			/*
+			 * The base tables of derived tables of the fromlist read
+			 * their rows by the pairing of the derived table, the way the
+			 * probes of sublinks read theirs by the correlation: their
+			 * placement decides before the motions of the whole tables
+			 */
+			foreach(lt, tables)
+			{
+				if (((GpJoinTable *) lfirst(lt))->depth > 0)
+				{
+					motion_ok = gp_slice_join_probe_motion(original, tables,
+														   conds, false);
+					break;
+				}
+			}
+			if (!motion_ok &&
+				gp_slice_join_whole_ok(original, tables, conds))
+				motion_ok = gp_slice_join_motion(original, tables, conds,
+												 &single_segment, &agg_stay,
+												 &kept_rows);
 			if (!motion_ok)
 				return false;
 		}
@@ -6053,6 +6337,13 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			return false;
 		motion = true;
 	}
+	else if (!colocated)
+
+		/*
+		 * A join that is not colocated answers wrong without its motion,
+		 * whatever the locus of the plan of the coordinator
+		 */
+		return false;
 	foreach(lc, tables)
 	{
 		GpJoinTable *table = lfirst(lc);
@@ -8558,7 +8849,7 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	Agg		   *agg;
 	Query	   *remote;
 
-	if (!IsA(plan, Agg) || gp_slice_join_derived(original))
+	if (!IsA(plan, Agg) || gp_slice_join_derived_cuts(original))
 		return false;
 	agg = (Agg *) plan;
 	if (agg->numCols != list_length(original->groupClause))
