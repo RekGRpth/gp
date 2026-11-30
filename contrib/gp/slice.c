@@ -2716,6 +2716,13 @@ gp_slice_join_redistributable(Query *parse, List *tables, List *conds,
 }
 
 static bool gp_slice_hashable(Oid typid);
+static bool gp_slice_redistribute_rte(Query *remote, GpJoinTable *stay,
+									  GpJoinTable *move, bool broadcast);
+static bool gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay,
+										   GpJoinTable *move, bool broadcast,
+										   int nkeys, const AttrNumber *keyatts,
+										   const Bitmapset *needed,
+										   bool default_collation);
 
 /*
  * Whether a two-way inner join redistributes the moving side by the
@@ -2805,6 +2812,450 @@ gp_slice_join_redistributable_columns(List *tables, List *conds,
 		return true;
 	}
 	return false;
+}
+
+/* A correlation pair of a probe: a plain column of the probe equated with
+ * a plain column of a table of the outer levels */
+typedef struct GpProbePair
+{
+	GpJoinTable *outer;
+	AttrNumber	outerattno;
+	AttrNumber	probeattno;
+} GpProbePair;
+
+/*
+ * Collect the correlation pairs of a probe from one condition: an equality
+ * of a plain column of the probe with a plain column of a table of the
+ * outer levels, at the top of an AND or below it.  Conditions of any other
+ * form are filters of the segment and ask for no placement
+ */
+static void
+gp_slice_probe_pairs_walk(Node *qual, Query *condquery, int cond_depth,
+						  List *ancestors, GpJoinTable *probe, List *outers,
+						  List **pairs)
+{
+	OpExpr	   *op;
+	Var		   *vars[2];
+	GpJoinTable *outer = NULL;
+	AttrNumber	outerattno = InvalidAttrNumber;
+	AttrNumber	probeattno = InvalidAttrNumber;
+	ListCell   *lc;
+	int			i;
+
+	if (qual == NULL)
+		return;
+	if (IsA(qual, BoolExpr) && ((BoolExpr *) qual)->boolop == AND_EXPR)
+	{
+		foreach(lc, ((BoolExpr *) qual)->args)
+			gp_slice_probe_pairs_walk(lfirst(lc), condquery, cond_depth,
+									  ancestors, probe, outers, pairs);
+		return;
+	}
+	if (!IsA(qual, OpExpr))
+		return;
+	op = (OpExpr *) qual;
+	if (list_length(op->args) != 2 ||
+		get_opname(op->opno) == NULL ||
+		strcmp(get_opname(op->opno), "=") != 0 ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return;
+	vars[0] = (Var *) linitial(op->args);
+	vars[1] = (Var *) lsecond(op->args);
+
+	for (i = 0; i < 2 && outer == NULL; i++)
+	{
+		Var		   *pv = vars[i];
+		Var		   *ov = vars[1 - i];
+		ListCell   *lo;
+
+		if (pv->varattno <= 0 ||
+			!gp_slice_join_var_owned(pv, condquery, cond_depth, ancestors,
+									 probe, pv->varattno))
+			continue;
+		foreach(lo, outers)
+		{
+			GpJoinTable *t = lfirst(lo);
+
+			if (ov->varattno > 0 &&
+				gp_slice_join_var_owned(ov, condquery, cond_depth, ancestors,
+										t, ov->varattno))
+			{
+				outer = t;
+				outerattno = ov->varattno;
+				probeattno = pv->varattno;
+				break;
+			}
+		}
+	}
+	if (outer != NULL)
+	{
+		GpProbePair *pair = palloc_object(GpProbePair);
+
+		pair->outer = outer;
+		pair->outerattno = outerattno;
+		pair->probeattno = probeattno;
+		*pairs = lappend(*pairs, pair);
+	}
+}
+
+/* The correlation pairs of a probe, over every condition of its level */
+static List *
+gp_slice_probe_pairs(GpJoinTable *probe, List *tables, List *conds)
+{
+	List	   *pairs = NIL;
+	List	   *outers = NIL;
+	ListCell   *lc;
+
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (table->depth == 0 && !table->policy.replicated)
+			outers = lappend(outers, table);
+	}
+	foreach(lc, conds)
+	{
+		GpJoinCond *cond = lfirst(lc);
+
+		if (cond->query != probe->query)
+			continue;
+		gp_slice_probe_pairs_walk(cond->qual, cond->query, cond->depth,
+								  cond->ancestors, probe, outers, &pairs);
+	}
+	return pairs;
+}
+
+/* Where the rows of a table of the outer level sit after the motion of the
+ * join: the map of the owner places them by the hash of the columns */
+typedef struct GpProbePlace
+{
+	GpJoinTable *table;
+	GpJoinTable *owner;			/* the table whose map places the rows */
+	AttrNumber *cols;			/* the columns of the table the hash reads */
+	int			ncols;
+	bool		self_moved;		/* a move of its own placed the table */
+} GpProbePlace;
+
+/* One rewrite of the motion: the rows of move hash by the columns through
+ * the map of stay */
+typedef struct GpProbeMove
+{
+	GpJoinTable *stay;
+	GpJoinTable *move;
+	int			nkeys;
+	AttrNumber *keyatts;
+} GpProbeMove;
+
+/* Whether the pairs of a probe cover the placement of its outer table, and
+ * the columns of the probe in the order of the placement go to keyatts */
+static bool
+gp_slice_probe_covers(List *pairs, GpProbePlace *place, AttrNumber **keyatts)
+{
+	AttrNumber *atts = palloc_array(AttrNumber, place->ncols);
+	ListCell   *lc;
+
+	for (int i = 0; i < place->ncols; i++)
+	{
+		bool		found = false;
+
+		foreach(lc, pairs)
+		{
+			GpProbePair *pair = lfirst(lc);
+
+			if (pair->outer == place->table &&
+				pair->outerattno == place->cols[i])
+			{
+				atts[i] = pair->probeattno;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+	}
+	*keyatts = atts;
+	return true;
+}
+
+/* The columns and the collation of a pair must hash the way the placement
+ * reads them */
+static bool
+gp_slice_probe_pair_hashes(List *pairs, GpProbePlace *place, GpJoinTable *probe)
+{
+	ListCell   *lc;
+	Relation	rel1 = table_open(rt_fetch(place->table->rti,
+										   place->table->query->rtable)->relid,
+								  AccessShareLock);
+	Relation	rel2 = table_open(rt_fetch(probe->rti,
+										   probe->query->rtable)->relid,
+								  AccessShareLock);
+	bool		ok = true;
+
+	foreach(lc, pairs)
+	{
+		GpProbePair *pair = lfirst(lc);
+		Form_pg_attribute oatt;
+		Form_pg_attribute patt;
+
+		if (pair->outer != place->table)
+			continue;
+		oatt = TupleDescAttr(RelationGetDescr(rel1), pair->outerattno - 1);
+		patt = TupleDescAttr(RelationGetDescr(rel2), pair->probeattno - 1);
+		if (oatt->atttypid != patt->atttypid ||
+			!gp_slice_hashable(patt->atttypid) ||
+			(oatt->attcollation != InvalidOid &&
+			 oatt->attcollation != DEFAULT_COLLATION_OID) ||
+			(patt->attcollation != InvalidOid &&
+			 patt->attcollation != DEFAULT_COLLATION_OID))
+		{
+			ok = false;
+			break;
+		}
+	}
+	table_close(rel1, AccessShareLock);
+	table_close(rel2, AccessShareLock);
+	return ok;
+}
+
+/*
+ * The motion of a join whose correlated sublinks probe by columns that are
+ * no key of the probe.  The rows an outer row can match must sit on the
+ * segment of the outer row: the table the correlation reads is placed by
+ * the hash of the correlation columns — by its own key, by the move of the
+ * join, or by a move of its own when it is the one table of the outer
+ * level — and the probe is redistributed by its own columns of the
+ * correlation through the same map.  A condition of the correlation over
+ * any other column is a filter of the segment and asks for no placement
+ */
+static bool
+gp_slice_join_probe_motion(Query *original, List *tables, List *conds)
+{
+	List	   *outers = NIL;
+	List	   *probes = NIL;
+	List	   *places = NIL;
+	List	   *rewrites = NIL;
+	GpJoinTable *stay = NULL;
+	GpJoinTable *move = NULL;
+	AttrNumber *keyatts = NULL;
+	List	   *moves = NIL;
+	bool		columns = false;
+	bool		redistributing = false;
+	ListCell   *lc;
+
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (table->policy.replicated)
+			continue;			/* whole on every segment, wherever it sits */
+		if (table->depth == 0)
+			outers = lappend(outers, table);
+		else if (table->depth == 1)
+			probes = lappend(probes, table);
+		else
+			return false;		/* a probe of a probe keeps the coordinator */
+	}
+	if (list_length(outers) == 0 || list_length(outers) > 2 ||
+		probes == NIL)
+		return false;
+
+	/*
+	 * A sublink reads one distributed table: a join of two inside it pairs
+	 * the rows of one probe with the rows of the other, and no placement
+	 * of the correlation promises them to one segment
+	 */
+	foreach(lc, probes)
+	{
+		GpJoinTable *probe = lfirst(lc);
+		ListCell   *lc2;
+
+		foreach(lc2, probes)
+		{
+			GpJoinTable *other = lfirst(lc2);
+
+			if (other != probe && other->query == probe->query)
+				return false;
+		}
+	}
+
+	/* The motion of the tables of the outer level */
+	if (list_length(outers) == 2)
+	{
+		if (gp_slice_join_colocated(original, outers, conds))
+		{
+			/* placed by their own keys through the one map of the group */
+		}
+		else if (gp_slice_join_redistributable(original, outers, conds,
+											   &stay, &moves))
+			redistributing = true;
+		else if (gp_slice_join_redistributable_columns(outers, conds,
+													   &stay, &move, &keyatts))
+			columns = true;
+		else
+			return false;
+	}
+
+	/* The placement of every table of the outer level */
+	foreach(lc, outers)
+	{
+		GpJoinTable *t = lfirst(lc);
+		GpProbePlace *place = palloc0_object(GpProbePlace);
+
+		place->table = t;
+		if (columns && t == move)
+		{
+			place->owner = stay;
+			place->cols = keyatts;
+			place->ncols = stay->policy.nkeys;
+		}
+		else if (redistributing && t != stay)
+		{
+			place->owner = stay;
+			place->cols = t->policy.keys;
+			place->ncols = t->policy.nkeys;
+		}
+		else
+		{
+			place->owner = t;
+			place->cols = t->policy.keys;
+			place->ncols = t->policy.nkeys;
+		}
+		places = lappend(places, place);
+	}
+
+	/*
+	 * The placements first: every probe must be placed by the correlation
+	 * with its table of the outer level.  When the own key of the one
+	 * table of the outer level is no placement of the correlation, a move
+	 * of its own by the columns of the correlation through its own map
+	 * places it; the probes are checked against the final placements
+	 * below.  A probe without pairs gathers whole, the way the init plans
+	 * of the segments answer it
+	 */
+	foreach(lc, probes)
+	{
+		GpJoinTable *probe = lfirst(lc);
+		List	   *pairs = gp_slice_probe_pairs(probe, tables, conds);
+		GpJoinTable *referenced = NULL;
+		GpProbePlace *place = NULL;
+		AttrNumber *scratch = NULL;
+		ListCell   *lp;
+
+		if (pairs == NIL)
+			continue;
+		foreach(lp, pairs)
+		{
+			GpProbePair *pair = lfirst(lp);
+
+			if (referenced == NULL)
+				referenced = pair->outer;
+			else if (referenced != pair->outer)
+				return false;	/* correlated to two tables at once */
+		}
+		foreach(lp, places)
+		{
+			GpProbePlace *p = lfirst(lp);
+
+			if (p->table == referenced)
+				place = p;
+		}
+		if (place == NULL)
+			return false;
+		if (place->self_moved ||
+			gp_slice_probe_covers(pairs, place, &scratch))
+			continue;
+		if (list_length(outers) != 1 || place->owner != place->table)
+			return false;
+		{
+			ListCell   *lp2;
+			AttrNumber *cols;
+			int			ncols = 0;
+
+			cols = palloc_array(AttrNumber, list_length(pairs));
+			foreach(lp2, pairs)
+			{
+				GpProbePair *pair = lfirst(lp2);
+				bool		seen = false;
+
+				for (int i = 0; i < ncols; i++)
+					if (cols[i] == pair->outerattno)
+						seen = true;
+				if (!seen)
+					cols[ncols++] = pair->outerattno;
+			}
+			place->cols = cols;
+			place->ncols = ncols;
+		}
+		{
+			GpProbeMove *m = palloc_object(GpProbeMove);
+
+			m->stay = place->table;
+			m->move = place->table;
+			m->nkeys = place->ncols;
+			m->keyatts = place->cols;
+			rewrites = lappend(rewrites, m);
+		}
+		place->self_moved = true;
+	}
+
+	/* The probes against the final placements */
+	foreach(lc, probes)
+	{
+		GpJoinTable *probe = lfirst(lc);
+		List	   *pairs = gp_slice_probe_pairs(probe, tables, conds);
+		GpProbePlace *place = NULL;
+		AttrNumber *probe_atts = NULL;
+		ListCell   *lp;
+
+		if (pairs == NIL)
+			continue;
+		foreach(lp, places)
+		{
+			GpProbePlace *p = lfirst(lp);
+
+			if (p->table == ((GpProbePair *) linitial(pairs))->outer)
+				place = p;
+		}
+		if (place == NULL ||
+			!gp_slice_probe_covers(pairs, place, &probe_atts) ||
+			!gp_slice_probe_pair_hashes(pairs, place, probe))
+			return false;
+		{
+			GpProbeMove *m = palloc_object(GpProbeMove);
+
+			m->stay = place->owner;
+			m->move = probe;
+			m->nkeys = place->ncols;
+			m->keyatts = probe_atts;
+			rewrites = lappend(rewrites, m);
+		}
+	}
+
+	/* The motion of the outer level, then the probes */
+	if (columns)
+	{
+		if (!gp_slice_redistribute_rte_keys(original, stay, move, false,
+											stay->policy.nkeys, keyatts,
+											NULL, false))
+			return false;
+	}
+	else if (redistributing)
+	{
+		foreach(lc, moves)
+		{
+			if (!gp_slice_redistribute_rte(original, stay, lfirst(lc), false))
+				return false;
+		}
+	}
+	foreach(lc, rewrites)
+	{
+		GpProbeMove *m = lfirst(lc);
+
+		if (!gp_slice_redistribute_rte_keys(original, m->stay, m->move, false,
+											m->nkeys, m->keyatts, NULL, false))
+			return false;
+	}
+	return true;
 }
 
 /* Whether any join of the tree is a full one */
@@ -5485,6 +5936,7 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt)
 	bool		single_segment = false;
 	bool		motion = false;
 	bool		kept_rows = false;
+	bool		probes_keyed;
 	GpJoinTable *agg_stay = NULL;
 	GpLocus	locus;
 	List	   *tables = NIL;
@@ -5551,8 +6003,7 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			 gp_policy_has_coordinator(&table->policy)))
 			return false;
 	}
-	if (!gp_slice_join_probes_keyed(tables, conds))
-		return false;
+	probes_keyed = gp_slice_join_probes_keyed(tables, conds);
 
 	/*
 	 * Over libpq the fragment deparses the query and the segment replays it
@@ -5566,6 +6017,19 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	if (!gp_slice_join_colocated(original, tables, conds) &&
 		(locus.kind == GP_LOCUS_COORDINATOR || original->hasSubLinks))
 	{
+		if (!probes_keyed)
+		{
+			/*
+			 * A probe correlated by columns that are no key of its own
+			 * asks for the placement of the table it reads by the hash of
+			 * the correlation and a move of its own by the columns of the
+			 * correlation through the same map
+			 */
+			if (!original->hasSubLinks ||
+				!gp_slice_join_probe_motion(original, tables, conds))
+				return false;
+		}
+		else
 		{
 			bool		motion_ok = gp_slice_join_motion(original, tables, conds,
 													 &single_segment, &agg_stay,
@@ -5577,6 +6041,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 
 		motion = true;
 	}
+	else if (!probes_keyed)
+		return false;
 	else if (gp_slice_join_type_of(original) == JOIN_FULL &&
 			 locus.kind == GP_LOCUS_ONE_SEGMENT && !locus.replicated)
 	{
