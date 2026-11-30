@@ -66,6 +66,27 @@ like(plan_for('SELECT ps_partkey, ps_availqty FROM ps, sup, nat WHERE ps_suppkey
 like(plan_for('SELECT l_orderkey, (SELECT avg(l_quantity) FROM li l2 WHERE l2.l_partkey + 0 = li.l_partkey) FROM li'),
 	qr/GpSlice/, 'a correlation by an expression broadcasts the probe');
 
+# A scalar aggregate sublink of a WHERE conjunct with a strict operator
+# unnests into a join of a grouped derived table: no SubPlan remains
+{
+	my $plan = plan_for('SELECT p_container, sum(l_quantity) FROM li, pt WHERE p_partkey = l_partkey AND l_quantity < (SELECT 2.0*avg(l_quantity) FROM li l2 WHERE l2.l_partkey = li.l_partkey) GROUP BY p_container');
+	like($plan, qr/GpSlice/, 'the scalar aggregate sublink unnests and slices');
+	unlike($plan, qr/SubPlan/, 'and no SubPlan remains');
+}
+
+# count answers 0 over no rows and a coalesce answers its second
+# argument: neither unnests, and the answers stay the ones of the
+# coordinator
+is(run('SELECT count(*) FROM li WHERE l_quantity < (SELECT count(*) FROM li l2 WHERE l2.l_partkey = li.l_partkey)'),
+   run('SELECT count(*) FROM local_li li WHERE li.l_quantity < (SELECT count(*) FROM local_li l2 WHERE l2.l_partkey = li.l_partkey)'),
+   'a count sublink answers the same');
+is(run('SELECT count(*) FROM li WHERE l_quantity < (SELECT coalesce(avg(l_quantity), 0) FROM li l2 WHERE l2.l_partkey = li.l_partkey)'),
+   run('SELECT count(*) FROM local_li li WHERE li.l_quantity < (SELECT coalesce(avg(l_quantity), 0) FROM local_li l2 WHERE l2.l_partkey = li.l_partkey)'),
+   'a coalesce sublink answers the same');
+is(run('SELECT count(*) FROM li WHERE l_quantity < (SELECT max(l_quantity) FROM li)'),
+   run('SELECT count(*) FROM local_li li WHERE li.l_quantity < (SELECT max(l_quantity) FROM local_li)'),
+   'an uncorrelated sublink answers the same');
+
 # A derived table of the fromlist reads its base table by the pairing of
 # its join: the placement keeps every group of the grouping whole on its
 # segment, the way it places the probes of sublinks
