@@ -66,6 +66,15 @@
 /* A row from the segments costs more than one of a table */
 #define GP_GATHER_ROW_COST_FACTOR 10.0
 
+/*
+ * The size a distributed table is guessed at while no ANALYZE has run: the
+ * copy on the coordinator is empty and says nothing about the cluster, and
+ * a gather priced at a row puts a nested loop over a re-read of the whole
+ * table
+ */
+#define GP_GATHER_DEFAULT_PAGES 1000
+#define GP_GATHER_DEFAULT_ROWS 100000.0
+
 static set_rel_pathlist_hook_type prev_set_rel_pathlist = NULL;
 static bool fragment_plan = false;
 
@@ -908,15 +917,21 @@ gp_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	/*
 	 * The table itself is empty here.  ANALYZE imports the sizes of the
 	 * cluster into pg_class, but the ordinary heap estimate still looks at
-	 * that empty file.  Recompute the sizes before making the only path.
+	 * that empty file.  Recompute the sizes before making the only path;
+	 * while no ANALYZE has run, the guess stands in for them
 	 */
 	relation = table_open(rte->relid, NoLock);
 	if (relation->rd_rel->reltuples >= 0)
 	{
 		rel->pages = relation->rd_rel->relpages;
 		rel->tuples = relation->rd_rel->reltuples;
-		set_baserel_size_estimates(root, rel);
 	}
+	else
+	{
+		rel->pages = GP_GATHER_DEFAULT_PAGES;
+		rel->tuples = GP_GATHER_DEFAULT_ROWS;
+	}
+	set_baserel_size_estimates(root, rel);
 	table_close(relation, NoLock);
 
 	if (rte->tablesample != NULL)

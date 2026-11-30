@@ -24,6 +24,8 @@
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_index.h"
+#include "commands/extension.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -33,6 +35,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 #include "gp.h"
@@ -509,6 +512,243 @@ gp_autoanalyze_check(void)
 				errmsg("the automatic analyze of the cluster failed"),
 				errdetail("The statistics stay as they were; the next "
 						  "statement checks again."));
+	}
+	PG_END_TRY();
+}
+
+/* The relids of every distributed table */
+static List *
+gp_stats_all_relids(void)
+{
+	List	   *relids = NIL;
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	/* Without the extension in the database nothing is distributed */
+	if (!OidIsValid(get_extension_oid("gp", true)))
+		return NIL;
+
+	/* A failure must not leave the connection of SPI open */
+	PG_TRY();
+	{
+		SPI_connect();
+		if (SPI_execute("SELECT relid FROM gp.distribution_policy ORDER BY relid",
+						true, 0) != SPI_OK_SELECT)
+			elog(ERROR, "could not list the distributed relations");
+		MemoryContextSwitchTo(oldcontext);
+		for (uint64 i = 0; i < SPI_processed; i++)
+		{
+			bool		isnull;
+			Oid			relid = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i],
+														SPI_tuptable->tupdesc, 1, &isnull));
+
+			if (!isnull)
+				relids = lappend_oid(relids, relid);
+		}
+		SPI_finish();
+	}
+	PG_CATCH();
+	{
+		SPI_finish();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return relids;
+}
+
+/*
+ * The statistics of the cluster after the maintenance of a table.  CREATE
+ * INDEX, REINDEX, CLUSTER and VACUUM count the rows they see and write the
+ * count into the pg_class row of the table; the copy of a distributed table
+ * on the coordinator is empty, so the run of such a statement here writes
+ * zeros over the statistics of the cluster, and the planner starts to price
+ * every gather of the table at a row.  The import runs again for the
+ * distributed tables the statement touched.  VACUUM and REINDEX of a schema
+ * or the database run their work in transactions of their own and return
+ * with none open, or with one that has no snapshot, so the import makes
+ * what it needs.  A failure warns and leaves the zeros: the statement
+ * itself has done its work
+ */
+void
+gp_stats_refresh(Node *parsetree)
+{
+	List	   *relids = NIL;
+	List	   *distributed = NIL;
+	ListCell   *lc;
+	MemoryContext ctx = CurrentMemoryContext;
+	volatile bool started = false;
+	volatile bool snapshot = false;
+	volatile bool connected = false;
+
+	PG_TRY();
+	{
+		if (!IsTransactionState())
+		{
+			StartTransactionCommand();
+			started = true;
+		}
+		if (!ActiveSnapshotSet())
+		{
+			PushActiveSnapshot(GetTransactionSnapshot());
+			snapshot = true;
+		}
+
+		/* The tables whose pg_class the statement may have written */
+		switch (nodeTag(parsetree))
+		{
+			case T_IndexStmt:
+				{
+					IndexStmt  *stmt = (IndexStmt *) parsetree;
+					Oid			relid = RangeVarGetRelid(stmt->relation,
+														 NoLock, true);
+
+					if (OidIsValid(relid))
+						relids = lappend_oid(relids, relid);
+				}
+				break;
+			case T_ReindexStmt:
+				{
+					ReindexStmt *stmt = (ReindexStmt *) parsetree;
+					Oid			relid;
+
+					/* The catalogs of the system keep their own statistics */
+					if (stmt->kind == REINDEX_OBJECT_SCHEMA &&
+						(strcmp(stmt->name, "pg_catalog") == 0 ||
+						 strncmp(stmt->name, "pg_temp", 7) == 0))
+						break;
+
+					/* A schema or the database rebuilds too many to name */
+					if (stmt->kind == REINDEX_OBJECT_SCHEMA ||
+						stmt->kind == REINDEX_OBJECT_DATABASE)
+					{
+						relids = gp_stats_all_relids();
+						break;
+					}
+					/* The system catalogs stay as they are */
+					if (stmt->kind != REINDEX_OBJECT_INDEX &&
+						stmt->kind != REINDEX_OBJECT_TABLE)
+						break;
+					relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+					if (stmt->kind == REINDEX_OBJECT_INDEX && OidIsValid(relid))
+					{
+						/*
+						 * The statement names the index; the statistics
+						 * belong to its table
+						 */
+						HeapTuple	tuple = SearchSysCache1(INDEXRELID,
+															ObjectIdGetDatum(relid));
+
+						relid = InvalidOid;
+						if (HeapTupleIsValid(tuple))
+						{
+							relid = ((Form_pg_index) GETSTRUCT(tuple))->indrelid;
+							ReleaseSysCache(tuple);
+						}
+					}
+					if (OidIsValid(relid))
+						relids = lappend_oid(relids, relid);
+				}
+				break;
+			case T_RepackStmt:
+				{
+					RepackStmt *stmt = (RepackStmt *) parsetree;
+
+					if (stmt->relation == NULL)
+						relids = gp_stats_all_relids();
+					else if (stmt->relation->relation != NULL)
+					{
+						Oid			relid = RangeVarGetRelid(stmt->relation->relation,
+															 NoLock, true);
+
+						if (OidIsValid(relid))
+							relids = lappend_oid(relids, relid);
+					}
+				}
+				break;
+			case T_VacuumStmt:
+				{
+					VacuumStmt *stmt = (VacuumStmt *) parsetree;
+					bool		only_db_stats = false;
+					ListCell   *lc2;
+
+					/* ONLY_DATABASE_STATS touches no table */
+					foreach(lc2, stmt->options)
+					{
+						DefElem    *opt = lfirst_node(DefElem, lc2);
+
+						if (strcmp(opt->defname, "only_database_stats") == 0)
+							only_db_stats = true;
+					}
+					if (only_db_stats)
+						break;
+
+					if (stmt->rels == NIL)
+						relids = gp_stats_all_relids();
+					else
+					{
+						foreach(lc2, stmt->rels)
+						{
+							VacuumRelation *vrel = lfirst_node(VacuumRelation, lc2);
+							Oid			relid = RangeVarGetRelid(vrel->relation,
+																NoLock, true);
+
+							if (OidIsValid(relid))
+								relids = lappend_oid(relids, relid);
+						}
+					}
+				}
+				break;
+			default:
+				break;
+		}
+
+		/* Only the distributed tables pay for the import */
+		foreach(lc, relids)
+		{
+			GpPolicy	policy;
+
+			if (gp_policy_get(lfirst_oid(lc), &policy))
+				distributed = lappend_oid(distributed, lfirst_oid(lc));
+		}
+
+		if (distributed != NIL)
+		{
+			SPI_connect();
+			connected = true;
+			foreach(lc, distributed)
+				gp_stats_import(lfirst_oid(lc));
+			SPI_finish();
+			connected = false;
+		}
+
+		if (snapshot)
+		{
+			PopActiveSnapshot();
+			snapshot = false;
+		}
+		if (started)
+			CommitTransactionCommand();
+		else if (distributed != NIL)
+			CommandCounterIncrement();
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(ctx);
+		edata = CopyErrorData();
+		FlushErrorState();
+		if (connected)
+			SPI_finish();
+		if (started)
+			AbortCurrentTransaction();
+		else if (snapshot)
+			PopActiveSnapshot();
+		ereport(WARNING,
+				errcode(ERRCODE_INTERNAL_ERROR),
+				errmsg("could not restore the statistics of the cluster"),
+				errdetail("The statistics of a table may count its empty "
+						  "copy on the coordinator; ANALYZE restores them.  "
+						  "The import failed with: %s", edata->message));
 	}
 	PG_END_TRY();
 }

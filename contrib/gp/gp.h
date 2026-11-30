@@ -172,6 +172,7 @@ extern bool gp_slice_insert_motion(Query *parse, bool *motion);
 /* stats.c */
 extern void gp_analyze(VacuumStmt *stmt);
 extern void gp_autoanalyze_check(void);
+extern void gp_stats_refresh(Node *parsetree);
 
 /* move.c */
 extern void gp_gate_bucket_shared(int colocation_id, int bucket);

@@ -135,6 +135,7 @@ tests += {
       't/074_derived_mixed.pl',
       't/075_ownership_reads.pl',
       't/076_repair_moves.pl',
+      't/077_stats_upkeep.pl',
     ],
   },
 }
