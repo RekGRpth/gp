@@ -284,8 +284,8 @@ _PG_init(void)
 							 "Objects of a segment get their OIDs from the coordinator, so this is for maintenance only.",
 							 &gp_allow_local_ddl,
 							 false,
-							 PGC_SUSET,
-							 0,
+							 PGC_USERSET,
+							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE,
 							 NULL,
 							 NULL,
 							 NULL);
