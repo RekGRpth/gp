@@ -2330,8 +2330,10 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 		{
 			List	   *nested;
 
-			/* Keep the ownership and the ancestry of one derived FROM level */
-			if (depth > 0 || rte->subquery == NULL)
+			/* Keep the ownership and the ancestry of every derived level;
+			 * a lateral reads the rows of the levels above one by one,
+			 * and no placement of whole tables answers it */
+			if (rte->subquery == NULL || rte->lateral)
 				return false;
 			nested = lappend(list_copy(ancestors), query);
 			return gp_slice_join_from_depth(rte->subquery, depth + 1,
@@ -3239,8 +3241,17 @@ gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
 				continue;
 			{
 				Var		   *base = (Var *) tle->expr;
-				RangeTblEntry *group = rt_fetch(base->varno,
-												probe->query->rtable);
+				RangeTblEntry *group;
+
+				/*
+				 * A lateral reads the levels above by its output: such a
+				 * column is no column of the probe, and its index is of
+				 * the range table of the level it reads
+				 */
+				if (base->varlevelsup != 0 ||
+					base->varno > list_length(probe->query->rtable))
+					continue;
+				group = rt_fetch(base->varno, probe->query->rtable);
 
 				/* The parser points a grouping of GROUP BY at its RTE */
 				if (group->rtekind == RTE_GROUP && base->varattno > 0 &&
