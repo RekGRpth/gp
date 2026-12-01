@@ -49,7 +49,7 @@ sub moves_smaller
 {
 	my ($query, $table, $description) = @_;
 
-	like(plan_for($query), qr/::text\) \Q$table\E\(/, $description);
+	like(plan_for($query), qr/::text, \d+\) \Q$table\E\(/, $description);
 }
 
 moves_smaller('SELECT big.a, small.v FROM big JOIN small ON big.a = small.a',

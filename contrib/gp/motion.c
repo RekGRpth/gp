@@ -57,6 +57,7 @@
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "nodes/pathnodes.h"
+#include "nodes/supportnodes.h"
 #include "nodes/value.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
@@ -685,6 +686,45 @@ gp_peer_query(PG_FUNCTION_ARGS)
  * call, in a session of its own: the guards are the ones the workers kept, and the executor checks
  * the permissions of the caller as for any query
  */
+/*
+ * The rows the motion of a redistributed join pulls to a segment: the
+ * planner of the coordinator writes the estimate into the call of
+ * gp.peer_query, and the planner of the segment reads it here instead of
+ * guessing by the default of a set-returning function
+ */
+PG_FUNCTION_INFO_V1(gp_peer_query_rows);
+
+Datum
+gp_peer_query_rows(PG_FUNCTION_ARGS)
+{
+	Node	   *rawreq = (Node *) PG_GETARG_POINTER(0);
+
+	if (IsA(rawreq, SupportRequestRows))
+	{
+		SupportRequestRows *req = (SupportRequestRows *) rawreq;
+
+		if (IsA(req->node, FuncExpr))
+		{
+			List	   *args = ((FuncExpr *) req->node)->args;
+
+			if (list_length(args) == 2 && IsA(lsecond(args), Const))
+			{
+				Const	   *est = (Const *) lsecond(args);
+
+				if (!est->constisnull && est->consttype == INT4OID &&
+					DatumGetInt32(est->constvalue) > 0)
+				{
+					req->rows = (double) DatumGetInt32(est->constvalue);
+					PG_RETURN_POINTER(req);
+				}
+			}
+		}
+	}
+
+	/* The planner falls back to the prorows of the function */
+	return (Datum) 0;
+}
+
 PG_FUNCTION_INFO_V1(gp_fragment_exec);
 
 Datum
