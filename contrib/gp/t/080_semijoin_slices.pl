@@ -61,6 +61,29 @@ foreach my $pair (@queries)
 	   "the same answer as on the coordinator: " . substr($pair->[0], 0, 60) . "...");
 }
 
+# The rows of the answer keep the placement of the left side: a broadcast
+# of the left side answers every kept row once per segment that holds a
+# match of the right side, and the right side distributed by a column of
+# its own scatters the matches of one value over the segments.  The
+# nesting keeps the placement of the probes from answering this shape, so
+# the broadcast of the whole tables builds the motion
+run(<<'DDL');
+CREATE TABLE t4 (a int, b int);
+SELECT gp.distribute('t4', ARRAY['b']);
+INSERT INTO t4 SELECT g % 500 + 1, g FROM generate_series(1, 3000) g;
+CREATE TABLE t5 (c int, d int);
+SELECT gp.distribute('t5', ARRAY['d']);
+INSERT INTO t5 SELECT g, g FROM generate_series(1, 500) g;
+CREATE TABLE l4 AS SELECT * FROM t4;
+CREATE TABLE l5 AS SELECT * FROM t5;
+ANALYZE t4; ANALYZE t5;
+DDL
+like(plan_for('SELECT t1.b FROM t1, t2 WHERE t1.a = t2.a AND t1.a IN (SELECT a FROM t4 WHERE b IN (SELECT c FROM t5))'),
+	qr/GpSlice/, 'a nested semi join by foreign columns rides the segments');
+is(run('SELECT t1.b, t2.c FROM t1, t2 WHERE t1.a = t2.a AND t1.a IN (SELECT a FROM t4 WHERE b IN (SELECT c FROM t5)) ORDER BY t1.b, t2.c'),
+   run('SELECT t1.b, t2.c FROM l1 t1, l2 t2 WHERE t1.a = t2.a AND t1.a IN (SELECT a FROM l4 t4 WHERE b IN (SELECT c FROM l5 t5)) ORDER BY t1.b, t2.c'),
+   'the left side is not multiplied by the segments of the right one');
+
 $_->stop foreach (@segments, $coordinator);
 
 done_testing();
