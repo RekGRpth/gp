@@ -2179,6 +2179,34 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 {
 	JoinExpr   *join;
 
+	/*
+	 * The planner pulls a subquery of the fromlist up into the query in
+	 * place: its FromExpr stands where the reference to it stood, and
+	 * the tables of the level join the tables of the query
+	 */
+	if (IsA(node, FromExpr))
+	{
+		FromExpr   *from = (FromExpr *) node;
+		ListCell   *lf;
+
+		foreach(lf, from->fromlist)
+		{
+			if (!gp_slice_join_collect(lfirst(lf), query, depth, ancestors,
+									   tables, conds))
+				return false;
+		}
+		if (from->quals != NULL)
+		{
+			GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+			cond->query = query;
+			cond->qual = from->quals;
+			cond->depth = depth;
+			cond->ancestors = ancestors;
+			*conds = lappend(*conds, cond);
+		}
+		return true;
+	}
 	if (IsA(node, RangeTblRef))
 	{
 		Index		rti = ((RangeTblRef *) node)->rtindex;
@@ -5216,13 +5244,45 @@ gp_slice_join_motion_affordable(Query *parse, List *tables, List *conds)
 		(double) nmoved * (double) nsegments * GP_MOTION_LAUNCH_ROWS;
 }
 
+/* Whether the node of the join tree references a subquery of the fromlist */
+static bool
+gp_slice_join_tree_subquery(Node *node, Query *parse)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, RangeTblRef))
+	{
+		RangeTblEntry *rte = rt_fetch(((RangeTblRef *) node)->rtindex,
+									  parse->rtable);
+
+		return rte->rtekind == RTE_SUBQUERY;
+	}
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+		{
+			if (gp_slice_join_tree_subquery(lfirst(lc), parse))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(node, JoinExpr))
+		return gp_slice_join_tree_subquery(((JoinExpr *) node)->larg, parse) ||
+			gp_slice_join_tree_subquery(((JoinExpr *) node)->rarg, parse);
+	return false;
+}
+
+/*
+ * Whether a subquery of the fromlist stands in the join tree of the
+ * query: the planner pulls a subquery up in place, and the entry of its
+ * range table outlives the reference to it
+ */
 static bool
 gp_slice_join_derived(Query *parse)
 {
-	foreach_node(RangeTblEntry, rte, parse->rtable)
-		if (rte->rtekind == RTE_SUBQUERY)
-			return true;
-	return false;
+	return gp_slice_join_tree_subquery((Node *) parse->jointree, parse);
 }
 
 /* The mixed kind of the outer joins of a level, declared below */
@@ -5913,6 +5973,8 @@ gp_slice_join_derived_cuts(Query *parse)
 {
 	ListCell   *lc;
 
+	if (!gp_slice_join_derived(parse))
+		return false;
 	foreach(lc, parse->rtable)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
@@ -6714,7 +6776,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	 * refused, and the coordinator answers
 	 */
 	if (!colocated &&
-		(locus.kind == GP_LOCUS_COORDINATOR || original->hasSubLinks))
+		(locus.kind == GP_LOCUS_COORDINATOR ||
+		 locus.kind == GP_LOCUS_ONE_SEGMENT || original->hasSubLinks))
 	{
 		if (!probes_keyed)
 		{
@@ -7184,7 +7247,8 @@ gp_slice_subquery_walk(Query *parse, Plan **planp, bool sort_above)
 			!gp_slice_join_sublinks(candidate, &tables, &conds))
 			return gp_locus_make(GP_LOCUS_COORDINATOR);
 		if (!gp_slice_join_colocated(candidate, tables, conds) &&
-			(locus.kind == GP_LOCUS_COORDINATOR || candidate->hasSubLinks))
+			(locus.kind == GP_LOCUS_COORDINATOR ||
+			 locus.kind == GP_LOCUS_ONE_SEGMENT || candidate->hasSubLinks))
 		{
 			if (candidate->hasSubLinks && candidate->hasAggs)
 				return gp_locus_make(GP_LOCUS_COORDINATOR);
@@ -9322,9 +9386,11 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	Agg		   *agg;
 	Query	   *remote;
 
-	if (!IsA(plan, Agg) || gp_slice_join_derived_cuts(original)) return false;
+	if (!IsA(plan, Agg) || gp_slice_join_derived_cuts(original))
+		return false;
 	agg = (Agg *) plan;
-	if (agg->numCols != list_length(original->groupClause)) return false;
+	if (agg->numCols != list_length(original->groupClause))
+		return false;
 
 	state.aggs = NIL;
 	state.avgs = NIL;
@@ -9389,7 +9455,8 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	gp_partial_walker((Node *) original->targetList, &state);
 	if (state.ok)
 		gp_partial_walker((Node *) original->havingQual, &state);
-	if (!state.ok || (state.aggs == NIL && state.avgs == NIL)) return false;
+	if (!state.ok || (state.aggs == NIL && state.avgs == NIL))
+		return false;
 
 	remote = copyObject(original);
 	remote->targetList = NIL;
@@ -9425,10 +9492,12 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	gp_partial_walker((Node *) agg->plan.targetlist, &finalstate);
 	if (finalstate.ok)
 		gp_partial_walker((Node *) agg->plan.qual, &finalstate);
-	if (!finalstate.ok || finalstate.aggs == NIL) return false;
+	if (!finalstate.ok || finalstate.aggs == NIL)
+		return false;
 
 	if (!gp_slice_partial_finish(agg, &finalstate, remote, motion,
-								 agg->plan.targetlist, agg->plan.qual, 0)) return false;
+								 agg->plan.targetlist, agg->plan.qual, 0))
+		return false;
 	/* Partial groups from different segments are not sorted by group key */
 	agg->aggstrategy = AGG_HASHED;
 	if (original->sortClause != NIL && !sort_above)
