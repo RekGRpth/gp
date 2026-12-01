@@ -49,7 +49,7 @@ sub moves_smaller
 {
 	my ($query, $table, $description) = @_;
 
-	like(plan_for($query), qr/::text, \d+\) \Q$table\E\(/, $description);
+	like(plan_for($query), qr/gp\.motion_scan\(\Q$table\E\./, $description);
 }
 
 moves_smaller('SELECT big.a, small.v FROM big JOIN small ON big.a = small.a',
@@ -62,8 +62,9 @@ moves_smaller('SELECT big.a, small.v FROM small JOIN big ON small.a + 0 = big.a'
 	'small', 'broadcast moves the smaller table in either order');
 moves_smaller('SELECT big.a, small.v FROM small CROSS JOIN big',
 	'small', 'a cross join broadcasts the smaller table');
-moves_smaller('SELECT small.a, big.v FROM small LEFT JOIN big ON small.a = big.a',
-	'big', 'an outer join still broadcasts its null-supplying side');
+like(plan_for('SELECT small.a, big.v FROM small LEFT JOIN big ON small.a = big.a'),
+	qr/::text, \d+\) big\(/,
+	'an outer join still broadcasts its null-supplying side');
 like(plan_for('SELECT big.a, count(*) FROM big JOIN small ON big.a + 0 = small.a GROUP BY big.a'),
 	qr/GpSlice/, 'an aggregate by the stationary side remains local');
 like(plan_for('SELECT small.a, count(*) FROM big JOIN small ON big.a + 0 = small.a GROUP BY small.a'),

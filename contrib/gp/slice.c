@@ -706,9 +706,9 @@ gp_slice_sort_target(Query *original, Sort *sort)
 static bool
 gp_slice_mutable_checker(Oid func_id, void *context)
 {
-	Oid			peer_query_oid = *((Oid *) context);
+	Oid		   *transports = (Oid *) context;
 
-	return func_id != peer_query_oid &&
+	return func_id != transports[0] && func_id != transports[1] &&
 		func_volatile(func_id) != PROVOLATILE_IMMUTABLE;
 }
 
@@ -766,7 +766,14 @@ gp_slice_autonomous(Query *query)
 
 	peer_query_oid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
 								  CStringGetDatum("gp.peer_query(text)")));
-	return !gp_slice_mutable_walker((Node *) query, &peer_query_oid);
+	{
+		Oid			transports[2];
+
+		transports[0] = peer_query_oid;
+		transports[1] = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+										CStringGetDatum("gp.motion_scan(anyelement,text,integer)")));
+		return !gp_slice_mutable_walker((Node *) query, transports);
+	}
 }
 
 /*
@@ -4301,6 +4308,93 @@ gp_slice_join_type_of(Query *parse)
 }
 
 /*
+ * Whether the range table entry stands on the null-supplying side of an
+ * outer join of the tree: a condition of the WHERE clause on such an
+ * entry is no restriction of its scan, and the marker of a motion there
+ * would filter the null-extended rows
+ */
+static bool
+gp_slice_join_null_supplied(Node *node, Index rti)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, FromExpr))
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((FromExpr *) node)->fromlist)
+		{
+			if (gp_slice_join_null_supplied(lfirst(lc), rti))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *join = (JoinExpr *) node;
+
+		if ((join->jointype == JOIN_LEFT || join->jointype == JOIN_FULL) &&
+			gp_slice_join_tree_refs(join->rarg, rti))
+			return true;
+		if ((join->jointype == JOIN_RIGHT || join->jointype == JOIN_FULL) &&
+			gp_slice_join_tree_refs(join->larg, rti))
+			return true;
+		return gp_slice_join_null_supplied(join->larg, rti) ||
+			gp_slice_join_null_supplied(join->rarg, rti);
+	}
+	return false;
+}
+
+/*
+ * Whether the conditions of the query already carry the marker of a
+ * motion of the table: the rewrite of a table runs once, but the
+ * machinery of the init plans reaches the same rewrite twice
+ */
+static bool
+gp_slice_motion_marked(Node *node, Index rti)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, List))
+	{
+		ListCell   *lc;
+
+		foreach(lc, (List *) node)
+		{
+			if (gp_slice_motion_marked(lfirst(lc), rti))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR)
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((BoolExpr *) node)->args)
+		{
+			if (gp_slice_motion_marked(lfirst(lc), rti))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *func = (FuncExpr *) node;
+
+		if (func->funcresulttype == BOOLOID &&
+			list_length(func->args) == 3 &&
+			IsA(linitial(func->args), Var) &&
+			((Var *) linitial(func->args))->varno == rti &&
+			IsA(lsecond(func->args), Const) &&
+			((Const *) lsecond(func->args))->consttype == TEXTOID &&
+			IsA(lthird(func->args), Const) &&
+			((Const *) lthird(func->args))->consttype == INT4OID)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Rewrite the table that moves into a pull of its rows from every segment:
  * the segment runs the query, and the function asks every segment — itself
  * among them — for the rows.  An inner join needs only the rows that the
@@ -4333,6 +4427,8 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	Const	   *est;
 	Oid			peer_query_oid;
 	double		rows;
+	bool		marked;
+	Var		   *markvar = NULL;
 
 	/*
 	 * The rows that stay keep to the buckets of the hash of their key: a
@@ -4421,6 +4517,39 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	 * function of gp.peer_query instead of guessing
 	 */
 	rows = rel->rd_rel->reltuples;
+
+	/*
+	 * A table of the query that no outer join supplies with nulls keeps
+	 * its entry, and the marker of the motion rides a condition of the
+	 * WHERE clause: the planner of the segment reads the fragment from
+	 * the call and answers the table with the pull of the motion, and
+	 * the join keeps the statistics of the real table.  The entry of a
+	 * null-supplying table becomes a function of its own instead: a
+	 * condition of the WHERE clause there would filter the
+	 * null-extended rows
+	 */
+	/*
+	 * The tables of a query with sublinks keep the function form: the
+	 * probes of the sublinks and the pieces of a partial aggregate
+	 * deparse the query in parts, and the marker of a motion is no part
+	 * they know
+	 */
+	marked = rte->rtekind == RTE_RELATION && nkeys >= 1 &&
+		!remote->hasSubLinks &&
+		!gp_slice_join_null_supplied((Node *) remote->jointree, move->rti);
+	if (marked &&
+		gp_slice_motion_marked(remote->jointree->quals, move->rti))
+	{
+		table_close(rel, AccessShareLock);
+		return true;
+	}
+	if (marked)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, keyatts[0] - 1);
+
+		markvar = makeVar(move->rti, keyatts[0], att->atttypid,
+						  att->atttypmod, att->attcollation, 0);
+	}
 	table_close(rel, AccessShareLock);
 
 	peer_query_oid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
@@ -4456,6 +4585,39 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 		est = makeConst(INT4OID, -1, InvalidOid, 4,
 						Int32GetDatum(estimate), false, true);
 	}
+
+	if (marked)
+	{
+		Node	   *quals;
+
+		func = makeNode(FuncExpr);
+		func->funcid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+										CStringGetDatum("gp.motion_scan(anyelement,text,integer)")));
+		func->funcresulttype = BOOLOID;
+		func->funcretset = false;
+		func->funcvariadic = false;
+		func->funcformat = COERCE_EXPLICIT_CALL;
+		func->funccollid = InvalidOid;
+		func->inputcollid = DEFAULT_COLLATION_OID;
+		func->args = list_make3(markvar, arg, est);
+
+		quals = remote->jointree->quals;
+		if (quals != NULL && IsA(quals, List))
+			quals = (Node *) make_ands_explicit((List *) quals);
+		if (quals == NULL)
+			remote->jointree->quals = (Node *) func;
+		else
+		{
+			BoolExpr   *and = makeNode(BoolExpr);
+
+			and->boolop = AND_EXPR;
+			and->args = list_make2(quals, func);
+			and->location = -1;
+			remote->jointree->quals = (Node *) and;
+		}
+		return true;
+	}
+
 	func = makeNode(FuncExpr);
 	func->funcid = peer_query_oid;
 	func->funcresulttype = RECORDOID;
