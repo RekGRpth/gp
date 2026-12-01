@@ -609,6 +609,20 @@ RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'gp_peer_query'
 LANGUAGE C VOLATILE;
 
+-- The rows of the motion, as the planner of the coordinator estimates
+-- them: the estimate rides in the call, and the planner of the segment
+-- reads it here instead of guessing by the default of a set-returning
+-- function
+CREATE FUNCTION gp.peer_query_rows(internal)
+RETURNS internal
+AS 'MODULE_PATHNAME', 'gp_peer_query_rows'
+LANGUAGE C STRICT;
+
+CREATE FUNCTION gp.peer_query(sql text, rows integer)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME', 'gp_peer_query'
+LANGUAGE C VOLATILE SUPPORT gp.peer_query_rows;
+
 -- Execute the serialized fragment of a query in this session and answer its
 -- rows.  The pull of a motion asks every peer for its fragment with this
 -- call in a session of its own, instead of the workers of the interconnect.

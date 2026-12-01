@@ -28,6 +28,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "commands/defrem.h"
@@ -593,13 +595,11 @@ gp_slice_query_copy(Query *parse)
 
 		/*
 		 * The planner clears the query of an entry it pulled up in
-		 * place, and the motion of such a level answers slower than the
-		 * coordinator plans it: the segment replans the text of the
-		 * slice, and the estimates of the function scans of the motion
-		 * mislead it.  The coordinator keeps the whole until the
-		 * estimates of the segments learn the rows of the motion
+		 * place: a dead entry copies as it is, and a live one without
+		 * its query cannot be read
 		 */
-		if (rte->rtekind == RTE_SUBQUERY && rte->subquery == NULL)
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery == NULL &&
+			gp_slice_join_tree_refs((Node *) parse->jointree, rti))
 			return NULL;
 		if (rte->rtekind == RTE_JOIN &&
 			list_length(rte->joinaliasvars) != list_length(rte->eref->colnames))
@@ -3926,7 +3926,9 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	RangeTblFunction *rtf;
 	FuncExpr   *func;
 	Const	   *arg;
+	Const	   *est;
 	Oid			peer_query_oid;
+	double		rows;
 
 	/*
 	 * The rows that stay keep to the buckets of the hash of their key: a
@@ -4008,12 +4010,48 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 						 map.data, stay->policy.nbuckets,
 						 keys.len > 0 ? ", " : "", keys.data);
 	}
+	/*
+	 * The rows the segment pulls for itself: the whole table of a
+	 * broadcast, the share of the buckets of a redistribution.  The
+	 * planner of the segment reads the estimate through the support
+	 * function of gp.peer_query instead of guessing
+	 */
+	rows = rel->rd_rel->reltuples;
 	table_close(rel, AccessShareLock);
 
 	peer_query_oid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
-														  CStringGetDatum("gp.peer_query(text)")));
+														  CStringGetDatum("gp.peer_query(text,integer)")));
 	arg = makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
 					PointerGetDatum(cstring_to_text(gp_fragment_plan(sql.data))), false, false);
+
+	{
+		int			nsegments = 1;
+		int			estimate = 0;
+
+		if (rows > 0)
+		{
+			if (broadcast)
+				estimate = (int) ceil(rows);
+			else
+			{
+				for (int i = 1; i < stay->policy.nbuckets; i++)
+				{
+					bool		seen = false;
+
+					for (int j = 0; j < i; j++)
+						if (stay->policy.map[j] == stay->policy.map[i])
+							seen = true;
+					if (!seen)
+						nsegments++;
+				}
+				estimate = (int) ceil(rows / nsegments);
+			}
+			if (estimate < 1)
+				estimate = 1;
+		}
+		est = makeConst(INT4OID, -1, InvalidOid, 4,
+						Int32GetDatum(estimate), false, true);
+	}
 	func = makeNode(FuncExpr);
 	func->funcid = peer_query_oid;
 	func->funcresulttype = RECORDOID;
@@ -4022,7 +4060,7 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	func->funcformat = COERCE_EXPLICIT_CALL;
 	func->funccollid = InvalidOid;
 	func->inputcollid = DEFAULT_COLLATION_OID;
-	func->args = list_make1(arg);
+	func->args = list_make2(arg, est);
 
 	rtf = makeNode(RangeTblFunction);
 	rtf->funccolcount = list_length(coltypes);
