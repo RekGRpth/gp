@@ -82,6 +82,7 @@ typedef struct GpSliceState
 } GpSliceState;
 
 static Node *gp_slice_create_state(CustomScan *cscan);
+static bool gp_slice_join_tree_refs(Node *node, Index rti);
 
 static const CustomScanMethods gp_slice_plan_methods = {
 	.CustomName = "GpSlice",
@@ -536,18 +537,107 @@ gp_locus_plan(Plan *plan, List *rtable, List *subplans)
  * Such a tree is good for analysis, but not for pg_get_querydef: keep the
  * coordinator's plan rather than descend into a stale subquery.
  */
+/*
+ * The planner pulls a subquery up in place, and a FromExpr stands in the
+ * fromlist where the reference to the subquery stood: the deparsers of
+ * the query know the references and the joins only.  The pull of a
+ * fromlist into the fromlist above is a cross join, and the conditions
+ * of the pulled level join the conditions above by AND
+ */
+static void
+gp_slice_query_flatten_from(Query *query)
+{
+	List	   *flattened = NIL;
+	ListCell   *lc;
+
+	if (query->jointree == NULL)
+		return;
+	foreach(lc, query->jointree->fromlist)
+	{
+		Node	   *item = lfirst(lc);
+
+		if (IsA(item, FromExpr))
+		{
+			FromExpr   *from = (FromExpr *) item;
+
+			flattened = list_concat(flattened, from->fromlist);
+
+			/*
+			 * The planner keeps the conditions of a level as an
+			 * implicit AND of a list by the time it pulls the level up
+			 */
+			if (from->quals != NULL)
+				query->jointree->quals =
+					(Node *) list_concat(castNode(List, from->quals),
+										 castNode(List,
+												  query->jointree->quals));
+		}
+		else
+			flattened = lappend(flattened, item);
+	}
+	query->jointree->fromlist = flattened;
+}
+
 static Query *
 gp_slice_query_copy(Query *parse)
 {
-	foreach_node(RangeTblEntry, rte, parse->rtable)
+	ListCell   *lc;
+	Index		rti = 0;
+	Query	   *copy;
+
+	foreach(lc, parse->rtable)
 	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		rti++;
+
+		/*
+		 * The planner clears the query of an entry it pulled up in
+		 * place, and the motion of such a level answers slower than the
+		 * coordinator plans it: the segment replans the text of the
+		 * slice, and the estimates of the function scans of the motion
+		 * mislead it.  The coordinator keeps the whole until the
+		 * estimates of the segments learn the rows of the motion
+		 */
 		if (rte->rtekind == RTE_SUBQUERY && rte->subquery == NULL)
 			return NULL;
 		if (rte->rtekind == RTE_JOIN &&
 			list_length(rte->joinaliasvars) != list_length(rte->eref->colnames))
 			return NULL;
 	}
-	return copyObject(parse);
+	copy = copyObject(parse);
+	gp_slice_query_flatten_from(copy);
+
+	/*
+	 * The conditions of a pulled-up level are an implicit AND of a list,
+	 * and the deparsers of the query print a list with commas: the copy
+	 * carries the conditions the way the parser writes them
+	 */
+	if (copy->jointree != NULL && copy->jointree->quals != NULL &&
+		IsA(copy->jointree->quals, List))
+		copy->jointree->quals =
+			(Node *) make_ands_explicit(castNode(List, copy->jointree->quals));
+
+	/*
+	 * A dead entry without its query rides into the copy: the walks of
+	 * the rewriter read every entry of the range table, and an empty
+	 * query stands in for the one the planner dropped
+	 */
+	rti = 0;
+	foreach(lc, copy->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		Query	   *empty;
+
+		rti++;
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery != NULL)
+			continue;
+		empty = makeNode(Query);
+		empty->commandType = CMD_SELECT;
+		empty->jointree = makeFromExpr(NIL, NULL);
+		rte->subquery = empty;
+	}
+	return copy;
 }
 
 static bool gp_slice_union_leaf(Query *query);
@@ -2197,13 +2287,36 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 		}
 		if (from->quals != NULL)
 		{
-			GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+			/*
+			 * The conditions of a level are one expression before the
+			 * planner and an implicit AND of a list after it pulls a
+			 * subquery up; every condition is a condition of the join
+			 */
+			if (IsA(from->quals, List))
+			{
+				ListCell   *lq;
 
-			cond->query = query;
-			cond->qual = from->quals;
-			cond->depth = depth;
-			cond->ancestors = ancestors;
-			*conds = lappend(*conds, cond);
+				foreach(lq, (List *) from->quals)
+				{
+					GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+					cond->query = query;
+					cond->qual = lfirst(lq);
+					cond->depth = depth;
+					cond->ancestors = ancestors;
+					*conds = lappend(*conds, cond);
+				}
+			}
+			else
+			{
+				GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+				cond->query = query;
+				cond->qual = from->quals;
+				cond->depth = depth;
+				cond->ancestors = ancestors;
+				*conds = lappend(*conds, cond);
+			}
 		}
 		return true;
 	}
@@ -2239,13 +2352,31 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 		return false;
 	if (join->quals != NULL)
 	{
-		GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+		if (IsA(join->quals, List))
+		{
+			ListCell   *lq;
 
-		cond->query = query;
-		cond->qual = join->quals;
-		cond->depth = depth;
-		cond->ancestors = ancestors;
-		*conds = lappend(*conds, cond);
+			foreach(lq, (List *) join->quals)
+			{
+				GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+				cond->query = query;
+				cond->qual = lfirst(lq);
+				cond->depth = depth;
+				cond->ancestors = ancestors;
+				*conds = lappend(*conds, cond);
+			}
+		}
+		else
+		{
+			GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+			cond->query = query;
+			cond->qual = join->quals;
+			cond->depth = depth;
+			cond->ancestors = ancestors;
+			*conds = lappend(*conds, cond);
+		}
 	}
 	return gp_slice_join_collect(join->larg, query, depth, ancestors, tables, conds) &&
 		gp_slice_join_collect(join->rarg, query, depth, ancestors, tables, conds);
@@ -2267,13 +2398,31 @@ gp_slice_join_from_depth(Query *parse, int depth, List *ancestors,
 	}
 	if (parse->jointree->quals != NULL)
 	{
-		GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+		if (IsA(parse->jointree->quals, List))
+		{
+			ListCell   *lq;
 
-		cond->query = parse;
-		cond->qual = parse->jointree->quals;
-		cond->depth = depth;
-		cond->ancestors = ancestors;
-		*conds = lappend(*conds, cond);
+			foreach(lq, (List *) parse->jointree->quals)
+			{
+				GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+				cond->query = parse;
+				cond->qual = lfirst(lq);
+				cond->depth = depth;
+				cond->ancestors = ancestors;
+				*conds = lappend(*conds, cond);
+			}
+		}
+		else
+		{
+			GpJoinCond *cond = palloc0(sizeof(GpJoinCond));
+
+			cond->query = parse;
+			cond->qual = parse->jointree->quals;
+			cond->depth = depth;
+			cond->ancestors = ancestors;
+			*conds = lappend(*conds, cond);
+		}
 	}
 	return true;
 }
@@ -2364,6 +2513,16 @@ gp_slice_join_sublinks(Query *parse, List **tables, List **conds)
 		GpJoinSubqueries nested = state;
 
 		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL)
+			continue;
+
+		/*
+		 * The planner pulls a subquery up in place, and the entry of its
+		 * range table outlives the reference to it: the tables of a dead
+		 * entry join the tables of the query by the pull, and a walk of
+		 * the dead query would count them twice
+		 */
+		if (!gp_slice_join_tree_refs((Node *) parse->jointree,
+									 foreach_current_index(lc) + 1))
 			continue;
 		nested.depth = state.depth + 1;
 		nested.ancestors = lappend(list_copy(state.ancestors), rte->subquery);
@@ -3471,8 +3630,20 @@ static bool
 gp_slice_join_has_full(Node *node)
 {
 	JoinExpr   *join;
+	ListCell   *lc;
 
-	if (node == NULL || !IsA(node, JoinExpr))
+	if (node == NULL)
+		return false;
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+		{
+			if (gp_slice_join_has_full(lfirst(lc)))
+				return true;
+		}
+		return false;
+	}
+	if (!IsA(node, JoinExpr))
 		return false;
 	join = (JoinExpr *) node;
 	if (join->jointype == JOIN_FULL)
@@ -5154,9 +5325,20 @@ static bool
 gp_slice_join_all_inner(Node *node)
 {
 	JoinExpr   *join;
+	ListCell   *lc;
 
 	if (IsA(node, RangeTblRef))
 		return true;
+	if (IsA(node, FromExpr))
+	{
+		/* The planner pulls a subquery up in place, FromExpr and all */
+		foreach(lc, ((FromExpr *) node)->fromlist)
+		{
+			if (!gp_slice_join_all_inner(lfirst(lc)))
+				return false;
+		}
+		return true;
+	}
 	if (!IsA(node, JoinExpr))
 		return false;
 	join = (JoinExpr *) node;
@@ -5242,6 +5424,31 @@ gp_slice_join_motion_affordable(Query *parse, List *tables, List *conds)
 		return true;
 	return local_rows >=
 		(double) nmoved * (double) nsegments * GP_MOTION_LAUNCH_ROWS;
+}
+
+/* Whether the join tree of the query references the range table entry */
+static bool
+gp_slice_join_tree_refs(Node *node, Index rti)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, RangeTblRef))
+		return ((RangeTblRef *) node)->rtindex == rti;
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+		{
+			if (gp_slice_join_tree_refs(lfirst(lc), rti))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(node, JoinExpr))
+		return gp_slice_join_tree_refs(((JoinExpr *) node)->larg, rti) ||
+			gp_slice_join_tree_refs(((JoinExpr *) node)->rarg, rti);
+	return false;
 }
 
 /* Whether the node of the join tree references a subquery of the fromlist */
