@@ -2349,15 +2349,8 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 	if (!IsA(node, JoinExpr))
 		return false;
 	join = (JoinExpr *) node;
-
-	/*
-	 * A semi join filters the rows of its left side by the rows of its
-	 * right: the placement of an inner join answers it, the rows of the
-	 * pair meet on one segment the same way
-	 */
 	if (join->jointype != JOIN_INNER && join->jointype != JOIN_LEFT &&
-		join->jointype != JOIN_RIGHT && join->jointype != JOIN_FULL &&
-		join->jointype != JOIN_SEMI)
+		join->jointype != JOIN_RIGHT && join->jointype != JOIN_FULL)
 		return false;
 	if (join->quals != NULL)
 	{
@@ -3097,19 +3090,11 @@ gp_slice_probe_pairs_walk(Node *qual, Query *condquery, int cond_depth,
 
 /* The correlation pairs of a probe, over every condition of its level */
 static List *
-gp_slice_probe_pairs(GpJoinTable *probe, List *tables, List *conds)
+gp_slice_probe_pairs_over(GpJoinTable *probe, List *outers, List *conds)
 {
 	List	   *pairs = NIL;
-	List	   *outers = NIL;
 	ListCell   *lc;
 
-	foreach(lc, tables)
-	{
-		GpJoinTable *table = lfirst(lc);
-
-		if (table->depth == 0 && !table->policy.replicated)
-			outers = lappend(outers, table);
-	}
 	foreach(lc, conds)
 	{
 		GpJoinCond *cond = lfirst(lc);
@@ -3122,6 +3107,23 @@ gp_slice_probe_pairs(GpJoinTable *probe, List *tables, List *conds)
 	return pairs;
 }
 
+/* The correlation pairs of a probe with the tables of the outer level */
+static List *
+gp_slice_probe_pairs(GpJoinTable *probe, List *tables, List *conds)
+{
+	List	   *outers = NIL;
+	ListCell   *lc;
+
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (table->depth == 0 && !table->policy.replicated)
+			outers = lappend(outers, table);
+	}
+	return gp_slice_probe_pairs_over(probe, outers, conds);
+}
+
 /*
  * The placement pairs of a table inside a derived table of the fromlist:
  * an output column of the derived table that reads a plain column of the
@@ -3131,7 +3133,7 @@ gp_slice_probe_pairs(GpJoinTable *probe, List *tables, List *conds)
  * columns keeps every group whole on its segment
  */
 static List *
-gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
+gp_slice_derived_pairs(GpJoinTable *probe, Query *container, List *tables,
 					   List *conds)
 {
 	List	   *pairs = NIL;
@@ -3139,7 +3141,7 @@ gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
 	Index		drti = 0;
 	ListCell   *lc;
 
-	foreach(lc, original->rtable)
+	foreach(lc, container->rtable)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
@@ -3163,7 +3165,7 @@ gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
 	{
 		GpJoinTable *table = lfirst(lc);
 
-		if (table->depth == 0 && !table->policy.replicated)
+		if (table->query == container && !table->policy.replicated)
 			outers = lappend(outers, table);
 	}
 	foreach(lc, conds)
@@ -3173,7 +3175,7 @@ gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
 		List	   *andargs = NIL;
 		ListCell   *lq;
 
-		if (cond->query != original)
+		if (cond->query != container)
 		{
 			continue;
 		}
@@ -3281,17 +3283,193 @@ gp_slice_derived_pairs(GpJoinTable *probe, Query *original, List *tables,
 	return pairs;
 }
 
+/* The query whose fromlist holds the query of a depth-one table */
+static Query *
+gp_slice_probe_container(Query *parse, List *tables, Query *query)
+{
+	ListCell   *lc;
+
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery == query)
+			return parse;
+	}
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+		ListCell   *lc2;
+
+		if (table->query == parse)
+			continue;
+		foreach(lc2, table->query->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc2);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery == query)
+				return table->query;
+		}
+	}
+	return NULL;
+}
+
+/* The order of the placements: the tables of a level place before the
+ * levels they contain */
+static int
+gp_slice_probe_depth_cmp(const ListCell *a, const ListCell *b)
+{
+	GpJoinTable *ta = (GpJoinTable *) lfirst(a);
+	GpJoinTable *tb = (GpJoinTable *) lfirst(b);
+
+	if (ta->depth < tb->depth)
+		return -1;
+	if (ta->depth > tb->depth)
+		return 1;
+	return 0;
+}
+
+/* The filtering sublink of the probe among the arguments of an
+ * expression */
+typedef struct GpProbeSublinkFind
+{
+	Query	   *probequery;
+	SubLink    *found;
+} GpProbeSublinkFind;
+
+static bool
+gp_slice_probe_sublink_expr(Node *node, GpProbeSublinkFind *state)
+{
+	if (node == NULL || state->found != NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sub = (SubLink *) node;
+
+		if (sub->subselect == (Node *) state->probequery &&
+			(sub->subLinkType == ANY_SUBLINK ||
+			 sub->subLinkType == EXISTS_SUBLINK))
+			state->found = sub;
+		return state->found != NULL;
+	}
+	if (IsA(node, Query))
+		return false;			/* a level of its own answers for itself */
+	return expression_tree_walker(node, gp_slice_probe_sublink_expr, state);
+}
+
+/* The filtering sublink of the query in the joint tree or the
+ * expression, if one is there */
+static SubLink *
+gp_slice_probe_sublink_walk(Node *node, Query *probequery)
+{
+	GpProbeSublinkFind state;
+
+	state.probequery = probequery;
+	state.found = NULL;
+	(void) gp_slice_probe_sublink_expr(node, &state);
+	return state.found;
+}
+
+/*
+ * Whether the rows of the probe filter the rows of its level the way a
+ * semi join does: an IN or an EXISTS keeps a row of the level by a match
+ * of the probe, so a broadcast of the level would answer the row once per
+ * segment.  A scalar subquery and a plain derived table only read the
+ * probe, and the placement of the level stays theirs to keep
+ */
+static bool
+gp_slice_probe_semi(Query *parse, List *tables, Query *probequery)
+{
+	Query	   *container = gp_slice_probe_container(parse, tables, probequery);
+	List	   *levels = NIL;
+	ListCell   *lc;
+
+	if (container != NULL)
+	{
+		Index		rti;
+
+		/* The entry of the probe in the range table of its level */
+		rti = 0;
+		foreach(lc, container->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery == probequery)
+			{
+				rti = foreach_current_index(lc) + 1;
+				break;
+			}
+		}
+		if (rti != 0)
+		{
+			List	   *stack = list_make1(container->jointree);
+
+			while (stack != NIL)
+			{
+				Node	   *node = linitial(stack);
+
+				stack = list_delete_first(stack);
+				if (IsA(node, FromExpr))
+				{
+					ListCell   *lf;
+
+					foreach(lf, ((FromExpr *) node)->fromlist)
+						stack = lappend(stack, lfirst(lf));
+				}
+				else if (IsA(node, JoinExpr))
+				{
+					JoinExpr   *join = (JoinExpr *) node;
+
+					if ((join->jointype == JOIN_SEMI ||
+						 join->jointype == JOIN_ANTI) &&
+						((IsA(join->larg, RangeTblRef) &&
+						  ((RangeTblRef *) join->larg)->rtindex == rti) ||
+						 (IsA(join->rarg, RangeTblRef) &&
+						  ((RangeTblRef *) join->rarg)->rtindex == rti)))
+						return true;
+					stack = lappend(stack, join->larg);
+					stack = lappend(stack, join->rarg);
+				}
+			}
+		}
+	}
+
+	/* A sublink filter of any level of the query */
+	levels = lappend(levels, parse);
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (!list_member_ptr(levels, table->query))
+			levels = lappend(levels, table->query);
+	}
+	foreach(lc, levels)
+	{
+		Query	   *level = lfirst(lc);
+
+		if (gp_slice_probe_sublink_walk((Node *) level->jointree, probequery) != NULL ||
+			gp_slice_probe_sublink_walk((Node *) level->havingQual, probequery) != NULL)
+			return true;
+	}
+	return false;
+}
+
 /* The placement pairs of a depth-one table: the correlation of a sublink,
- * or the join of a derived table of the fromlist */
+ * or the join of a derived table of the fromlist of the level that
+ * contains it */
 static List *
 gp_slice_probe_pairs_any(GpJoinTable *probe, Query *original, List *tables,
 						 List *conds)
 {
 	List	   *pairs = gp_slice_probe_pairs(probe, tables, conds);
+	Query	   *container;
 
-	if (pairs == NIL)
-		pairs = gp_slice_derived_pairs(probe, original, tables, conds);
-	return pairs;
+	if (pairs != NIL)
+		return pairs;
+	container = gp_slice_probe_container(original, tables, probe->query);
+	if (container == NULL)
+		return NIL;
+	return gp_slice_derived_pairs(probe, container, tables, conds);
 }
 
 /* Where the rows of a table of the outer level sit after the motion of the
@@ -3423,14 +3601,15 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds, bool dry)
 			continue;			/* whole on every segment, wherever it sits */
 		if (table->depth == 0)
 			outers = lappend(outers, table);
-		else if (table->depth == 1)
-			probes = lappend(probes, table);
 		else
-			return false;		/* a probe of a probe keeps the coordinator */
+			probes = lappend(probes, table);
 	}
 	if (list_length(outers) == 0 || list_length(outers) > 2 ||
 		probes == NIL)
 		return false;
+
+	/* The tables of a level place before the levels they contain */
+	list_sort(probes, gp_slice_probe_depth_cmp);
 
 	/*
 	 * A sublink reads one distributed table: a join of two inside it pairs
@@ -3512,7 +3691,7 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds, bool dry)
 													  conds);
 		GpJoinTable *referenced = NULL;
 		GpProbePlace *place = NULL;
-		AttrNumber *scratch = NULL;
+		AttrNumber *probe_atts = NULL;
 		ListCell   *lp;
 
 		/*
@@ -3541,9 +3720,10 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds, bool dry)
 		}
 		if (place == NULL)
 			return false;
-		if (place->self_moved ||
-			gp_slice_probe_covers(pairs, place, &scratch))
-			continue;
+		if (gp_slice_probe_covers(pairs, place, &probe_atts))
+			goto placed;
+		if (place->self_moved)
+			return false;	/* the move of its own did not fit this probe */
 		if (list_length(outers) != 1 || place->owner != place->table)
 			return false;
 		{
@@ -3576,6 +3756,24 @@ gp_slice_join_probe_motion(Query *original, List *tables, List *conds, bool dry)
 			rewrites = lappend(rewrites, m);
 		}
 		place->self_moved = true;
+		if (!gp_slice_probe_covers(pairs, place, &probe_atts))
+			return false;
+
+		/*
+		 * The placement of the probe itself: the tables of the levels it
+		 * contains pair with its columns, and its columns of the
+		 * placement answer them
+		 */
+placed:
+		{
+			GpProbePlace *own = palloc0_object(GpProbePlace);
+
+			own->table = probe;
+			own->owner = place->owner;
+			own->cols = probe_atts;
+			own->ncols = place->ncols;
+			places = lappend(places, own);
+		}
 	}
 
 	/* The probes against the final placements */
@@ -3811,11 +4009,104 @@ gp_slice_join_broadcast_component(Query *original, List *tables, List *conds,
 {
 	List	   *best = NIL;
 	List	   *best_moves = NIL;
+	List	   *probes = NIL;
+	List	   *anchors = NIL;
 	double		best_rows = 0;
 	int			best_count = 0;
 	bool		best_known = false;
 	ListCell   *lc;
 
+	/*
+	 * The probes of sublinks read their rows whole where they are read:
+	 * the filter of a sublink and the sum of a correlation see the rows
+	 * of their segment alone, so a probe broadcasts.  A probe that keeps
+	 * the rows of its level by a match -- an IN, an EXISTS, a NOT EXISTS
+	 * -- anchors them: a broadcast of the level would answer every kept
+	 * row once per segment that holds a match
+	 */
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+		List	   *pairs;
+		ListCell   *lp;
+
+		if (table->policy.replicated || table->depth == 0)
+			continue;
+		probes = lappend(probes, table);
+		if (!gp_slice_probe_semi(original, tables, table->query))
+			continue;
+		pairs = gp_slice_probe_pairs_any(table, original, tables, conds);
+		foreach(lp, pairs)
+		{
+			GpJoinTable *outer = ((GpProbePair *) lfirst(lp))->outer;
+
+			if (!outer->policy.replicated && outer->depth == 0 &&
+				!list_member_ptr(anchors, outer))
+				anchors = lappend(anchors, outer);
+		}
+		if (pairs != NIL)
+			continue;
+
+		/*
+		 * An IN keeps its pairing in the test expression of the sublink:
+		 * the variable beside the parameter of the subquery names the
+		 * anchored table of the level the sublink filters
+		 */
+		{
+			Query	   *level = NULL;
+			SubLink    *sub = NULL;
+			List	   *levels = list_make1(original);
+			ListCell   *ll;
+
+			foreach(ll, tables)
+			{
+				GpJoinTable *t = lfirst(ll);
+
+				if (!list_member_ptr(levels, t->query))
+					levels = lappend(levels, t->query);
+			}
+			foreach(ll, levels)
+			{
+				Query	   *q = lfirst(ll);
+
+				sub = gp_slice_probe_sublink_walk((Node *) q->jointree,
+												  table->query);
+				if (sub == NULL)
+					sub = gp_slice_probe_sublink_walk((Node *) q->havingQual,
+													  table->query);
+				if (sub != NULL)
+				{
+					level = q;
+					break;
+				}
+			}
+			if (sub == NULL || sub->subLinkType != ANY_SUBLINK ||
+				!IsA(sub->testexpr, OpExpr))
+				continue;
+			foreach(lp, ((OpExpr *) sub->testexpr)->args)
+			{
+				Node	   *arg = lfirst(lp);
+				ListCell   *lt;
+
+				if (!IsA(arg, Var))
+					continue;
+				if (((Var *) arg)->varlevelsup != 0 ||
+					((Var *) arg)->varno == 0 ||
+					((Var *) arg)->varattno <= 0)
+					continue;
+				foreach(lt, tables)
+				{
+					GpJoinTable *t = lfirst(lt);
+
+					if (t->query == level &&
+						t->rti == ((Var *) arg)->varno &&
+						t->depth == 0 && !t->policy.replicated &&
+						!list_member_ptr(anchors, t))
+						anchors = lappend(anchors, t);
+				}
+			}
+		}
+	}
 	*moves = NIL;
 	foreach(lc, tables)
 	{
@@ -3830,6 +4121,101 @@ gp_slice_join_broadcast_component(Query *original, List *tables, List *conds,
 		if (root->policy.replicated)
 			continue;
 		component = gp_slice_join_component(tables, conds, root);
+
+		/* The anchors keep the placement of the answer, the probes move */
+		if (probes != NIL)
+		{
+			bool		legal = true;
+
+			foreach(it, anchors)
+			{
+				if (!list_member_ptr(component, lfirst(it)))
+				{
+					legal = false;
+					break;
+				}
+			}
+			foreach(it, probes)
+			{
+				GpJoinTable *probe = lfirst(it);
+				List	   *pairs;
+				ListCell   *lp;
+
+				if (!legal)
+					break;
+				if (!list_member_ptr(component, probe))
+					continue;	/* the probe broadcasts */
+
+				/*
+				 * A probe that stays must ride the placement of the
+				 * component by every pairing of its own: the columns of
+				 * the pairing are the keys of the two sides through the
+				 * one map, the way the component itself connects
+				 */
+				pairs = gp_slice_probe_pairs_any(probe, original, tables,
+												 conds);
+				if (pairs == NIL)
+				{
+					/*
+					 * The correlation of a level below may read a table
+					 * of a level below the outer one
+					 */
+					List	   *shallow = NIL;
+					ListCell   *ls;
+
+					foreach(ls, tables)
+					{
+						GpJoinTable *t = lfirst(ls);
+
+						if (t->depth < probe->depth &&
+							!t->policy.replicated)
+							shallow = lappend(shallow, t);
+					}
+					pairs = gp_slice_probe_pairs_over(probe, shallow, conds);
+				}
+				if (pairs == NIL)
+					continue;	/* no pairing reads the rows of the probe */
+				foreach(lp, pairs)
+				{
+					GpProbePair *pair = lfirst(lp);
+					GpJoinTable *outer = pair->outer;
+					bool		keyed = true;
+					int			i;
+
+					if (!list_member_ptr(component, outer) ||
+						outer->policy.nkeys != probe->policy.nkeys ||
+						outer->policy.colocation_id != probe->policy.colocation_id)
+					{
+						legal = false;
+						break;
+					}
+					for (i = 0; keyed && i < probe->policy.nkeys; i++)
+					{
+						bool		found = false;
+						ListCell   *lp2;
+
+						foreach(lp2, pairs)
+						{
+							GpProbePair *p2 = lfirst(lp2);
+
+							if (p2->outer == outer &&
+								p2->probeattno == probe->policy.keys[i] &&
+								p2->outerattno == outer->policy.keys[i])
+								found = true;
+						}
+						if (!found)
+							keyed = false;
+					}
+					if (!keyed)
+					{
+						legal = false;
+						break;
+					}
+				}
+			}
+			if (!legal)
+				continue;
+		}
 		foreach(it, tables)
 		{
 			GpJoinTable *table = lfirst(it);
@@ -5398,7 +5784,7 @@ gp_slice_join_all_inner(Node *node)
 	if (!IsA(node, JoinExpr))
 		return false;
 	join = (JoinExpr *) node;
-	return (join->jointype == JOIN_INNER || join->jointype == JOIN_SEMI) &&
+	return join->jointype == JOIN_INNER &&
 		gp_slice_join_all_inner(join->larg) &&
 		gp_slice_join_all_inner(join->rarg);
 }
@@ -5984,11 +6370,6 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 	}
 	switch (jointype)
 	{
-		case JOIN_SEMI:
-
-			/* The rows of the answer are the rows of the left side, and
-			 * the placement of an inner join brings every pair it keeps
-			 * to one segment */
 		case JOIN_INNER:
 			if (redistributing)
 			{
@@ -7063,6 +7444,7 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		{
 			bool		motion_ok = false;
 			ListCell   *lt;
+
 
 			/*
 			 * The base tables of derived tables of the fromlist read
