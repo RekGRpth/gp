@@ -138,6 +138,7 @@ tests += {
       't/077_stats_upkeep.pl',
       't/078_join_key_columns.pl',
       't/079_probe_columns.pl',
+      't/080_semijoin_slices.pl',
     ],
   },
 }

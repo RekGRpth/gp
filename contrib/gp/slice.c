@@ -2347,8 +2347,15 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 	if (!IsA(node, JoinExpr))
 		return false;
 	join = (JoinExpr *) node;
+
+	/*
+	 * A semi join filters the rows of its left side by the rows of its
+	 * right: the placement of an inner join answers it, the rows of the
+	 * pair meet on one segment the same way
+	 */
 	if (join->jointype != JOIN_INNER && join->jointype != JOIN_LEFT &&
-		join->jointype != JOIN_RIGHT && join->jointype != JOIN_FULL)
+		join->jointype != JOIN_RIGHT && join->jointype != JOIN_FULL &&
+		join->jointype != JOIN_SEMI)
 		return false;
 	if (join->quals != NULL)
 	{
@@ -5380,7 +5387,7 @@ gp_slice_join_all_inner(Node *node)
 	if (!IsA(node, JoinExpr))
 		return false;
 	join = (JoinExpr *) node;
-	return join->jointype == JOIN_INNER &&
+	return (join->jointype == JOIN_INNER || join->jointype == JOIN_SEMI) &&
 		gp_slice_join_all_inner(join->larg) &&
 		gp_slice_join_all_inner(join->rarg);
 }
@@ -5966,6 +5973,11 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 	}
 	switch (jointype)
 	{
+		case JOIN_SEMI:
+
+			/* The rows of the answer are the rows of the left side, and
+			 * the placement of an inner join brings every pair it keeps
+			 * to one segment */
 		case JOIN_INNER:
 			if (redistributing)
 			{
