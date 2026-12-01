@@ -598,6 +598,20 @@ gp_vacuum_is_full(VacuumStmt *stmt)
 	return false;
 }
 
+/*
+ * Whether REPACK or CLUSTER goes to the segments: the copy of a
+ * distributed table here is empty, and without the run there the rows of
+ * the segments keep their order
+ */
+static bool
+gp_repack_dispatched(RepackStmt *stmt)
+{
+	if (stmt->relation == NULL)
+		return true;
+	return gp_objects_dispatched(OBJECT_TABLE,
+								 list_make1(stmt->relation->relation));
+}
+
 /* Whether a statement that runs in a transaction goes to the segments */
 static bool
 gp_ddl_dispatched_xact(Node *parsetree)
@@ -828,6 +842,43 @@ gp_ddl_dispatched(Node *parsetree)
 		case T_VacuumStmt:
 			return gp_vacuum_dispatched((VacuumStmt *) parsetree) ?
 				GP_DISPATCH_NONXACT : GP_DISPATCH_NONE;
+		case T_RepackStmt:
+			{
+				RepackStmt *stmt = (RepackStmt *) parsetree;
+				bool		own_xacts;
+				ListCell   *lc;
+
+				if (!gp_repack_dispatched(stmt))
+					return GP_DISPATCH_NONE;
+
+				/*
+				 * The repack of many tables runs each in a transaction of
+				 * its own, and the CONCURRENTLY and ANALYZE options
+				 * commit on their own too: such a run goes the way of
+				 * VACUUM.  A single table in one transaction goes with
+				 * the transaction of the coordinator
+				 */
+				own_xacts = stmt->relation == NULL;
+				if (!own_xacts)
+				{
+					Oid			relid = RangeVarGetRelid(stmt->relation->relation,
+														NoLock, true);
+
+					own_xacts = OidIsValid(relid) &&
+						get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE;
+				}
+				foreach(lc, stmt->params)
+				{
+					DefElem    *def = lfirst(lc);
+
+					if ((strcmp(def->defname, "concurrently") == 0 ||
+						 strcmp(def->defname, "analyze") == 0 ||
+						 strcmp(def->defname, "analyse") == 0) &&
+						defGetBoolean(def))
+						own_xacts = true;
+				}
+				return own_xacts ? GP_DISPATCH_NONXACT : GP_DISPATCH_XACT;
+			}
 		default:
 			return gp_ddl_dispatched_xact(parsetree) ?
 				GP_DISPATCH_XACT : GP_DISPATCH_NONE;
@@ -923,6 +974,11 @@ gp_dispatch_nonxact_stmt(Node *parsetree, const char *sql, const char *oids)
 			oids = NULL;
 			if (gp_vacuum_is_full((VacuumStmt *) parsetree))
 				flags = GP_NONXACT_LOCAL_DDL;
+			break;
+		case T_RepackStmt:
+			/* The relations of a repack are transient: no OIDs to share */
+			oids = NULL;
+			flags = GP_NONXACT_LOCAL_DDL;
 			break;
 		case T_ReindexStmt:
 			/*
