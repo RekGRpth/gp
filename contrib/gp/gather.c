@@ -962,7 +962,19 @@ gp_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	cpath->path.pathtype = T_CustomScan;
 	cpath->path.parent = rel;
 	cpath->path.pathtarget = rel->reltarget;
-	cpath->path.param_info = NULL;
+
+	/*
+	 * A LATERAL dependency of the relation rides the path the way it
+	 * rides a plain scan: the gather reads the table whole and uses no
+	 * parameter, and the marking only keeps the join orders the lateral
+	 * allows -- without it the planner builds a join of the relation
+	 * below the rows its parameter comes from
+	 */
+	if (rel->lateral_relids != NULL)
+		cpath->path.param_info = get_baserel_parampathinfo(root, rel,
+														   rel->lateral_relids);
+	else
+		cpath->path.param_info = NULL;
 	cpath->path.parallel_aware = false;
 	cpath->path.parallel_safe = false;
 	cpath->path.parallel_workers = 0;

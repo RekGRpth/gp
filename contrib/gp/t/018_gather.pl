@@ -83,6 +83,17 @@ same_result('WITH x AS (SELECT a FROM d WHERE a < 40) SELECT count(*) FROM x JOI
 same_result('SELECT count(*) FROM d d1 JOIN d d3 ON d1.a = d3.a % 100', 'a self join');
 same_result('SELECT d.b, count(d2.a) FROM d LEFT JOIN d2 ON d.a = d2.a GROUP BY d.b ORDER BY d.b',
 	'an outer join');
+
+# The planner pulls a LATERAL subquery of the FROM list up, and the gather
+# path of its table keeps the parameterization of the lateral: a join of
+# the table below the rows of its parameter must not be built
+run('CREATE TABLE dl (a int)');
+run(q{SELECT gp.distribute('dl', ARRAY['a'])});
+run('INSERT INTO dl SELECT g FROM generate_series(1, 10) g');
+run('CREATE TABLE rl AS SELECT * FROM dl');
+is(run('SELECT count(*) FROM dl t1 LEFT JOIN dl t2 ON true LEFT JOIN LATERAL (SELECT t2.a, 1 FROM dl t3) s(x, y) ON true LEFT JOIN dl t4 ON t4.a = s.x JOIN dl t5 ON true WHERE s.y IS NOT NULL'),
+   run('SELECT count(*) FROM rl t1 LEFT JOIN rl t2 ON true LEFT JOIN LATERAL (SELECT t2.a, 1 FROM rl t3) s(x, y) ON true LEFT JOIN rl t4 ON t4.a = s.x JOIN rl t5 ON true WHERE s.y IS NOT NULL'),
+   'a lateral subquery over a distributed table');
 same_result('SELECT a, rank() OVER (PARTITION BY b ORDER BY a) FROM d WHERE a < 30 ORDER BY a',
 	'a window function');
 same_result('SELECT a FROM d WHERE a < 10 UNION ALL SELECT a FROM d2 WHERE a < 10 ORDER BY 1',
