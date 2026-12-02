@@ -1908,6 +1908,8 @@ gp_limit_value(const Node *node, bool *ok)
  * fit -- a level that scans one hash table plain, with no grouping and
  * no distinct of its own
  */
+static bool gp_slice_motion_marked(Node *node, Index rti);
+
 static char *
 gp_slice_own_sql(Query *remote)
 {
@@ -1935,6 +1937,15 @@ gp_slice_own_sql(Query *remote)
 		!gp_policy_get(rte->relid, &policy) || policy.replicated ||
 		policy.kind != GP_POLICY_HASH || policy.nbuckets <= 0 ||
 		policy.map == NULL || policy.keys == NULL)
+		return NULL;
+
+	/*
+	 * A table with the marker of a motion reads the rows of the pull,
+	 * and the ownership of its own key is no condition of them
+	 */
+	if (gp_slice_motion_marked(remote->jointree->quals,
+							   linitial_node(RangeTblRef,
+											 remote->jointree->fromlist)->rtindex))
 		return NULL;
 
 	rel = table_open(rte->relid, AccessShareLock);
