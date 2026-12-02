@@ -2722,17 +2722,47 @@ gp_slice_union_plan(Query *original, PlannedStmt *stmt)
 	}
 	if (IsA(plan, SetOp))
 	{
+		SetOp	   *setop = (SetOp *) plan;
+		Plan	   *replacement;
+
 		/* HashSetOp has two inputs, not an Append: replace the whole node */
 		locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		if (locus.kind == GP_LOCUS_COORDINATOR)
 			return false;
+
+		/*
+		 * A sorted SetOp hands the order of its answer up, and the sort
+		 * of the query may ride on it with no sort of its own: the
+		 * replacement keeps the order with a sort of its own
+		 */
 		cscan = gp_slice_make(plan, original,
 							  locus.kind == GP_LOCUS_ONE_SEGMENT, false,
 							  original->sortClause);
+		replacement = &cscan->scan.plan;
+		if (setop->strategy == SETOP_SORTED &&
+			original->sortClause != NIL && !sort_above)
+		{
+			Sort	   *sort = makeNode(Sort);
+
+			/*
+			 * The target list of the sort is the descriptor of the slice:
+			 * the positions of the answers of the segments are the same,
+			 * and EXPLAIN deparses the keys against the range table of
+			 * the statement
+			 */
+			sort->plan.targetlist = copyObject(cscan->custom_scan_tlist);
+			sort->plan.lefttree = replacement;
+			sort->numCols = setop->numCols;
+			sort->sortColIdx = setop->cmpColIdx;
+			sort->sortOperators = setop->cmpOperators;
+			sort->collations = setop->cmpCollations;
+			sort->nullsFirst = setop->cmpNullsFirst;
+			replacement = (Plan *) sort;
+		}
 		if (parent == NULL)
-			stmt->planTree = &cscan->scan.plan;
+			stmt->planTree = replacement;
 		else
-			parent->lefttree = &cscan->scan.plan;
+			parent->lefttree = replacement;
 		stmt->parallelModeNeeded = false;
 		return true;
 	}
