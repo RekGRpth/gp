@@ -80,6 +80,21 @@ unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, sum(v) AS total FROM t GROUP 
 unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
 	qr/GpSlice/, 'an aggregate CTE under another CTE stays on the coordinator');
 
+# A CTE whose body is a UNION ALL has the slices of the branches in its
+# subplan, and the scans of the CTE read their answers as before
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s'),
+	qr/GpSlice/, 'a UNION ALL of aggregates is the body of a CTE on the segments');
+unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s'),
+	qr/GpGather/, 'every branch of the CTE answers on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT s1.b, s1.t + s2.t FROM s s1 JOIN s s2 ON s1.b = s2.b'),
+	qr/GpSlice/, 'a join of the scans of the union CTE keeps its slices');
+like(plan_for('WITH s AS MATERIALIZED (SELECT t.b, count(*) AS t FROM t JOIN u ON t.b = u.b GROUP BY t.b UNION ALL SELECT t.b, count(*) FROM t JOIN u ON t.b = u.b WHERE a > 1 GROUP BY t.b) SELECT * FROM s'),
+	qr/GpSlice/, 'a join of a branch of the CTE is answered on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b ORDER BY b) SELECT * FROM s'),
+	qr/GpSlice/, 'an ORDER BY of the union stays above the slices of the branches');
+unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
+	qr/GpSlice/, 'a union CTE under another CTE stays on the coordinator');
+
 # The columns of the replaced subplan deparse against the whole statement
 like($coordinator->safe_psql('postgres',
 	'EXPLAIN (VERBOSE, COSTS OFF) WITH s AS MATERIALIZED
@@ -153,6 +168,11 @@ my @queries = (
 	'WITH s AS MATERIALIZED (SELECT b, sum(v) AS t FROM t GROUP BY b) SELECT s.b, s.t, u.n FROM s LEFT JOIN u ON s.b = u.b WHERE s.t = (SELECT max(t) FROM s) ORDER BY 1',
 	'WITH s AS MATERIALIZED (SELECT b, sum(v) AS t FROM t GROUP BY b) SELECT s.b, s.t, t.a FROM s JOIN t ON s.b = t.b AND s.t = (SELECT max(t) FROM s) ORDER BY 1, 3',
 	'WITH s AS MATERIALIZED (SELECT b, sum(v) AS t FROM t GROUP BY b) SELECT s.b, s.t, u.n FROM s LEFT JOIN u ON s.b = u.b AND s.t = (SELECT max(t) FROM s) ORDER BY 1',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s ORDER BY 1, 2',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT s1.b, s1.t + s2.t FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY 1',
+	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS t FROM t JOIN u ON t.b = u.b GROUP BY t.b UNION ALL SELECT t.b, count(*) FROM t JOIN u ON t.b = u.b WHERE a > 1 GROUP BY t.b) SELECT * FROM s ORDER BY 1, 2',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b ORDER BY b) SELECT * FROM s',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT count(*) FROM s',
 );
 foreach my $query (@queries)
 {

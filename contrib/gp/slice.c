@@ -2101,22 +2101,19 @@ gp_slice_union_all_tree(Query *parse, Node *node, List **rtis)
  * branch the machinery does not take keeps the plan of the coordinator.
  * NIL when no branch is answerable.
  */
-List *
-gp_slice_union_branches_query(Query *parse)
+static List *
+gp_slice_union_branches_of(Query *query)
 {
 	List	   *rtis = NIL;
 	List	   *branches = NIL;
 	ListCell   *lc;
 	bool		sliceable = false;
 
-	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
-		parse->setOperations == NULL)
-		return NIL;
-	if (!gp_slice_union_all_tree(parse, parse->setOperations, &rtis))
+	if (!gp_slice_union_all_tree(query, query->setOperations, &rtis))
 		return NIL;
 	foreach(lc, rtis)
 	{
-		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), parse->rtable);
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), query->rtable);
 		GpUnionBranch *branch = palloc0(sizeof(GpUnionBranch));
 
 		branch->leaf_rti = lfirst_int(lc);
@@ -2138,6 +2135,40 @@ gp_slice_union_branches_query(Query *parse)
 		branches = lappend(branches, branch);
 	}
 	return sliceable ? branches : NIL;
+}
+
+/* The branches of a UNION ALL of the query itself */
+List *
+gp_slice_union_branches_query(Query *parse)
+{
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		parse->setOperations == NULL)
+		return NIL;
+	return gp_slice_union_branches_of(parse);
+}
+
+/*
+ * The branches of a UNION ALL that is the body of the one CTE of the
+ * query.  The outer query stays on the coordinator above the scans of
+ * the CTE, and the plan of every branch of the CTE the machinery takes
+ * is replaced on its own.  NIL when no branch is answerable.
+ */
+List *
+gp_slice_cte_union_branches_query(Query *parse)
+{
+	CommonTableExpr *cte;
+	Query	   *body;
+
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		list_length(parse->cteList) != 1)
+		return NIL;
+	cte = linitial_node(CommonTableExpr, parse->cteList);
+	if (cte->cterecursive)
+		return NIL;
+	body = castNode(Query, cte->ctequery);
+	if (body->setOperations == NULL)
+		return NIL;
+	return gp_slice_union_branches_of(body);
 }
 
 /* Whether the FROM clause reads the appendrel of a flattened UNION ALL */
@@ -2343,10 +2374,14 @@ gp_slice_union_branch_rename(Plan *plan, Index child_rti)
  * slices of the machinery of the aggregates and the joins.  The appendrel
  * of the union keeps the order of the leaves of the tree of the set
  * operations, and the replacement is made only when the range table of
- * the statement proves it
+ * the statement proves it.  The entries of the level of the union stand
+ * in the flat range table of the statement behind the entries of the
+ * levels above, base of them, and level_rtable_len of them belong to the
+ * level itself, the copy of the leftmost leaf of the planner among them
  */
-bool
-gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
+static bool
+gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
+							  Plan *plantree, int base, int level_rtable_len)
 {
 	Plan	   *plan;
 	Append	   *append;
@@ -2358,20 +2393,17 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 	int			offset;
 	int			i;
 
-	/* The planner flattens the union into an appendrel of the branches */
-	if (parse->setOperations != NULL || list_length(branches) < 2)
+	if (list_length(branches) < 2)
 		return false;
 	first = (GpUnionBranch *) linitial(branches);
-	if (first->leaf_rti > list_length(parse->rtable))
-		return false;
-	parent = rt_fetch(first->leaf_rti, parse->rtable);
+	parent = rt_fetch(base + first->leaf_rti, stmt->rtable);
 	if (parent->rtekind != RTE_SUBQUERY || !parent->inh)
 		return false;
 	foreach(lc, stmt->appendRelations)
 	{
 		AppendRelInfo *appinfo = lfirst_node(AppendRelInfo, lc);
 
-		if (appinfo->parent_relid == first->leaf_rti)
+		if (appinfo->parent_relid == base + first->leaf_rti)
 			children = lappend_int(children, appinfo->child_relid);
 	}
 	if (list_length(children) != list_length(branches))
@@ -2388,17 +2420,17 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 		GpUnionBranch *branch = list_nth(branches, i);
 
 		i++;
-		if (i > 1 && lfirst_int(lc) != branch->leaf_rti)
+		if (i > 1 && lfirst_int(lc) != base + branch->leaf_rti)
 			return false;
 	}
 
 	/*
 	 * The branches were planned apart, and the range tables of the
 	 * branches stand in the flat range table of the statement behind the
-	 * entries of the statement itself, in the order of the leaves: the
+	 * entries of the level of the union, in the order of the leaves: the
 	 * entries of a branch prove the place of its tables there
 	 */
-	offset = list_length(parse->rtable);
+	offset = base + level_rtable_len;
 	foreach(lc, branches)
 	{
 		GpUnionBranch *branch = lfirst(lc);
@@ -2427,7 +2459,7 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 	}
 
 	/* The append of the branches, below the sort and the limit of the union */
-	plan = stmt->planTree;
+	plan = plantree;
 	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
 							IsA(plan, Result)))
 		plan = plan->lefttree;
@@ -2469,6 +2501,50 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 		i++;
 	}
 	return replaced;
+}
+
+bool
+gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
+{
+	/* The planner flattens the union into an appendrel of the branches */
+	if (parse->setOperations != NULL)
+		return false;
+	return gp_slice_union_branches_apply(branches, stmt, stmt->planTree, 0,
+										 list_length(parse->rtable));
+}
+
+/*
+ * Replace the plans of the branches of a UNION ALL that is the body of
+ * the one CTE of the query: the subplan of the CTE is the append of the
+ * branches, and the scans of the CTE in the outer query read the answers
+ * of the segments as they read the answers of the coordinator.  The
+ * planner flattens a copy of the body, and the copy of the leftmost leaf
+ * joins the entries of the level in the flat range table
+ */
+bool
+gp_slice_cte_union_branches_plan(Query *parse, List *branches,
+								 PlannedStmt *stmt)
+{
+	CommonTableExpr *cte;
+	Query	   *body;
+	Plan	   *subplan;
+	int			cteplanid = 0;
+
+	/* Every CteScan of the statement must name the one subplan of the CTE */
+	if (!gp_slice_cte_agg_scan(stmt->planTree, &cteplanid))
+		return false;
+	foreach_ptr(Plan, sub, stmt->subplans)
+		if (!gp_slice_cte_agg_scan(sub, &cteplanid))
+			return false;
+	if (cteplanid <= 0 || cteplanid > list_length(stmt->subplans))
+		return false;
+
+	cte = linitial_node(CommonTableExpr, parse->cteList);
+	body = castNode(Query, cte->ctequery);
+	subplan = list_nth(stmt->subplans, cteplanid - 1);
+	return gp_slice_union_branches_apply(branches, stmt, subplan,
+										 list_length(parse->rtable),
+										 list_length(body->rtable) + 1);
 }
 
 /* Collect whether the tree mixes replicated and hashed leaves */
