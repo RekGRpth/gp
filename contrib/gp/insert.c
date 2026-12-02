@@ -1007,7 +1007,10 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * detections below see the rewritten query
 	 */
 	if (IsUnderPostmaster && parse->commandType == CMD_SELECT)
+	{
 		gp_slice_unnest(parse);
+		gp_slice_scalarize(parse);
+	}
 
 	agg_original = gp_slice_agg_query(parse);
 	if (agg_original == NULL)

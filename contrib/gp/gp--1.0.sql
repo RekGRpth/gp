@@ -623,6 +623,16 @@ RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'gp_peer_query'
 LANGUAGE C VOLATILE SUPPORT gp.peer_query_rows;
 
+-- The marker of an init plan candidate: the column binds the marker to
+-- the scanned table, the number names the candidate of the rewrite.  The
+-- planner keeps the call in the scan of the planned subquery, and the
+-- rewrite finds the candidate of an init plan by the number; a marker
+-- the rewrite left behind answers true
+CREATE FUNCTION gp.initplan_mark(anyelement, integer)
+RETURNS bool
+AS 'MODULE_PATHNAME', 'gp_initplan_mark'
+LANGUAGE C VOLATILE;
+
 -- The marker of a motion over a table of the query: the column binds the
 -- marker to its table, the text is the serialized fragment the motion
 -- pulls, and the number is the estimate of its rows.  The planner of the

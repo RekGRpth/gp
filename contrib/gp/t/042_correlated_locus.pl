@@ -62,7 +62,7 @@ like(plan_for('SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM r WHERE r.a = t1.
 like(plan_for('SELECT t1.a, (SELECT count(*) FROM r) FROM t1'),
 	qr/GpSlice/, 'an uncorrelated replicated scalar subquery is safe');
 like(plan_for('SELECT t1.a, (SELECT count(*) FROM t2) FROM t1'),
-	qr/GpSlice(?s:.*)gp\.(?:peer_query|motion_scan)/, 'an uncorrelated hashed scalar subquery is broadcast whole');
+	qr/InitPlan(?s:.*)GpSlice/, 'an uncorrelated hashed scalar subquery is answered partly');
 like(plan_for('SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t1.a)'),
 	qr/GpSlice(?s:.*)gp\.(?:peer_query|motion_scan)/, 'a two-way correlated input uses Motion at its own level');
 like(plan_for('SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND EXISTS (SELECT 1 FROM t2 t2x WHERE t2x.a = t2.a))'),
