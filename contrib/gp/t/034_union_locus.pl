@@ -28,6 +28,10 @@ sub local_query
 	$query =~ s/\bm2\b/lm2/g;
 	$query =~ s/\br1\b/lr1/g;
 	$query =~ s/\br2\b/lr2/g;
+	$query =~ s/\bs1\b/ls1/g;
+	$query =~ s/\bs2\b/ls2/g;
+	$query =~ s/\bd1\b/ld1/g;
+	$query =~ s/\bh1\b/lh1/g;
 	return $query;
 }
 
@@ -96,6 +100,26 @@ run('CREATE TABLE lm2 AS SELECT * FROM m2');
 run('CREATE TABLE lr1 AS SELECT * FROM r1');
 run('CREATE TABLE lr2 AS SELECT * FROM r2');
 
+# Branches with aggregates and joins are sliced one by one: the planner
+# flattens the union into an appendrel, and the plan of every branch the
+# machinery takes is replaced on its own
+run('CREATE TABLE s1 (a int, v int)');
+run("SELECT gp.distribute('s1', ARRAY['a'])");
+run('CREATE TABLE s2 (a int, v int)');
+run("SELECT gp.distribute('s2', ARRAY['a'])");
+run('CREATE TABLE d1 (a int, z int)');
+run("SELECT gp.distribute('d1', NULL)");
+run('CREATE TABLE h1 (c int, z int)');
+run("SELECT gp.distribute('h1', ARRAY['c'])");
+run('INSERT INTO s1 SELECT i, i % 7 FROM generate_series(1, 100) i');
+run('INSERT INTO s2 SELECT i, i % 5 FROM generate_series(1, 100) i');
+run('INSERT INTO d1 SELECT i, i % 5 FROM generate_series(1, 100) i');
+run('INSERT INTO h1 SELECT i, i % 5 FROM generate_series(1, 20) i');
+run('CREATE TABLE ls1 AS SELECT * FROM s1');
+run('CREATE TABLE ls2 AS SELECT * FROM s2');
+run('CREATE TABLE ld1 AS SELECT * FROM d1');
+run('CREATE TABLE lh1 AS SELECT * FROM h1');
+
 my $union = 'SELECT a FROM t1 UNION ALL SELECT a FROM t2';
 like(plan_for($union), qr/GpSlice/, 'equal hash loci of two branches make one slice');
 unlike(plan_for($union), qr/GpMotion/, 'a compatible UNION ALL needs no motion');
@@ -131,6 +155,30 @@ like(parallel_query("EXPLAIN (COSTS OFF) $union"),
 is(parallel_query("$union ORDER BY a"), run(local_query("$union ORDER BY a")),
 	'a parallel plan does not duplicate the union');
 
+# A branch with an aggregate or a join is a slice of its own
+my $agg_branches =
+  'SELECT a, sum(v) FROM s1 GROUP BY a UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a';
+like(plan_for($agg_branches), qr/GpSlice/,
+	'aggregate branches are sliced one by one');
+my $join_agg =
+  'SELECT z, sum(v) FROM s1 JOIN d1 USING (a) GROUP BY z'
+  . ' UNION ALL SELECT z, sum(v) FROM s2 JOIN d1 USING (a) GROUP BY z';
+like(plan_for($join_agg), qr/GpSlice/,
+	'a join of a branch is answered on the segments');
+my $two_hashed =
+  'SELECT z, sum(v) FROM s1 JOIN h1 ON s1.a = h1.c GROUP BY z'
+  . ' UNION ALL SELECT z, sum(v) FROM s2 JOIN h1 ON s2.a = h1.c GROUP BY z';
+like(plan_for($two_hashed), qr/GpSlice/,
+	'a branch of two hashed tables moves by the join');
+my $mixed_branch =
+  'SELECT a, sum(v) FROM s1 GROUP BY a'
+  . ' UNION ALL SELECT a, sum(v) FROM (SELECT a, v, row_number() OVER () rn FROM s2) w WHERE rn > 0 GROUP BY a';
+like(plan_for($mixed_branch), qr/GpSlice/,
+	'a branch the machinery does not take keeps the coordinator plan');
+like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a HAVING sum(v) > 100'
+		. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a'),
+	qr/GpSlice/, 'a HAVING of a branch rides to the segments');
+
 my @queries = (
 	$union . ' ORDER BY a',
 	'SELECT b, a FROM t1 UNION ALL SELECT b, a FROM t2 ORDER BY b, a',
@@ -150,6 +198,16 @@ my @queries = (
 	'SELECT a FROM r1 UNION SELECT a FROM r2 ORDER BY a',
 	"$union ORDER BY a LIMIT 3",
 	'SELECT a FROM t1 UNION ALL SELECT a FROM t2 UNION ALL SELECT a FROM t1 ORDER BY a',
+	$agg_branches . ' ORDER BY 1, 2',
+	$join_agg . ' ORDER BY 1, 2',
+	$two_hashed . ' ORDER BY 1, 2',
+	$mixed_branch . ' ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM s1 JOIN d1 USING (a) GROUP BY z'
+	. ' UNION ALL SELECT z, sum(v) FROM s2 JOIN d1 USING (a) WHERE a > 50 GROUP BY z ORDER BY 1, 2',
+	'SELECT a, sum(v) FROM s1 GROUP BY a'
+	. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1 LIMIT 3',
+	'SELECT a, sum(v) FROM s1 GROUP BY a HAVING sum(v) > 100'
+	. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1, 2',
 );
 foreach my $query (@queries)
 {
