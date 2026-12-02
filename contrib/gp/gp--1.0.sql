@@ -623,6 +623,17 @@ RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'gp_peer_query'
 LANGUAGE C VOLATILE SUPPORT gp.peer_query_rows;
 
+-- The marker of a motion over a table of the query: the column binds the
+-- marker to its table, the text is the serialized fragment the motion
+-- pulls, and the number is the estimate of its rows.  The planner of the
+-- segment reads the arguments and answers the table with the pull of the
+-- motion, so the join keeps the statistics of the real table; the
+-- function itself never runs
+CREATE FUNCTION gp.motion_scan(anyelement, text, integer)
+RETURNS bool
+AS 'MODULE_PATHNAME', 'gp_motion_scan'
+LANGUAGE C VOLATILE;
+
 -- Execute the serialized fragment of a query in this session and answer its
 -- rows.  The pull of a motion asks every peer for its fragment with this
 -- call in a session of its own, instead of the workers of the interconnect.

@@ -45,6 +45,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "catalog/pg_type_d.h"
 #include "executor/executor.h"
 #include "executor/tstoreReceiver.h"
@@ -64,6 +66,7 @@
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
+#include "access/table.h"
 #include "parser/parse_func.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
@@ -522,22 +525,45 @@ gp_motion_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 {
 	CustomScan *cscan = makeNode(CustomScan);
 	RangeTblEntry *rte = root->simple_rte_array[rel->relid];
-	RangeTblFunction *rtf = linitial(rte->functions);
 	List	   *scan_tlist = NIL;
 
-	/* The source returns every column of the function, not only the columns
+	/* The source returns every column of the table, not only the columns
 	 * that the plan above this one needs */
-	for (int i = 0; i < rtf->funccolcount; i++)
+	if (rte->rtekind == RTE_RELATION)
 	{
-		Var		   *var = makeVar(rel->relid, i + 1,
-								 list_nth_oid(rtf->funccoltypes, i),
-								 list_nth_int(rtf->funccoltypmods, i),
-								 list_nth_oid(rtf->funccolcollations, i), 0);
-		const char *name = strVal(list_nth(rtf->funccolnames, i));
+		Relation	relation = table_open(rte->relid, AccessShareLock);
+		TupleDesc	tupdesc = RelationGetDescr(relation);
 
-		scan_tlist = lappend(scan_tlist,
-							 makeTargetEntry((Expr *) var, i + 1,
-											 pstrdup(name), false));
+		for (int i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+			Var		   *var = makeVar(rel->relid, i + 1,
+									 att->atttypid, att->atttypmod,
+									 att->attcollation, 0);
+
+			scan_tlist = lappend(scan_tlist,
+								 makeTargetEntry((Expr *) var, i + 1,
+												 pstrdup(NameStr(att->attname)),
+												 false));
+		}
+		table_close(relation, AccessShareLock);
+	}
+	else
+	{
+		RangeTblFunction *rtf = linitial(rte->functions);
+
+		for (int i = 0; i < rtf->funccolcount; i++)
+		{
+			Var		   *var = makeVar(rel->relid, i + 1,
+									 list_nth_oid(rtf->funccoltypes, i),
+									 list_nth_int(rtf->funccoltypmods, i),
+									 list_nth_oid(rtf->funccolcollations, i), 0);
+			const char *name = strVal(list_nth(rtf->funccolnames, i));
+
+			scan_tlist = lappend(scan_tlist,
+								 makeTargetEntry((Expr *) var, i + 1,
+												 pstrdup(name), false));
+		}
 	}
 
 	cscan->scan.plan.targetlist = tlist;
@@ -584,6 +610,77 @@ gp_motion_serialized(RangeTblEntry *rte)
 	return TextDatumGetCString(arg->constvalue);
 }
 
+/*
+ * The marker of a motion over a real table of the query: the planner
+ * reads the fragment and the estimate from the call and answers the
+ * table with the pull of the motion, so the function never runs
+ */
+PG_FUNCTION_INFO_V1(gp_motion_scan);
+
+Datum
+gp_motion_scan(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("gp.motion_scan runs in the planner only")));
+	PG_RETURN_BOOL(false);
+}
+
+/*
+ * The markers of the motions among the restrictions of a table of the
+ * query: the column of a marker binds it to the table, the text is the
+ * serialized fragment of the motion, and the number is the estimate of
+ * its rows.  Every marker of the table goes away — it is no filter of
+ * the rows — and the fragment of the first comes back
+ */
+static char *
+gp_motion_marked(RelOptInfo *rel, int *estimate)
+{
+	Oid			argtypes[3] = {ANYELEMENTOID, TEXTOID, INT4OID};
+	Oid			motion_scan_oid;
+	char	   *serialized = NULL;
+	List	   *kept = NIL;
+	ListCell   *lc;
+
+	motion_scan_oid = LookupFuncName(list_make2(makeString("gp"),
+												makeString("motion_scan")),
+									 3, argtypes, true);
+	if (!OidIsValid(motion_scan_oid))
+		return NULL;
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst(lc);
+		FuncExpr   *func;
+		Const	   *arg;
+		Const	   *est;
+
+		if (!IsA(rinfo->clause, FuncExpr) ||
+			((FuncExpr *) rinfo->clause)->funcid != motion_scan_oid ||
+			list_length(((FuncExpr *) rinfo->clause)->args) != 3)
+		{
+			kept = lappend(kept, rinfo);
+			continue;
+		}
+		func = (FuncExpr *) rinfo->clause;
+		arg = (Const *) lsecond(func->args);
+		est = (Const *) lthird(func->args);
+		if (!IsA(arg, Const) || arg->consttype != TEXTOID || arg->constisnull ||
+			!IsA(est, Const) || est->consttype != INT4OID || est->constisnull)
+		{
+			kept = lappend(kept, rinfo);
+			continue;
+		}
+		if (serialized == NULL)
+		{
+			serialized = TextDatumGetCString(arg->constvalue);
+			*estimate = DatumGetInt32(est->constvalue);
+		}
+	}
+	if (serialized != NULL)
+		rel->baserestrictinfo = kept;
+	return serialized;
+}
+
 /* Replace the function marker by a real motion path in a fragment */
 static void
 gp_motion_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
@@ -600,9 +697,33 @@ gp_motion_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 
 	if (!IsUnderPostmaster || rel->reloptkind != RELOPT_BASEREL)
 		return;
-	serialized = gp_motion_serialized(rte);
-	if (serialized == NULL)
-		return;
+	if (rte->rtekind == RTE_RELATION)
+	{
+		int			estimate = 0;
+
+		serialized = gp_motion_marked(rel, &estimate);
+		if (serialized == NULL)
+			return;
+
+		/*
+		 * The rows the motion pulls replace the local share, and the
+		 * statistics of the local rows — a share the hash of the key
+		 * chose without looking at the values — describe them
+		 */
+		if (estimate > 0)
+		{
+			if (rel->tuples > 0)
+				rel->pages = (int) ceil(rel->pages * estimate / rel->tuples);
+			rel->tuples = estimate;
+		}
+		set_baserel_size_estimates(root, rel);
+	}
+	else
+	{
+		serialized = gp_motion_serialized(rte);
+		if (serialized == NULL)
+			return;
+	}
 
 	rel->pathlist = NIL;
 	rel->partial_pathlist = NIL;
@@ -798,16 +919,17 @@ gp_fragment_exec(PG_FUNCTION_ARGS)
 	return (Datum) 0;
 }
 
-/* Install the executor everywhere and the planner hook on the coordinator */
+/*
+ * Install the executor and the planner hook: the coordinator plans the
+ * fragments, and the segment plans the query of a slice, where the
+ * markers of the motions of its tables stand
+ */
 void
 gp_motion_init(void)
 {
 	RegisterCustomScanMethods(&gp_motion_plan_methods);
-	if (gp_role == GP_ROLE_COORDINATOR)
-	{
-		prev_set_rel_pathlist = set_rel_pathlist_hook;
-		set_rel_pathlist_hook = gp_motion_set_rel_pathlist;
-	}
+	prev_set_rel_pathlist = set_rel_pathlist_hook;
+	set_rel_pathlist_hook = gp_motion_set_rel_pathlist;
 }
 
 /* Whether a plan node is a motion between the segments */
