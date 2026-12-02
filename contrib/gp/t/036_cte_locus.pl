@@ -76,6 +76,7 @@ like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b
 	qr/GpSlice/, 'an aggregate above the CTE keeps the aggregate CTE on the segments');
 unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, sum(v) AS total FROM t GROUP BY b ORDER BY total DESC) SELECT * FROM s'),
 	qr/GpSlice/, 'an ORDER BY inside the CTE stays on the coordinator');
+
 unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
 	qr/GpSlice/, 'an aggregate CTE under another CTE stays on the coordinator');
 

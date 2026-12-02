@@ -581,6 +581,7 @@ gp_slice_query_flatten_from(Query *query)
 }
 
 static bool gp_partial_splittable(Aggref *aggref);
+static Plan *gp_slice_initplan_gather(Plan *node, PlannedStmt *stmt);
 
 /*
  * A derived table of the FROM list that answers one row -- an aggregate
@@ -1494,7 +1495,19 @@ gp_slice_cte_agg_query(Query *parse)
 	cte = linitial_node(CommonTableExpr, parse->cteList);
 	if (cte->cterecursive)
 		return NULL;
-	return gp_slice_agg_query(castNode(Query, cte->ctequery));
+
+	/*
+	 * The body of the CTE is an aggregate of one table, or a join of
+	 * one hashed table with the copies every segment holds, grouped by
+	 * the key of the hashed table
+	 */
+	{
+		Query	   *q = gp_slice_agg_query(castNode(Query, cte->ctequery));
+
+		if (q == NULL)
+			q = gp_slice_join_query(castNode(Query, cte->ctequery));
+		return q;
+	}
 }
 
 /*
@@ -1550,20 +1563,93 @@ gp_slice_cte_agg_plan(Query *original, PlannedStmt *stmt)
 		return false;
 	agg = (Agg *) plan;
 
+	/* Below the aggregate there is the gather of the table and nothing
+	 * else, or the join of the gather with the copies every segment
+	 * holds, grouped by the key of the hashed table */
+	below = agg->plan.lefttree;
+	while (below != NULL && (IsA(below, Sort) || IsA(below, IncrementalSort)))
+		below = below->lefttree;
+	if (below == NULL)
+		return false;
+	if (!gp_is_gather(below))
+	{
+		Plan	   *gather = gp_slice_initplan_gather(below, stmt);
+		PlannedStmt sub;
+
+		/*
+		 * The body of a join answers the machinery of the join whole:
+		 * the subplan of the CTE is a plan of its own, and the rtable
+		 * of the statement is the rtable of the subplan too.  A body
+		 * without a gather reads the copies of the coordinator
+		 */
+		if (gather == NULL || !gp_is_gather(gather) || parent != NULL)
+			return false;
+		memcpy(&sub, stmt, sizeof(PlannedStmt));
+		sub.planTree = subplan;
+		if (!gp_slice_join_plan(original, &sub))
+			return false;
+
+		/*
+		 * The descriptor of the slice names its columns by the numbers
+		 * of the rtable of the CTE, and EXPLAIN deparses it against the
+		 * rtable of the whole statement: name every column as the
+		 * column of the CTE that it is
+		 */
+		{
+			Plan	   *walk = sub.planTree;
+			CustomScan *cscan;
+			Index		varno = 0;
+			bool		found = false;
+			ListCell   *lt;
+
+			while (walk != NULL && !IsA(walk, CustomScan))
+			{
+				if (walk->righttree != NULL)
+				{
+					walk = NULL;
+					break;
+				}
+				walk = walk->lefttree;
+			}
+			if (walk == NULL)
+				return false;
+			cscan = (CustomScan *) walk;
+
+			foreach_node(RangeTblEntry, rte, stmt->rtable)
+			{
+				varno++;
+				if (rte->rtekind == RTE_CTE)
+				{
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				return false;
+			foreach(lt, cscan->custom_scan_tlist)
+			{
+				TargetEntry *tle = lfirst_node(TargetEntry, lt);
+				Var		   *var = makeVar(varno, tle->resno,
+											 exprType((Node *) tle->expr),
+											 exprTypmod((Node *) tle->expr),
+											 exprCollation((Node *) tle->expr), 0);
+
+				tle->expr = (Expr *) var;
+			}
+		}
+		lfirst(list_nth_cell(stmt->subplans, cteplanid - 1)) = sub.planTree;
+		return true;
+	}
+
 	/*
 	 * A sorted aggregation hands the order of its groups up: the planner
 	 * may plan a merge join above the scan of the CTE in the faith that the
 	 * scan comes out sorted, and the answer of the segments arrives in no
-	 * order.  Keep such a CTE on the coordinator
+	 * order.  Keep such a CTE on the coordinator.  The machinery of the
+	 * join keeps the sorts of the subplan, so the check is of the
+	 * single-table path alone
 	 */
 	if (agg->aggstrategy == AGG_SORTED || agg->aggstrategy == AGG_MIXED)
-		return false;
-
-	/* Below the aggregate there is the gather of the table and nothing else */
-	below = agg->plan.lefttree;
-	while (below != NULL && (IsA(below, Sort) || IsA(below, IncrementalSort)))
-		below = below->lefttree;
-	if (below == NULL || !gp_is_gather(below))
 		return false;
 
 	locus = gp_locus_plan(&agg->plan, stmt->rtable, stmt->subplans);
@@ -7484,7 +7570,7 @@ gp_slice_join_query(Query *parse)
 		parse->setOperations != NULL || parse->cteList != NIL ||
 		parse->groupingSets != NIL || parse->rowMarks != NIL ||
 		parse->distinctClause != NIL)
-		return NULL;
+return NULL;
 	if (!IsA(parse->jointree, FromExpr) || parse->jointree->fromlist == NIL)
 		return NULL;
 	if (!gp_slice_join_from(parse, &tables, &conds))

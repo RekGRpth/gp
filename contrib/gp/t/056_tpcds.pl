@@ -49,9 +49,9 @@ my $tpcds_dir = dirname(__FILE__) . '/tpcds';
 run(slurp_file("$tpcds_dir/setup.sql"));
 
 my %slice = map { $_ => 1 }
-  qw(query08 query09 query15 query19 query25 query29
+  qw(query01 query08 query09 query15 query19 query25 query29
      query32 query34 query40 query45 query48 query50 query53 query55
-     query62 query65 query72 query73 query79 query84 query89 query90
+     query59 query62 query65 query72 query73 query79 query84 query89 query90
      query91 query92 query93 query96 query99);
 
 # query14 orders its answer by a sort key with ties; the distributed and
