@@ -974,10 +974,9 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	Query	   *join_original = NULL;
 	Query	   *union_original = NULL;
 	List	   *union_branches = NIL;
-	List	   *cte_union_branches = NIL;
+	List	   *cte_slices = NIL;
 	Query	   *window_original = NULL;
 	Query	   *cte_original = NULL;
-	Query	   *cte_agg_original = NULL;
 	Query	   *cte_join_original = NULL;
 	Query	   *grouping_original = NULL;
 	Query	   *distinct_original = NULL;
@@ -1032,8 +1031,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (grouping_original == NULL)
 	{
 		cte_join_original = gp_slice_cte_join_query(parse);
-		cte_agg_original = gp_slice_cte_agg_query(parse);
-		cte_union_branches = gp_slice_cte_union_branches_query(parse);
+		cte_slices = gp_slice_cte_slices_query(parse);
 	}
 	if (grouping_original == NULL)
 		initplan_cands = gp_slice_initplan_query(parse);
@@ -1042,11 +1040,10 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 
 	/* A GpSlice is distributed itself, not a branch of a parallel Gather */
 	if (union_original != NULL || union_branches != NIL ||
-		cte_union_branches != NIL ||
+		cte_slices != NIL ||
 		window_original != NULL || cte_original != NULL ||
 		distinct_original != NULL || grouping_original != NULL ||
-		cte_agg_original != NULL || cte_join_original != NULL ||
-		initplan_cands != NIL)
+		cte_join_original != NULL || initplan_cands != NIL)
 		max_parallel_workers_per_gather = 0;
 	PG_TRY();
 	{
@@ -1089,13 +1086,10 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		replaced = gp_slice_grouping_plan(grouping_original, stmt);
 	if (!replaced && cte_join_original != NULL)
 		replaced = gp_slice_cte_join_plan(cte_join_original, stmt);
-	if (!replaced && cte_agg_original != NULL)
-		replaced = gp_slice_cte_agg_plan(cte_agg_original, stmt);
 	if (!replaced && union_branches != NIL)
 		replaced = gp_slice_union_branches_plan(parse, union_branches, stmt);
-	if (!replaced && cte_union_branches != NIL)
-		replaced = gp_slice_cte_union_branches_plan(parse, cte_union_branches,
-													stmt);
+	if (!replaced && cte_slices != NIL)
+		replaced = gp_slice_cte_slices_plan(parse, cte_slices, stmt);
 
 	if (!replaced)
 	{

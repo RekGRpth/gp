@@ -77,8 +77,8 @@ like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b
 unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, sum(v) AS total FROM t GROUP BY b ORDER BY total DESC) SELECT * FROM s'),
 	qr/GpSlice/, 'an ORDER BY inside the CTE stays on the coordinator');
 
-unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
-	qr/GpSlice/, 'an aggregate CTE under another CTE stays on the coordinator');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
+	qr/GpSlice/, 'an aggregate CTE under another CTE runs on the segments');
 
 # A CTE whose body is a UNION ALL has the slices of the branches in its
 # subplan, and the scans of the CTE read their answers as before
@@ -92,8 +92,24 @@ like(plan_for('WITH s AS MATERIALIZED (SELECT t.b, count(*) AS t FROM t JOIN u O
 	qr/GpSlice/, 'a join of a branch of the CTE is answered on the segments');
 like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b ORDER BY b) SELECT * FROM s'),
 	qr/GpSlice/, 'an ORDER BY of the union stays above the slices of the branches');
-unlike(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
-	qr/GpSlice/, 'a union CTE under another CTE stays on the coordinator');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
+	qr/GpSlice/, 'a union CTE under another CTE runs on the segments');
+
+# Every CTE of the query with a body the machinery takes runs on the
+# segments, whatever the bodies of the other CTEs are
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.c + q.c FROM s JOIN q ON s.b = q.b'),
+	qr/GpSlice/, 'two aggregate CTEs run on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.c + q.c FROM s JOIN q ON s.b = q.b'),
+	qr/GpSlice/, 'a union CTE and an aggregate CTE run on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.c + q.c FROM s JOIN q ON s.b = q.b'),
+	qr/GpSlice/, 'a join CTE and an aggregate CTE run on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b) SELECT s.c + q.c FROM s JOIN q ON s.b = q.b'),
+	qr/GpSlice/, 'two aggregate CTEs over one table run on the segments');
+
+# A sorted aggregate of a CTE hands the order of its groups up, and the
+# replacement keeps it with a sort of its own
+like(plan_for('WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b) SELECT * FROM s ORDER BY b'),
+	qr/Sort/, 'an ORDER BY over a join CTE keeps a sort');
 
 # The columns of the replaced subplan deparse against the whole statement
 like($coordinator->safe_psql('postgres',
@@ -173,6 +189,11 @@ my @queries = (
 	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS t FROM t JOIN u ON t.b = u.b GROUP BY t.b UNION ALL SELECT t.b, count(*) FROM t JOIN u ON t.b = u.b WHERE a > 1 GROUP BY t.b) SELECT * FROM s ORDER BY 1, 2',
 	'WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b ORDER BY b) SELECT * FROM s',
 	'WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b) SELECT count(*) FROM s',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.b, s.c + q.c FROM s JOIN q ON s.b = q.b ORDER BY 1',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.b, s.c + q.c FROM s JOIN q ON s.b = q.b ORDER BY 1',
+	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.b, s.c + q.c FROM s JOIN q ON s.b = q.b ORDER BY 1',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b) SELECT s.b, s.c + q.c FROM s JOIN q ON s.b = q.b ORDER BY 1',
+	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b) SELECT * FROM s ORDER BY b',
 );
 foreach my $query (@queries)
 {
