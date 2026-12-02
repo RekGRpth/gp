@@ -102,6 +102,34 @@ foreach my $query (@queries)
 	is(run($query), run($local), "the same answer as on the coordinator: $query");
 }
 
+# A sublink joins the fact with copies every segment holds: the join
+# answers on the segment the way the fact alone does, and the marker of
+# the rewrite pairs every init plan with the candidate of its own, so
+# the sublinks over the one table slice each
+like(plan_for('SELECT (SELECT count(*) FROM t, rep WHERE a = rep.b::int AND rep.b > 0)'),
+	qr/InitPlan.*GpSlice/s,
+	'a scalar sublink joins the fact with a replicated table');
+my $both = 'SELECT (SELECT count(*) FROM t, rep WHERE a = rep.b::int AND rep.b > 0),'
+	. ' (SELECT count(*) FROM t, rep WHERE a = rep.b::int AND rep.b > 75)';
+my $both_plan = plan_for($both);
+is(scalar(() = $both_plan =~ /GpSlice/g), 2,
+   'two sublinks over the one table slice each');
+is(run($both),
+   run('SELECT (SELECT count(*) FROM l, rep WHERE a = rep.b::int AND rep.b > 0),'
+	   . ' (SELECT count(*) FROM l, rep WHERE a = rep.b::int AND rep.b > 75)'),
+   'and answer the same as on the coordinator');
+
+# A derived table of the FROM list that answers one row is a scalar of
+# the query: the composition of such scalars slices whole (TPC-DS q88
+# crosses eight of them over one fact)
+my $derived = 'SELECT * FROM (SELECT count(*) AS c FROM t, rep WHERE a = rep.b::int AND rep.b > 0) s1,'
+	. ' (SELECT count(*) AS c FROM t, rep WHERE a = rep.b::int AND rep.b > 75) s2';
+like(plan_for($derived), qr/GpSlice/, 'a composition of one-row derived tables slices');
+is(run($derived),
+   run('SELECT * FROM (SELECT count(*) AS c FROM l, rep WHERE a = rep.b::int AND rep.b > 0) s1,'
+	   . ' (SELECT count(*) AS c FROM l, rep WHERE a = rep.b::int AND rep.b > 75) s2'),
+   'and answers the same as on the coordinator');
+
 $_->stop foreach (@segments, $coordinator);
 
 done_testing();

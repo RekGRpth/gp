@@ -580,6 +580,221 @@ gp_slice_query_flatten_from(Query *query)
 	query->jointree->fromlist = flattened;
 }
 
+static bool gp_partial_splittable(Aggref *aggref);
+
+/*
+ * A derived table of the FROM list that answers one row -- an aggregate
+ * without a grouping -- and reads nothing of the query around it is a
+ * scalar of the query: every column of it the query reads becomes a
+ * scalar sublink of its own, and the machinery of the init plans
+ * answers each on the segments (TPC-DS q88 crosses eight such derived
+ * tables over one fact)
+ */
+typedef struct GpScalarizeContext
+{
+	Index		rti;			/* the derived table being replaced */
+	Query	   *sub;			/* its query, the body of the sublinks */
+	bool		ok;				/* every reference of it can become a sublink */
+} GpScalarizeContext;
+
+static Node *
+gp_slice_scalarize_mutator(Node *node, GpScalarizeContext *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varno != ctx->rti)
+			return node;
+		if (var->varlevelsup != 0 || var->varattno != 1)
+		{
+			ctx->ok = false;
+			return node;
+		}
+		{
+			SubLink    *sub = makeNode(SubLink);
+
+			sub->subLinkType = EXPR_SUBLINK;
+			sub->subselect = (Node *) copyObject(ctx->sub);
+			sub->location = -1;
+			return (Node *) sub;
+		}
+	}
+	if (IsA(node, Query))
+	{
+		/* A level of its own reads the table by a lateral reference only,
+		 * which the caller has refused */
+		return node;
+	}
+	return expression_tree_mutator(node, gp_slice_scalarize_mutator, ctx);
+}
+
+/* Whether the tree reads the table by a variable of any level */
+static bool
+gp_slice_scalarize_references(Node *node, void *context)
+{
+	Index		rti = (Index) (uintptr_t) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		return var->varno == rti;
+	}
+	if (IsA(node, Query))
+		return false;
+	return expression_tree_walker(node, gp_slice_scalarize_references, context);
+}
+
+void
+gp_slice_scalarize(Query *parse)
+{
+	List	   *fromlist;
+	ListCell   *lc;
+
+	if (parse->commandType != CMD_SELECT || parse->jointree == NULL ||
+		!IsA(parse->jointree, FromExpr))
+		return;
+
+	/*
+	 * The rewrite pays for a query that is a composition of such
+	 * scalars alone: a plain table of the fromlist keeps the derived
+	 * tables beside it, the way the planner joins them
+	 */
+	foreach(lc, parse->jointree->fromlist)
+	{
+		RangeTblRef *ref = lfirst(lc);
+		RangeTblEntry *rte;
+
+		if (!IsA(ref, RangeTblRef))
+			return;
+		rte = rt_fetch(ref->rtindex, parse->rtable);
+		if (rte->rtekind != RTE_SUBQUERY)
+			return;
+	}
+
+	/* The rewrite deletes from the fromlist as it walks it */
+	fromlist = list_copy(parse->jointree->fromlist);
+	foreach(lc, fromlist)
+	{
+		RangeTblRef *ref = lfirst(lc);
+		RangeTblEntry *rte;
+		Query	   *sq;
+		GpScalarizeContext ctx;
+		TargetEntry *tle;
+
+		if (!IsA(ref, RangeTblRef))
+			continue;
+		rte = rt_fetch(ref->rtindex, parse->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->lateral ||
+			rte->subquery == NULL)
+			continue;
+		sq = rte->subquery;
+		if (sq->commandType != CMD_SELECT || !sq->hasAggs ||
+			sq->groupClause != NIL || sq->havingQual != NULL ||
+			sq->hasWindowFuncs || sq->hasSubLinks ||
+			sq->setOperations != NULL || sq->cteList != NIL ||
+			sq->groupingSets != NIL || sq->rowMarks != NIL ||
+			sq->distinctClause != NIL || sq->limitCount != NULL ||
+			sq->limitOffset != NULL || sq->jointree == NULL)
+			continue;
+		if (list_length(sq->targetList) != 1)
+			continue;
+		tle = linitial_node(TargetEntry, sq->targetList);
+		if (tle->resjunk || !IsA(tle->expr, Aggref) ||
+			!gp_partial_splittable((Aggref *) tle->expr))
+			continue;
+
+		/*
+		 * The rewrite pays when the machinery of the init plans takes
+		 * the sublink: one hashed table of the cluster, joined with
+		 * copies every segment holds, the way the collection of the
+		 * candidates sees it
+		 */
+		{
+			bool		hashed = false;
+			bool		shaped = IsA(sq->jointree, FromExpr) &&
+				((FromExpr *) sq->jointree)->fromlist != NIL;
+			ListCell   *lf;
+
+			foreach(lf, ((FromExpr *) sq->jointree)->fromlist)
+			{
+				RangeTblEntry *other;
+				GpPolicy	opolicy;
+
+				if (!shaped || !IsA(lfirst(lf), RangeTblRef))
+				{
+					shaped = false;
+					break;
+				}
+				other = rt_fetch(((RangeTblRef *) lfirst(lf))->rtindex,
+								 sq->rtable);
+				if (other->rtekind != RTE_RELATION || other->relid == 0 ||
+					!gp_policy_get(other->relid, &opolicy))
+				{
+					shaped = false;
+					break;
+				}
+				if (!opolicy.replicated)
+				{
+					if (hashed)
+					{
+						shaped = false;
+						break;
+					}
+					hashed = true;
+				}
+			}
+			if (!shaped || !hashed)
+				continue;
+		}
+
+		/*
+		 * The query reads the one column of the table in its own
+		 * conditions and its own target list alone: a grouping, an
+		 * ordering or a level below keep the table
+		 */
+		if (gp_slice_scalarize_references((Node *) parse->sortClause,
+										  (void *) (uintptr_t) ref->rtindex) ||
+			gp_slice_scalarize_references((Node *) parse->groupClause,
+										  (void *) (uintptr_t) ref->rtindex) ||
+			gp_slice_scalarize_references((Node *) parse->distinctClause,
+										  (void *) (uintptr_t) ref->rtindex) ||
+			gp_slice_scalarize_references((Node *) parse->havingQual,
+										  (void *) (uintptr_t) ref->rtindex) ||
+			gp_slice_scalarize_references((Node *) parse->limitCount,
+										  (void *) (uintptr_t) ref->rtindex) ||
+			gp_slice_scalarize_references((Node *) parse->limitOffset,
+										  (void *) (uintptr_t) ref->rtindex))
+			continue;
+		ctx.rti = ref->rtindex;
+		ctx.sub = sq;
+		ctx.ok = true;
+		parse->targetList = (List *)
+			gp_slice_scalarize_mutator((Node *) parse->targetList, &ctx);
+		if (ctx.ok)
+			parse->jointree->quals =
+				gp_slice_scalarize_mutator(parse->jointree->quals, &ctx);
+		if (!ctx.ok)
+			continue;
+
+		/* The table leaves the fromlist; its entry in the range table
+		 * outlives it, the way the pull of the planner leaves entries */
+		parse->jointree->fromlist = list_delete_ptr(parse->jointree->fromlist,
+													ref);
+		parse->hasSubLinks = true;
+	}
+
+	/*
+	 * A fromlist the rewrite emptied leaves a FromExpr of no items: the
+	 * query answers its scalars alone
+	 */
+}
+
 static Query *
 gp_slice_query_copy(Query *parse)
 {
@@ -1909,6 +2124,7 @@ gp_limit_value(const Node *node, bool *ok)
  * no distinct of its own
  */
 static bool gp_slice_motion_marked(Node *node, Index rti);
+static bool gp_partial_splittable(Aggref *aggref);
 
 static char *
 gp_slice_own_sql(Query *remote)
@@ -9809,11 +10025,127 @@ gp_slice_partial_plan(Query *parse, PlannedStmt *stmt)
  */
 typedef struct GpInitplanCand
 {
-	Oid			relid;			/* the table the sublink aggregates over */
+	Oid			relid;			/* the hashed table the sublink aggregates over */
+	int			mark;			/* the number its gp.initplan_mark carries */
 	Aggref	   *aggref;			/* its aggregate, for pairing with the plan */
 	Query	   *query;			/* copy of the subselect for the segments */
 	bool		taken;			/* an init plan already pairs with it */
 } GpInitplanCand;
+
+/*
+ * The marker of a candidate in the plan of its subquery: the rewrite
+ * finds the candidate of an init plan by the number of the marker in
+ * the scan of the subplan.  A marker the rewrite left behind answers
+ * true, and the row keeps its place
+ */
+PG_FUNCTION_INFO_V1(gp_initplan_mark);
+
+Datum
+gp_initplan_mark(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(true);
+}
+
+/* The number of the candidate whose marker the tree of the plan carries */
+static int
+gp_slice_initplan_mark_of(Node *node, Oid mark_oid)
+{
+	if (node == NULL)
+		return -1;
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *func = (FuncExpr *) node;
+
+		if (func->funcid == mark_oid && list_length(func->args) == 2 &&
+			IsA(lsecond(func->args), Const) &&
+			!((Const *) lsecond(func->args))->constisnull)
+			return DatumGetInt32(((Const *) lsecond(func->args))->constvalue);
+	}
+	if (IsA(node, List))
+	{
+		ListCell   *lc;
+
+		foreach(lc, (List *) node)
+		{
+			int			mark = gp_slice_initplan_mark_of(lfirst(lc), mark_oid);
+
+			if (mark >= 0)
+				return mark;
+		}
+		return -1;
+	}
+	if (IsA(node, BoolExpr))
+		return gp_slice_initplan_mark_of((Node *) ((BoolExpr *) node)->args,
+										 mark_oid);
+	return -1;
+}
+
+/* The number of the candidate whose marker the plan of a subquery carries */
+static int
+gp_slice_initplan_mark_plan(Plan *plan, Oid mark_oid)
+{
+	int			mark;
+
+	if (plan == NULL)
+		return -1;
+	mark = gp_slice_initplan_mark_of((Node *) plan->targetlist, mark_oid);
+	if (mark < 0)
+		mark = gp_slice_initplan_mark_of((Node *) plan->qual, mark_oid);
+	if (mark < 0)
+		mark = gp_slice_initplan_mark_plan(plan->lefttree, mark_oid);
+	if (mark < 0)
+		mark = gp_slice_initplan_mark_plan(plan->righttree, mark_oid);
+	if (mark < 0 && IsA(plan, SubqueryScan))
+		mark = gp_slice_initplan_mark_plan(((SubqueryScan *) plan)->subplan,
+										   mark_oid);
+	return mark;
+}
+
+/*
+ * The one gather of the tree of a planned subquery, when every other
+ * scan of the tree reads a replicated table: the join of the fact of a
+ * candidate with the copies every segment holds answers on the segment
+ * the way the fact alone does
+ */
+static Plan *
+gp_slice_initplan_gather(Plan *node, PlannedStmt *stmt)
+{
+	Plan	   *left;
+	Plan	   *right;
+
+	if (node == NULL)
+		return NULL;
+	if (gp_is_gather(node))
+		return node;
+	if (IsA(node, SeqScan) || IsA(node, IndexScan) || IsA(node, IndexOnlyScan) ||
+		IsA(node, BitmapHeapScan) || IsA(node, SampleScan) ||
+		IsA(node, TidScan) || IsA(node, TidRangeScan))
+	{
+		Scan	   *scan = (Scan *) node;
+		RangeTblEntry *rte;
+		GpPolicy	policy;
+
+		if (scan->scanrelid <= 0 ||
+			scan->scanrelid > list_length(stmt->rtable))
+			return (Plan *) node;	/* a scan of no table answers for none */
+		rte = rt_fetch(scan->scanrelid, stmt->rtable);
+		if (rte->rtekind == RTE_RELATION && rte->relid != 0 &&
+			gp_policy_get(rte->relid, &policy) && policy.replicated)
+			return NULL;			/* a copy every segment holds */
+		return (Plan *) node;		/* a foreign leaf answers for none */
+	}
+	if (node->lefttree == NULL && node->righttree == NULL)
+		return NULL;
+	left = gp_slice_initplan_gather(node->lefttree, stmt);
+	if (left != NULL && !gp_is_gather(left))
+		return left;
+	right = gp_slice_initplan_gather(node->righttree, stmt);
+	if (right != NULL && !gp_is_gather(right))
+		return right;
+	if (left != NULL && right != NULL)
+		return (Plan *) node;		/* two gathers answer for none */
+	return left != NULL ? left : right;
+}
 
 /*
  * The context of the walk: the tree walkers hand it over by pointer, so
@@ -9861,9 +10193,10 @@ gp_slice_initplan_query_walker(Node *node, void *context)
 		sq = (Query *) sub->subselect;
 
 		/*
-		 * The candidate is one aggregate over one hashed table: the
-		 * segments answer a partial column pair of it.  No grouping: the
-		 * partial columns aggregate all rows together
+		 * The candidate is one aggregate over one hashed table, joined
+		 * with tables of which every segment holds a copy: the segments
+		 * answer a partial column pair of it.  No grouping: the partial
+		 * columns aggregate all rows together
 		 */
 		if (sq->commandType != CMD_SELECT || sq->hasWindowFuncs ||
 			sq->hasSubLinks || sq->setOperations != NULL ||
@@ -9873,21 +10206,36 @@ gp_slice_initplan_query_walker(Node *node, void *context)
 			sq->limitCount != NULL || sq->limitOffset != NULL)
 			return false;
 		if (!IsA(sq->jointree, FromExpr) ||
-			list_length(((FromExpr *) sq->jointree)->fromlist) != 1 ||
-			!IsA(linitial(((FromExpr *) sq->jointree)->fromlist),
-				 RangeTblRef))
+			((FromExpr *) sq->jointree)->fromlist == NIL)
 			return false;
-		ref = linitial_node(RangeTblRef,
-							((FromExpr *) sq->jointree)->fromlist);
-		rte = rt_fetch(ref->rtindex, sq->rtable);
+		rte = NULL;
+		ref = NULL;
+		foreach(lc, ((FromExpr *) sq->jointree)->fromlist)
+		{
+			RangeTblEntry *other;
 
-		/*
-		 * A replicated table is answered whole by one segment already, and
-		 * a sum of the partial columns of all segments would count its rows
-		 * more than once
-		 */
-		if (rte->rtekind != RTE_RELATION || rte->relid == 0 ||
-			!gp_policy_get(rte->relid, &policy) || policy.replicated)
+			if (!IsA(lfirst(lc), RangeTblRef))
+				return false;
+			other = rt_fetch(((RangeTblRef *) lfirst(lc))->rtindex,
+							 sq->rtable);
+
+			/*
+			 * A replicated table is answered whole by one segment
+			 * already: the join of the hashed table with such copies
+			 * runs on the segment as it stands.  Of the hashed tables
+			 * the candidate keeps the one
+			 */
+			if (other->rtekind != RTE_RELATION || other->relid == 0 ||
+				!gp_policy_get(other->relid, &policy))
+				return false;
+			if (policy.replicated)
+				continue;
+			if (rte != NULL)
+				return false;
+			rte = other;
+			ref = (RangeTblRef *) lfirst(lc);
+		}
+		if (rte == NULL)
 			return false;
 		if (list_length(sq->targetList) != 1)
 			return false;
@@ -9897,19 +10245,77 @@ gp_slice_initplan_query_walker(Node *node, void *context)
 			return false;
 		if (gp_slice_initplan_outer_vars((Node *) sq, NULL))
 			return false;
-		foreach(lc, ctx->cands)
-		{
-			cand = lfirst(lc);
-
-			if (cand->relid == rte->relid)
-				return false;
-		}
 		cand = palloc0(sizeof(GpInitplanCand));
 		cand->relid = rte->relid;
 		cand->aggref = (Aggref *) tle->expr;
 		cand->query = copyObject(sq);
+		cand->mark = list_length(ctx->cands);
 		ctx->cands = lappend(ctx->cands, cand);
-		return true;
+
+		/*
+		 * The marker of the candidate rides a condition of the subquery:
+		 * the planned subquery keeps it in a scan, and the rewrite pairs
+		 * the init plan with the candidate by the number of the marker.
+		 * The copy for the segments is taken before, and a marker the
+		 * rewrite leaves behind answers true
+		 */
+		{
+			GpPolicy	fact;
+			Relation	rel;
+			TupleDesc	tupdesc;
+			AttrNumber	attno;
+			Form_pg_attribute att;
+			Var		   *var;
+			FuncExpr   *mark;
+			Const	   *num;
+			Node	   *quals;
+
+			if (!gp_policy_get(rte->relid, &fact) || fact.nkeys < 1)
+				return false;
+			attno = fact.keys[0];
+			rel = table_open(rte->relid, AccessShareLock);
+			tupdesc = RelationGetDescr(rel);
+			if (attno < 1 || attno > tupdesc->natts)
+			{
+				table_close(rel, AccessShareLock);
+				return false;
+			}
+			att = TupleDescAttr(tupdesc, attno - 1);
+			var = makeVar(ref->rtindex, attno, att->atttypid,
+						  att->atttypmod, att->attcollation, 0);
+			table_close(rel, AccessShareLock);
+
+			num = makeConst(INT4OID, -1, InvalidOid, 4,
+							Int32GetDatum(cand->mark), false, true);
+			mark = makeNode(FuncExpr);
+			mark->funcid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+										CStringGetDatum("gp.initplan_mark(anyelement,integer)")));
+			mark->funcresulttype = BOOLOID;
+			mark->funcretset = false;
+			mark->funcvariadic = false;
+			mark->funcformat = COERCE_EXPLICIT_CALL;
+			mark->funccollid = InvalidOid;
+			mark->inputcollid = DEFAULT_COLLATION_OID;
+			mark->args = list_make2(var, num);
+
+			quals = sq->jointree->quals;
+			if (quals != NULL && IsA(quals, List))
+				quals = (Node *) make_ands_explicit((List *) quals);
+			if (quals == NULL)
+				sq->jointree->quals = (Node *) mark;
+			else
+			{
+				BoolExpr   *and = makeNode(BoolExpr);
+
+				and->boolop = AND_EXPR;
+				and->args = list_make2(quals, mark);
+				and->location = -1;
+				sq->jointree->quals = (Node *) and;
+			}
+		}
+
+		/* The walk goes on: a query holds a candidate of every sublink */
+		return false;
 	}
 	if (IsA(node, Query))
 	{
@@ -10003,9 +10409,11 @@ gp_slice_initplan_pairs(GpInitplanCand *cand, Agg *agg, Plan *below)
 		return false;
 	aggref = (Aggref *) tle->expr;
 	if (aggref->aggfnoid != cand->aggref->aggfnoid ||
-		list_length(aggref->args) != 1 ||
-		list_length(cand->aggref->args) != 1)
+		list_length(aggref->args) != list_length(cand->aggref->args) ||
+		list_length(aggref->args) > 1)
 		return false;
+	if (aggref->args == NIL)
+		return true;			/* a count of the rows names no column */
 	parg = linitial_node(TargetEntry, aggref->args);
 	carg = linitial_node(TargetEntry, cand->aggref->args);
 	if (!IsA(parg->expr, Var) || !IsA(carg->expr, Var))
@@ -10057,10 +10465,12 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 	List	   *pairs = NIL;
 	ListCell   *lc;
 	ListCell   *lc2;
-	ListCell   *lc3;
+	Oid			mark_oid;
 
 	if (stmt->planTree == NULL)
 		return false;
+	mark_oid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+									CStringGetDatum("gp.initplan_mark(anyelement,integer)")));
 	gp_slice_initplan_plans(stmt->planTree, &plans);
 
 	/*
@@ -10079,9 +10489,9 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 			Agg		   *agg;
 			Plan	   *below;
 			RangeTblEntry *rte;
-			GpInitplanCand *cand = NULL;
+			GpInitplanCand *cand;
 			GpInitplanPair *pair;
-			Oid			relid;
+			int			mark;
 
 			if (!ip->isInitPlan || ip->plan_id <= 0 ||
 				ip->plan_id > list_length(stmt->subplans))
@@ -10090,27 +10500,34 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 			if (!IsA(sub, Agg))
 				return false;
 			agg = (Agg *) sub;
-			below = agg->plan.lefttree;
+
+			/*
+			 * The marker of the candidate rides a scan of the subplan,
+			 * and the number of the marker names the candidate: the
+			 * sublinks over the one table pair each with its own
+			 */
+			mark = gp_slice_initplan_mark_plan(sub, mark_oid);
+			if (mark < 0 || mark >= list_length(candidates))
+				return false;
+			cand = (GpInitplanCand *) list_nth(candidates, mark);
+			if (cand->taken)
+				return false;
+
+			/*
+			 * The aggregate of the plan reads the gather of the one
+			 * hashed table of the candidate, joined with the copies of
+			 * the replicated tables the segments hold
+			 */
+			below = gp_slice_initplan_gather(agg->plan.lefttree, stmt);
 			if (below == NULL || !gp_is_gather(below))
 				return false;
 			if (((Scan *) below)->scanrelid <= 0 ||
 				((Scan *) below)->scanrelid > list_length(stmt->rtable))
 				return false;
 			rte = rt_fetch(((Scan *) below)->scanrelid, stmt->rtable);
-			if (rte->rtekind != RTE_RELATION || rte->relid == 0)
+			if (rte->rtekind != RTE_RELATION || rte->relid != cand->relid)
 				return false;
-			relid = rte->relid;
-			foreach(lc3, candidates)
-			{
-				GpInitplanCand *c = lfirst(lc3);
-
-				if (!c->taken && c->relid == relid)
-				{
-					cand = c;
-					break;
-				}
-			}
-			if (cand == NULL || !gp_slice_initplan_pairs(cand, agg, below))
+			if (!gp_slice_initplan_pairs(cand, agg, below))
 				return false;
 			cand->taken = true;
 			pair = palloc(sizeof(GpInitplanPair));
