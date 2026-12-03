@@ -191,6 +191,25 @@ like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a HAVING sum(v) > 100'
 		. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a'),
 	qr/GpSlice/, 'a HAVING of a branch rides to the segments');
 
+# A set operation the planner does not flatten keeps its SetOp or its
+# Append on the coordinator, and the branches run on the segments
+like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a INTERSECT SELECT a, sum(v) FROM s2 GROUP BY a'),
+	qr/SetOp/, 'an INTERSECT of aggregates keeps its SetOp');
+like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a INTERSECT SELECT a, sum(v) FROM s2 GROUP BY a'),
+	qr/GpSlice/, 'the branches of an INTERSECT run on the segments');
+like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a EXCEPT SELECT a, sum(v) FROM s2 GROUP BY a'),
+	qr/GpSlice/, 'the branches of an EXCEPT run on the segments');
+like(plan_for('SELECT z, sum(v) FROM s1 JOIN d1 USING (a) GROUP BY z INTERSECT SELECT z, sum(v) FROM s2 JOIN d1 USING (a) GROUP BY z'),
+	qr/GpSlice/, 'a join of a branch of an INTERSECT is answered on the segments');
+unlike(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a INTERSECT SELECT a, sum(v) FROM s2 GROUP BY a'),
+	qr/GpMotion/, 'the SetOp of the coordinator needs no motion');
+like(plan_for('SELECT sum(s) FROM (SELECT a, sum(v) s FROM s1 GROUP BY a UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a) x'),
+	qr/GpSlice/, 'the branches of a UNION ALL in FROM run on the segments');
+unlike(plan_for('SELECT s FROM (SELECT a, sum(v) s FROM s1 GROUP BY a UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a) x WHERE s > 1'),
+	qr/GpSlice/, 'a condition of the outer query keeps the union in FROM on the coordinator');
+like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a UNION ALL SELECT a, sum(v)::numeric FROM s2 GROUP BY a'),
+	qr/GpSlice/, 'the branches of a UNION ALL the planner did not flatten run on the segments');
+
 # A sorted SetOp hands the order of its answer up, and the sort of the
 # query may ride on it with no sort of its own: the replacement keeps
 # the order with a sort of its own
@@ -244,6 +263,16 @@ my @queries = (
 	'SELECT a FROM x1 EXCEPT SELECT a FROM x2 ORDER BY a LIMIT 5',
 	'SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a DESC LIMIT 5',
 	'SELECT a FROM x1 EXCEPT SELECT a FROM x2 ORDER BY a DESC LIMIT 5',
+	'SELECT a, sum(v) FROM s1 GROUP BY a INTERSECT SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1, 2',
+	'SELECT a, sum(v) FROM s1 GROUP BY a EXCEPT SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1, 2',
+	'SELECT a, sum(v) FROM s1 GROUP BY a INTERSECT ALL SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1, 2',
+	'SELECT a, sum(v) FROM s1 GROUP BY a INTERSECT SELECT a, sum(v) FROM s2 GROUP BY a INTERSECT SELECT a, sum(v) FROM s1 GROUP BY a ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM s1 JOIN d1 USING (a) GROUP BY z INTERSECT SELECT z, sum(v) FROM s2 JOIN d1 USING (a) GROUP BY z ORDER BY 1, 2',
+	'SELECT a, sum(v) FROM s1 GROUP BY a HAVING sum(v) > 2 INTERSECT SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1, 2',
+	'SELECT sum(s) FROM (SELECT a, sum(v) s FROM s1 GROUP BY a UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a) x',
+	'SELECT sum(s) FROM (SELECT z, sum(v) s FROM s1 JOIN d1 USING (a) GROUP BY z UNION ALL SELECT z, sum(v) FROM s2 JOIN d1 USING (a) GROUP BY z) x',
+	'SELECT s FROM (SELECT a, sum(v) s FROM s1 GROUP BY a UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a) x WHERE s > 1 ORDER BY 1',
+	'SELECT a, sum(v) FROM s1 GROUP BY a UNION ALL SELECT a, sum(v)::numeric FROM s2 GROUP BY a ORDER BY 1, 2',
 );
 foreach my $query (@queries)
 {
