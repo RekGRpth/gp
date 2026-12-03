@@ -74,6 +74,19 @@ like(plan_for('SELECT l_orderkey, (SELECT avg(l_quantity) FROM li l2 WHERE l2.l_
 	unlike($plan, qr/SubPlan/, 'and no SubPlan remains');
 }
 
+# The aggregate may hide in a computation of the conjunct, and avg keeps
+# its initial value: the groups of the derived table are the groups of
+# the correlation, so an empty group drops the row the way the NULL of
+# the sublink would
+{
+	my $plan = plan_for('SELECT p_container, sum(l_quantity) FROM li, pt WHERE p_partkey = l_partkey AND l_quantity < 1.5*(SELECT avg(l_quantity) FROM li l2 WHERE l2.l_partkey = li.l_partkey) GROUP BY p_container');
+	like($plan, qr/GpSlice/, 'a computation over avg unnests and slices');
+	unlike($plan, qr/SubPlan/, 'and no SubPlan remains');
+}
+is(run('SELECT count(*) FROM li WHERE l_quantity < 2.0*(SELECT avg(l_quantity) FROM li l2 WHERE l2.l_partkey = li.l_partkey)'),
+   run('SELECT count(*) FROM local_li li WHERE li.l_quantity < 2.0*(SELECT avg(l_quantity) FROM local_li l2 WHERE l2.l_partkey = li.l_partkey)'),
+   'a computation over avg answers the same');
+
 # count answers 0 over no rows and a coalesce answers its second
 # argument: neither unnests, and the answers stay the ones of the
 # coordinator

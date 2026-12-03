@@ -8545,20 +8545,13 @@ gp_slice_unnest_expr_null(Node *node)
 		return true;
 	if (IsA(node, Aggref))
 	{
-		Aggref	   *agg = (Aggref *) node;
-		HeapTuple	tup;
-		bool		ok = false;
-
-		if (agg->aggkind != AGGKIND_NORMAL)
-			return false;
-		tup = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg->aggfnoid));
-		if (HeapTupleIsValid(tup))
-		{
-			/* No initial value: the answer over no rows is NULL */
-			ok = heap_attisnull(tup, Anum_pg_aggregate_agginitval, NULL);
-			ReleaseSysCache(tup);
-		}
-		return ok;
+		/*
+		 * The groups of the derived table are the groups of the columns
+		 * of the correlation, and a group stands only where a row of the
+		 * table matches it, so an aggregate answers its rows the way it
+		 * answered the rows of the sublink, initial value or not
+		 */
+		return ((Aggref *) node)->aggkind == AGGKIND_NORMAL;
 	}
 	if (IsA(node, OpExpr))
 	{
@@ -8680,6 +8673,53 @@ gp_slice_unnest_quals(Node *qual, Index probe_rti, List **pairs, List **rest)
  * sublink becomes a derived table of the fromlist, the shape the slices
  * place
  */
+
+/* The scalar sublinks of an expression, as the walker collects them */
+static bool
+gp_slice_unnest_find_walker(Node *node, List **subs)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		*subs = lappend(*subs, node);
+		return false;			/* the subqueries hold no sublinks of their own here */
+	}
+	return expression_tree_walker(node, gp_slice_unnest_find_walker, subs);
+}
+
+/*
+ * The one scalar sublink of a conjunct, or NULL when the conjunct has
+ * none or has one of another kind: the conjunct may compare the column
+ * with a computation over the aggregate, and the aggregate rides
+ * wherever the computation keeps it
+ */
+static SubLink *
+gp_slice_unnest_conj_sublink(OpExpr *op)
+{
+	List	   *subs = NIL;
+	SubLink    *sub;
+
+	gp_slice_unnest_find_walker((Node *) op->args, &subs);
+	if (list_length(subs) != 1)
+		return NULL;
+	sub = linitial_node(SubLink, subs);
+	if (sub->subLinkType != EXPR_SUBLINK || sub->testexpr != NULL)
+		return NULL;
+	return sub;
+}
+
+/* The sublink of a conjunct becomes the aggregate of the derived table */
+static Node *
+gp_slice_unnest_replace_walker(Node *node, Var *aggvar)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, SubLink))
+		return (Node *) copyObject(aggvar);
+	return expression_tree_mutator(node, gp_slice_unnest_replace_walker, aggvar);
+}
+
 static bool
 gp_slice_unnest_one(Query *parse, Node *conj, Node **replacement)
 {
@@ -8706,14 +8746,8 @@ gp_slice_unnest_one(Query *parse, Node *conj, Node **replacement)
 		return false;
 	if (!op_strict(op->opno) || list_length(op->args) != 2)
 		return false;
-	if (IsA(linitial(op->args), SubLink))
-		sub = (SubLink *) linitial(op->args);
-	else if (IsA(lsecond(op->args), SubLink))
-		sub = (SubLink *) lsecond(op->args);
-	else
-		return false;
-	if (sub->subLinkType != EXPR_SUBLINK || sub->testexpr != NULL ||
-		!IsA(sub->subselect, Query))
+	sub = gp_slice_unnest_conj_sublink(op);
+	if (sub == NULL || !IsA(sub->subselect, Query))
 		return false;
 	q = (Query *) sub->subselect;
 
@@ -8856,11 +8890,7 @@ gp_slice_unnest_one(Query *parse, Node *conj, Node **replacement)
 	aggvar = makeVar(s_rti, 1, exprType((Node *) tle->expr),
 					 exprTypmod((Node *) tle->expr),
 					 exprCollation((Node *) tle->expr), 0);
-	newconj = copyObject(conj);
-	if (IsA(linitial(((OpExpr *) newconj)->args), SubLink))
-		linitial(((OpExpr *) newconj)->args) = aggvar;
-	else
-		lsecond(((OpExpr *) newconj)->args) = aggvar;
+	newconj = gp_slice_unnest_replace_walker(copyObject(conj), aggvar);
 	*replacement = newconj;
 	return true;
 }
