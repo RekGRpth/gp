@@ -94,13 +94,9 @@ for (1 .. 100)
 is($stdout, "1\n", 'the session answers the next statement');
 
 # The point still holds the wait: a session parked at it cannot see that
-# its puller is gone, so the test detaches the point and wakes every
-# session it parked, to have each find its puller gone
-foreach my $segment (@segments)
-{
-	$segment->safe_psql('postgres',
-		"SELECT injection_points_detach('gp-interconnect-reader')");
-}
+# its puller is gone, so the test wakes every session it parked, to have
+# each find its puller gone, and detaches the point after, while it still
+# answers the wakeup
 foreach my $segment (@segments)
 {
 	for (1 .. 20)
@@ -113,6 +109,8 @@ foreach my $segment (@segments)
 			"SELECT injection_points_wakeup('gp-interconnect-reader');
 SELECT pg_sleep(0.2)");
 	}
+	$segment->safe_psql('postgres',
+		"SELECT injection_points_detach('gp-interconnect-reader')");
 	$segment->poll_query_until('postgres',
 		"SELECT count(*) = 0 FROM pg_stat_activity
 		 WHERE application_name = 'gp motion'")
