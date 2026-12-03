@@ -95,6 +95,17 @@ like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b
 like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS t FROM t GROUP BY b UNION ALL SELECT b, count(*) FROM u GROUP BY b), q AS MATERIALIZED (SELECT * FROM s) SELECT * FROM q'),
 	qr/GpSlice/, 'a union CTE under another CTE runs on the segments');
 
+# A CTE whose body is an INTERSECT or an EXCEPT keeps its SetOp on the
+# coordinator, and the branches of the body run on the segments
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b INTERSECT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s'),
+	qr/SetOp/, 'an INTERSECT body of a CTE keeps its SetOp');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b INTERSECT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s'),
+	qr/GpSlice/, 'the branches of an INTERSECT body run on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b EXCEPT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s'),
+	qr/GpSlice/, 'the branches of an EXCEPT body run on the segments');
+like(plan_for('WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b INTERSECT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s'),
+	qr/GpSlice/, 'a join of a branch of an INTERSECT body is answered on the segments');
+
 # Every CTE of the query with a body the machinery takes runs on the
 # segments, whatever the bodies of the other CTEs are
 like(plan_for('WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.c + q.c FROM s JOIN q ON s.b = q.b'),
@@ -194,6 +205,10 @@ my @queries = (
 	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM u GROUP BY b) SELECT s.b, s.c + q.c FROM s JOIN q ON s.b = q.b ORDER BY 1',
 	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b), q AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b) SELECT s.b, s.c + q.c FROM s JOIN q ON s.b = q.b ORDER BY 1',
 	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b) SELECT * FROM s ORDER BY b',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b INTERSECT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s ORDER BY 1, 2',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b EXCEPT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s ORDER BY 1, 2',
+	'WITH s AS MATERIALIZED (SELECT t.b, count(*) AS c FROM t JOIN u ON t.b = u.b GROUP BY t.b INTERSECT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s ORDER BY 1, 2',
+	'WITH s AS MATERIALIZED (SELECT b, count(*) AS c FROM t GROUP BY b INTERSECT SELECT b, count(*) FROM u GROUP BY b) SELECT * FROM s ORDER BY 1 DESC LIMIT 2',
 );
 foreach my $query (@queries)
 {

@@ -2054,6 +2054,20 @@ typedef struct GpUnionBranch
 	Query	   *raw;			/* a copy of the branch, NULL when not answerable */
 } GpUnionBranch;
 
+/* Whether every operation of the tree is UNION ALL */
+static bool
+gp_slice_setop_all_union(Node *node)
+{
+	if (IsA(node, RangeTblRef))
+		return true;
+	if (!IsA(node, SetOperationStmt))
+		return false;
+	return ((SetOperationStmt *) node)->op == SETOP_UNION &&
+		((SetOperationStmt *) node)->all &&
+		gp_slice_setop_all_union(((SetOperationStmt *) node)->larg) &&
+		gp_slice_setop_all_union(((SetOperationStmt *) node)->rarg);
+}
+
 /* Every leaf of the tree of the set operations, in their order */
 static bool
 gp_slice_setop_tree(Query *parse, Node *node, List **rtis)
@@ -2629,7 +2643,8 @@ gp_slice_setop_append_apply(List *branches, PlannedStmt *stmt, Append *append,
  */
 static bool
 gp_slice_setop_tree_apply(Query *parse, Node *node, Plan *plan,
-						  PlannedStmt *stmt, List *branches, int *pos)
+						  PlannedStmt *stmt, List *branches, int *pos,
+						  int base)
 {
 	if (IsA(node, RangeTblRef))
 	{
@@ -2639,14 +2654,16 @@ gp_slice_setop_tree_apply(Query *parse, Node *node, Plan *plan,
 		if (branch->raw == NULL)
 			return true;
 		return gp_slice_setop_branch_apply(branch->raw, stmt, &plan,
-										   branch->leaf_rti);
+										   base + branch->leaf_rti);
 	}
 	if (!IsA(node, SetOperationStmt) || plan == NULL || !IsA(plan, SetOp))
 		return false;
 	return gp_slice_setop_tree_apply(parse, ((SetOperationStmt *) node)->larg,
-									 plan->lefttree, stmt, branches, pos) &&
+									 plan->lefttree, stmt, branches, pos,
+									 base) &&
 		gp_slice_setop_tree_apply(parse, ((SetOperationStmt *) node)->rarg,
-								  plan->righttree, stmt, branches, pos);
+								  plan->righttree, stmt, branches, pos,
+								  base);
 }
 
 /*
@@ -2788,7 +2805,7 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 											   (Append *) plan, 0);
 		if (IsA(plan, SetOp))
 			return gp_slice_setop_tree_apply(parse, parse->setOperations,
-											 plan, stmt, branches, &pos);
+											 plan, stmt, branches, &pos, 0);
 		return false;
 	}
 
@@ -2826,7 +2843,8 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 typedef struct GpCteSlice
 {
 	Query	   *cand;			/* the body: an aggregate or a join */
-	List	   *branches;		/* the body: a UNION ALL */
+	List	   *branches;		/* the body: a set operation */
+	bool		union_all;		/* the body is a UNION ALL */
 } GpCteSlice;
 
 /*
@@ -2856,12 +2874,14 @@ gp_slice_cte_slices_query(Query *parse)
 
 			if (body->setOperations != NULL)
 			{
-				List	   *branches = gp_slice_union_branches_of(body, true);
+				bool		union_all = gp_slice_setop_all_union(body->setOperations);
+				List	   *branches = gp_slice_union_branches_of(body, union_all);
 
 				if (branches != NIL)
 				{
 					slice = palloc0(sizeof(GpCteSlice));
 					slice->branches = branches;
+					slice->union_all = union_all;
 				}
 			}
 			else
@@ -2955,12 +2975,28 @@ gp_slice_cte_slices_plan(Query *parse, List *slices, PlannedStmt *stmt)
 		{
 			CommonTableExpr *cte = list_nth(parse->cteList, i - 1);
 			Query	   *body = castNode(Query, cte->ctequery);
+			Plan	   *subplan = list_nth(stmt->subplans, cteplanid - 1);
 
-			replaced |= gp_slice_union_branches_apply(slice->branches, stmt,
-													  list_nth(stmt->subplans,
-															   cteplanid - 1),
-													  list_length(parse->rtable),
-													  list_length(body->rtable) + 1);
+			if (slice->union_all)
+				replaced |= gp_slice_union_branches_apply(slice->branches, stmt,
+														  subplan,
+														  list_length(parse->rtable),
+														  list_length(body->rtable) + 1);
+			else
+			{
+				Plan	   *plan = subplan;
+				int			pos = 0;
+
+				while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+										IsA(plan, Result)))
+					plan = plan->lefttree;
+				if (plan != NULL && IsA(plan, SetOp))
+					replaced |= gp_slice_setop_tree_apply(body,
+														  body->setOperations,
+														  plan, stmt,
+														  slice->branches, &pos,
+														  list_length(parse->rtable));
+			}
 		}
 	}
 	return replaced;
