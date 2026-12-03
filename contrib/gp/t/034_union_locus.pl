@@ -32,6 +32,8 @@ sub local_query
 	$query =~ s/\bs2\b/ls2/g;
 	$query =~ s/\bd1\b/ld1/g;
 	$query =~ s/\bh1\b/lh1/g;
+	$query =~ s/\bx1\b/lx1/g;
+	$query =~ s/\bx2\b/lx2/g;
 	return $query;
 }
 
@@ -120,6 +122,16 @@ run('CREATE TABLE ls2 AS SELECT * FROM s2');
 run('CREATE TABLE ld1 AS SELECT * FROM d1');
 run('CREATE TABLE lh1 AS SELECT * FROM h1');
 
+# An intersect of many rows: the order of the answer is visible
+run('CREATE TABLE x1 (a int)');
+run("SELECT gp.distribute('x1', ARRAY['a'])");
+run('CREATE TABLE x2 (a int)');
+run("SELECT gp.distribute('x2', ARRAY['a'])");
+run('INSERT INTO x1 SELECT i FROM generate_series(1, 100) i');
+run('INSERT INTO x2 SELECT i FROM generate_series(50, 150) i');
+run('CREATE TABLE lx1 AS SELECT * FROM x1');
+run('CREATE TABLE lx2 AS SELECT * FROM x2');
+
 my $union = 'SELECT a FROM t1 UNION ALL SELECT a FROM t2';
 like(plan_for($union), qr/GpSlice/, 'equal hash loci of two branches make one slice');
 unlike(plan_for($union), qr/GpMotion/, 'a compatible UNION ALL needs no motion');
@@ -179,6 +191,26 @@ like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a HAVING sum(v) > 100'
 		. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a'),
 	qr/GpSlice/, 'a HAVING of a branch rides to the segments');
 
+# A sorted SetOp hands the order of its answer up, and the sort of the
+# query may ride on it with no sort of its own: the replacement keeps
+# the order with a sort of its own
+sub sorted_setop_query
+{
+	my ($query) = @_;
+
+	return $coordinator->safe_psql('postgres',
+		"SET enable_hashagg = off;
+$query");
+}
+
+like(sorted_setop_query('EXPLAIN (COSTS OFF) SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a'),
+	qr/Sort/, 'a sorted SetOp keeps the order of the query');
+like(sorted_setop_query('EXPLAIN (COSTS OFF) SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a'),
+	qr/GpSlice/, 'a sorted SetOp is replaced by a slice');
+is(sorted_setop_query('SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a LIMIT 5'),
+	run(local_query('SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a LIMIT 5')),
+	'a sorted SetOp answers in the order of the query');
+
 my @queries = (
 	$union . ' ORDER BY a',
 	'SELECT b, a FROM t1 UNION ALL SELECT b, a FROM t2 ORDER BY b, a',
@@ -208,6 +240,10 @@ my @queries = (
 	. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1 LIMIT 3',
 	'SELECT a, sum(v) FROM s1 GROUP BY a HAVING sum(v) > 100'
 	. ' UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a ORDER BY 1, 2',
+	'SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a LIMIT 5',
+	'SELECT a FROM x1 EXCEPT SELECT a FROM x2 ORDER BY a LIMIT 5',
+	'SELECT a FROM x1 INTERSECT SELECT a FROM x2 ORDER BY a DESC LIMIT 5',
+	'SELECT a FROM x1 EXCEPT SELECT a FROM x2 ORDER BY a DESC LIMIT 5',
 );
 foreach my $query (@queries)
 {
