@@ -217,6 +217,17 @@ like(plan_for('SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v 
 like(plan_for('SELECT z, sum(v) FROM (SELECT v FROM s1 UNION ALL SELECT v FROM s2) u JOIN d1 ON u.v = d1.a GROUP BY z'),
 	qr/GpSlice/, 'a join of a UNION ALL that hides its key runs on the segments');
 
+# A UNION ALL joined by another key broadcasts to every segment: the
+# rows of the staying side each sit on one of them
+like(plan_for('SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN h1 ON u.a = h1.c GROUP BY c'),
+	qr/GpSlice/, 'a UNION ALL joined by another key broadcasts');
+like(plan_for('SELECT c, sum(v) FROM h1 JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c'),
+	qr/GpSlice/, 'the broadcast answers with the sides in either order');
+unlike(plan_for('SELECT c, count(v) FROM h1 LEFT JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c'),
+	qr/GpSlice/, 'a left join of a union stays on the coordinator');
+like(plan_for('SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2 UNION ALL SELECT a, v FROM s1) u JOIN h1 ON u.a = h1.c GROUP BY c'),
+	qr/GpSlice/, 'a union of three leaves broadcasts whole');
+
 # A sorted SetOp hands the order of its answer up, and the sort of the
 # query may ride on it with no sort of its own: the replacement keeps
 # the order with a sort of its own
@@ -285,6 +296,11 @@ my @queries = (
 	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2 UNION ALL SELECT a, v FROM s1) u JOIN d1 ON u.a = d1.a GROUP BY z ORDER BY 1, 2',
 	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 WHERE a > 5 UNION ALL SELECT a, v FROM s2) u JOIN d1 ON u.a = d1.a GROUP BY z ORDER BY 1, 2',
 	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN h1 ON u.v = h1.z GROUP BY z ORDER BY 1, 2',
+	'SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN h1 ON u.a = h1.c GROUP BY c ORDER BY 1, 2',
+	'SELECT c, sum(v) FROM h1 JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c ORDER BY 1, 2',
+	'SELECT c, count(v) FROM h1 LEFT JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c ORDER BY 1',
+	'SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2 UNION ALL SELECT a, v FROM s1) u JOIN h1 ON u.a = h1.c GROUP BY c ORDER BY 1, 2',
+	'SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN h1 ON u.a = h1.c WHERE v > 2 GROUP BY c ORDER BY 1, 2',
 );
 foreach my $query (@queries)
 {
