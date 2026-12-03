@@ -2054,6 +2054,28 @@ typedef struct GpUnionBranch
 	Query	   *raw;			/* a copy of the branch, NULL when not answerable */
 } GpUnionBranch;
 
+/* Every leaf of the tree of the set operations, in their order */
+static bool
+gp_slice_setop_tree(Query *parse, Node *node, List **rtis)
+{
+	SetOperationStmt *setop;
+	RangeTblEntry *rte;
+
+	if (IsA(node, RangeTblRef))
+	{
+		rte = rt_fetch(((RangeTblRef *) node)->rtindex, parse->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL)
+			return false;
+		*rtis = lappend_int(*rtis, ((RangeTblRef *) node)->rtindex);
+		return true;
+	}
+	if (!IsA(node, SetOperationStmt))
+		return false;
+	setop = (SetOperationStmt *) node;
+	return gp_slice_setop_tree(parse, setop->larg, rtis) &&
+		gp_slice_setop_tree(parse, setop->rarg, rtis);
+}
+
 /* Every operation of the tree is UNION ALL; the leaves in their order */
 static bool
 gp_slice_union_all_tree(Query *parse, Node *node, List **rtis)
@@ -2087,14 +2109,15 @@ gp_slice_union_all_tree(Query *parse, Node *node, List **rtis)
  * NIL when no branch is answerable.
  */
 static List *
-gp_slice_union_branches_of(Query *query)
+gp_slice_union_branches_of(Query *query, bool union_all)
 {
 	List	   *rtis = NIL;
 	List	   *branches = NIL;
 	ListCell   *lc;
 	bool		sliceable = false;
 
-	if (!gp_slice_union_all_tree(query, query->setOperations, &rtis))
+	if (!(union_all ? gp_slice_union_all_tree(query, query->setOperations, &rtis) :
+		  gp_slice_setop_tree(query, query->setOperations, &rtis)))
 		return NIL;
 	foreach(lc, rtis)
 	{
@@ -2122,14 +2145,31 @@ gp_slice_union_branches_of(Query *query)
 	return sliceable ? branches : NIL;
 }
 
-/* The branches of a UNION ALL of the query itself */
+/*
+ * The branches of a set operation of the query itself, or of a UNION ALL
+ * that is the one subquery of the FROM clause: the planner flattens the
+ * FROM union into an appendrel of the branches, the way it flattens a
+ * top-level UNION ALL
+ */
 List *
 gp_slice_union_branches_query(Query *parse)
 {
-	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
-		parse->setOperations == NULL)
+	RangeTblEntry *rte;
+
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
 		return NIL;
-	return gp_slice_union_branches_of(parse);
+	if (parse->setOperations != NULL)
+		return gp_slice_union_branches_of(parse, false);
+	if (!IsA(parse->jointree, FromExpr) ||
+		list_length(parse->jointree->fromlist) != 1 ||
+		!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		return NIL;
+	rte = rt_fetch(linitial_node(RangeTblRef, parse->jointree->fromlist)->rtindex,
+				   parse->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+		rte->subquery->setOperations == NULL)
+		return NIL;
+	return gp_slice_union_branches_of(rte->subquery, true);
 }
 
 /* Whether the FROM clause reads the appendrel of a flattened UNION ALL */
@@ -2512,12 +2552,272 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 	return replaced;
 }
 
+/*
+ * Replace the plan of one branch of a set operation with its slice.  The
+ * branch plan stands below the sort of the set operation and below the
+ * scan of the subquery the planner did not pull up; both stay
+ */
+static bool
+gp_slice_setop_branch_apply(Query *raw, PlannedStmt *stmt, Plan **slot,
+							Index child_rti)
+{
+	Plan	   *node = *slot;
+	Plan	  **inner = slot;
+	PlannedStmt sub;
+	Query	   *cand;
+	bool		done = false;
+
+	while (node != NULL && (IsA(node, Sort) || IsA(node, IncrementalSort)))
+	{
+		inner = &node->lefttree;
+		node = node->lefttree;
+	}
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubqueryScan))
+	{
+		inner = &((SubqueryScan *) node)->subplan;
+		node = ((SubqueryScan *) node)->subplan;
+	}
+
+	memcpy(&sub, stmt, sizeof(PlannedStmt));
+	sub.planTree = node;
+	cand = gp_slice_agg_query(raw);
+	if (cand != NULL)
+		done = gp_slice_agg_plan(cand, raw, &sub);
+	if (!done)
+	{
+		cand = gp_slice_join_query(raw);
+		if (cand != NULL)
+			done = gp_slice_join_plan(cand, &sub);
+	}
+	if (done)
+	{
+		*inner = sub.planTree;
+		gp_slice_union_branch_rename(sub.planTree, child_rti);
+	}
+	return done;
+}
+
+/* The Append of a UNION ALL the planner did not flatten */
+static bool
+gp_slice_setop_append_apply(List *branches, PlannedStmt *stmt, Append *append,
+							int base)
+{
+	ListCell   *lc;
+	bool		replaced = false;
+	int			i = 0;
+
+	if (list_length(append->appendplans) != list_length(branches))
+		return false;
+	foreach(lc, append->appendplans)
+	{
+		GpUnionBranch *branch = list_nth(branches, i);
+
+		if (branch->raw != NULL)
+			replaced |= gp_slice_setop_branch_apply(branch->raw, stmt, (Plan **) &lfirst(lc),
+												base + branch->leaf_rti);
+		i++;
+	}
+	return replaced;
+}
+
+/*
+ * The SetOp tree of an INTERSECT or an EXCEPT mirrors the tree of the
+ * set operations of the query: the branches are the inputs of the SetOp
+ * nodes, below their sorts
+ */
+static bool
+gp_slice_setop_tree_apply(Query *parse, Node *node, Plan *plan,
+						  PlannedStmt *stmt, List *branches, int *pos)
+{
+	if (IsA(node, RangeTblRef))
+	{
+		GpUnionBranch *branch = list_nth(branches, *pos);
+
+		(*pos)++;
+		if (branch->raw == NULL)
+			return true;
+		return gp_slice_setop_branch_apply(branch->raw, stmt, &plan,
+										   branch->leaf_rti);
+	}
+	if (!IsA(node, SetOperationStmt) || plan == NULL || !IsA(plan, SetOp))
+		return false;
+	return gp_slice_setop_tree_apply(parse, ((SetOperationStmt *) node)->larg,
+									 plan->lefttree, stmt, branches, pos) &&
+		gp_slice_setop_tree_apply(parse, ((SetOperationStmt *) node)->rarg,
+								  plan->righttree, stmt, branches, pos);
+}
+
+/*
+ * The appendrel of a UNION ALL that is the one subquery of the FROM
+ * clause: the parent of the appendrel is the entry of the subquery, and
+ * the entries of the branches stand behind the entries of the statement
+ * at the offset the planner merged the range table of the subquery at
+ */
+static bool
+gp_slice_from_union_apply(Query *parse, List *branches, PlannedStmt *stmt)
+{
+	Plan	   *plan;
+	Append	   *append;
+	List	   *children = NIL;
+	ListCell   *lc;
+	RangeTblEntry *parent = NULL;
+	Index		parent_rti = 0;
+	int			offset = -1;
+	bool		replaced = false;
+	int			i;
+
+	/* The entry of the subquery of the FROM clause is an appendrel now */
+	i = 0;
+	foreach_node(RangeTblEntry, rte, parse->rtable)
+	{
+		i++;
+		if (rte->rtekind == RTE_SUBQUERY && rte->inh)
+		{
+			parent = rte;
+			parent_rti = i;
+			break;
+		}
+	}
+	if (parent == NULL)
+		return false;
+
+	/*
+	 * The planner pushes the conditions of the outer query into the plans
+	 * of the branches, not into their queries: a slice of a branch would
+	 * answer without them.  A query of the outer query with no conditions
+	 * of its own pushes nothing
+	 */
+	if (parse->jointree->quals != NULL)
+		return false;
+	foreach(lc, stmt->appendRelations)
+	{
+		AppendRelInfo *appinfo = lfirst_node(AppendRelInfo, lc);
+
+		if (appinfo->parent_relid == parent_rti)
+			children = lappend_int(children, appinfo->child_relid);
+	}
+	if (list_length(children) != list_length(branches))
+		return false;
+
+	/* The children stand behind the entries of the statement at one offset */
+	i = 0;
+	foreach(lc, children)
+	{
+		GpUnionBranch *branch = list_nth(branches, i);
+		int			child_offset = lfirst_int(lc) - branch->leaf_rti;
+
+		i++;
+		if (offset < 0)
+			offset = child_offset;
+		else if (child_offset != offset)
+			return false;
+	}
+	if (offset < list_length(parse->rtable) - list_length(children))
+		return false;
+
+	/* The append of the branches, below the plan of the outer query */
+	plan = stmt->planTree;
+	while (plan != NULL && (IsA(plan, Agg) || IsA(plan, Sort) ||
+							IsA(plan, Limit) || IsA(plan, Result) ||
+							IsA(plan, SubqueryScan) ||
+							IsA(plan, IncrementalSort)))
+	{
+		if (IsA(plan, SubqueryScan))
+			plan = ((SubqueryScan *) plan)->subplan;
+		else
+			plan = plan->lefttree;
+	}
+	if (plan == NULL || !IsA(plan, Append))
+		return false;
+	append = (Append *) plan;
+	if (list_length(append->appendplans) != list_length(branches))
+		return false;
+
+	i = 0;
+	foreach(lc, append->appendplans)
+	{
+		GpUnionBranch *branch = list_nth(branches, i);
+		RangeTblEntry *leaf;
+
+		i++;
+		if (branch->raw == NULL)
+			continue;
+
+		/*
+		 * The planner pushes the conditions of the outer query into the
+		 * queries of the branches: the copy of the branch is of the
+		 * entry of the leaf, as the planner left it
+		 */
+		leaf = rt_fetch(offset + branch->leaf_rti, parse->rtable);
+		if (leaf->rtekind != RTE_SUBQUERY || leaf->subquery == NULL)
+			continue;
+		branch->raw = gp_slice_query_copy(leaf->subquery);
+		if (branch->raw == NULL)
+			continue;
+		replaced |= gp_slice_setop_branch_apply(branch->raw, stmt,
+											(Plan **) &lfirst(lc),
+											offset + branch->leaf_rti);
+	}
+	return replaced;
+}
+
 bool
 gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 {
-	/* The planner flattens the union into an appendrel of the branches */
+	Plan	   *plan;
+	int			pos = 0;
+
 	if (parse->setOperations != NULL)
+	{
+		/*
+		 * A set operation the planner did not flatten: the SetOp of an
+		 * INTERSECT or an EXCEPT, or the Append of a UNION ALL of
+		 * branches it did not pull up, stays on the coordinator above
+		 * the slices of the branches
+		 */
+		plan = stmt->planTree;
+		while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+								IsA(plan, Result)))
+			plan = plan->lefttree;
+		if (plan == NULL)
+			return false;
+		if (IsA(plan, Append))
+			return gp_slice_setop_append_apply(branches, stmt,
+											   (Append *) plan, 0);
+		if (IsA(plan, SetOp))
+			return gp_slice_setop_tree_apply(parse, parse->setOperations,
+											 plan, stmt, branches, &pos);
 		return false;
+	}
+
+	/* A UNION ALL that is the one subquery of the FROM clause */
+	if (IsA(parse->jointree, FromExpr) &&
+		list_length(parse->jointree->fromlist) == 1 &&
+		IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+	{
+		RangeTblEntry *rte = rt_fetch(linitial_node(RangeTblRef,
+													parse->jointree->fromlist)->rtindex,
+									  parse->rtable);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->inh)
+		{
+			/*
+			 * A top-level UNION ALL flattens the same way, and its
+			 * appendrel is of the leftmost leaf: the machinery of the
+			 * appendrel answers it before the machinery of the FROM
+			 * clause
+			 */
+			if (gp_slice_union_branches_apply(branches, stmt, stmt->planTree,
+											  0, list_length(parse->rtable)))
+				return true;
+			return gp_slice_from_union_apply(parse, branches, stmt);
+		}
+		return false;
+	}
+
+	/* The planner flattens the union into an appendrel of the branches */
 	return gp_slice_union_branches_apply(branches, stmt, stmt->planTree, 0,
 										 list_length(parse->rtable));
 }
@@ -2556,7 +2856,7 @@ gp_slice_cte_slices_query(Query *parse)
 
 			if (body->setOperations != NULL)
 			{
-				List	   *branches = gp_slice_union_branches_of(body);
+				List	   *branches = gp_slice_union_branches_of(body, true);
 
 				if (branches != NIL)
 				{
