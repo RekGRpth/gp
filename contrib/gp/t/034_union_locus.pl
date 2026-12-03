@@ -210,6 +210,13 @@ unlike(plan_for('SELECT s FROM (SELECT a, sum(v) s FROM s1 GROUP BY a UNION ALL 
 like(plan_for('SELECT a, sum(v) FROM s1 GROUP BY a UNION ALL SELECT a, sum(v)::numeric FROM s2 GROUP BY a'),
 	qr/GpSlice/, 'the branches of a UNION ALL the planner did not flatten run on the segments');
 
+# A UNION ALL of scans of colocated tables is a table of a join: its rows
+# sit by the key of the leaves, and the join runs on the segments
+like(plan_for('SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN d1 ON u.a = d1.a GROUP BY z'),
+	qr/GpSlice/, 'a join of a UNION ALL of scans runs on the segments');
+like(plan_for('SELECT z, sum(v) FROM (SELECT v FROM s1 UNION ALL SELECT v FROM s2) u JOIN d1 ON u.v = d1.a GROUP BY z'),
+	qr/GpSlice/, 'a join of a UNION ALL that hides its key runs on the segments');
+
 # A sorted SetOp hands the order of its answer up, and the sort of the
 # query may ride on it with no sort of its own: the replacement keeps
 # the order with a sort of its own
@@ -273,6 +280,11 @@ my @queries = (
 	'SELECT sum(s) FROM (SELECT z, sum(v) s FROM s1 JOIN d1 USING (a) GROUP BY z UNION ALL SELECT z, sum(v) FROM s2 JOIN d1 USING (a) GROUP BY z) x',
 	'SELECT s FROM (SELECT a, sum(v) s FROM s1 GROUP BY a UNION ALL SELECT a, sum(v) FROM s2 GROUP BY a) x WHERE s > 1 ORDER BY 1',
 	'SELECT a, sum(v) FROM s1 GROUP BY a UNION ALL SELECT a, sum(v)::numeric FROM s2 GROUP BY a ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN d1 ON u.a = d1.a GROUP BY z ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM (SELECT v FROM s1 UNION ALL SELECT v FROM s2) u JOIN d1 ON u.v = d1.a GROUP BY z ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2 UNION ALL SELECT a, v FROM s1) u JOIN d1 ON u.a = d1.a GROUP BY z ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 WHERE a > 5 UNION ALL SELECT a, v FROM s2) u JOIN d1 ON u.a = d1.a GROUP BY z ORDER BY 1, 2',
+	'SELECT z, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN h1 ON u.v = h1.z GROUP BY z ORDER BY 1, 2',
 );
 foreach my $query (@queries)
 {

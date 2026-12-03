@@ -3372,6 +3372,7 @@ typedef struct GpJoinTable
 	Query	   *query;			/* query level that owns rti */
 	int			depth;			/* nesting level of that query */
 	GpPolicy	policy;
+	bool		synthetic;		/* a UNION ALL of scans, the policy is set */
 } GpJoinTable;
 
 /*
@@ -3553,6 +3554,102 @@ static bool gp_slice_join_from_depth(Query *parse, int depth, List *ancestors,
 									 List **tables, List **conds);
 
 /*
+ * A UNION ALL of scans of colocated tables is a table of the join: its
+ * rows sit by the key of the leaves, and the key is the column of the
+ * answer the leaves project it to.  The table of the join is synthetic:
+ * its policy is the policy of the leaves with the keys of the answer
+ */
+static bool
+gp_slice_join_union_derived(Query *query, Index rti, Query *union_query,
+							int depth, List **tables)
+{
+	List	   *rtis = NIL;
+	ListCell   *lc;
+	GpPolicy	policy;
+	bool		have_policy = false;
+	AttrNumber *keyattnos = NULL;
+	GpJoinTable *table;
+
+	if (!gp_slice_union_all_tree(union_query, union_query->setOperations, &rtis))
+		return false;
+	foreach(lc, rtis)
+	{
+		RangeTblEntry *leaf_rte = rt_fetch(lfirst_int(lc), union_query->rtable);
+		Query	   *leaf = leaf_rte->subquery;
+		RangeTblRef *ref;
+		RangeTblEntry *scan;
+		GpPolicy	leaf_policy;
+		bool		first = !have_policy;
+
+		/* The leaf is a scan of one table, the key among its columns */
+		if (leaf->setOperations != NULL || leaf->hasAggs ||
+			leaf->hasWindowFuncs || leaf->hasSubLinks ||
+			!IsA(leaf->jointree, FromExpr) ||
+			list_length(leaf->jointree->fromlist) != 1 ||
+			!IsA(linitial(leaf->jointree->fromlist), RangeTblRef))
+			return false;
+		ref = linitial_node(RangeTblRef, leaf->jointree->fromlist);
+		scan = rt_fetch(ref->rtindex, leaf->rtable);
+		if (scan->rtekind != RTE_RELATION ||
+			!gp_policy_get(scan->relid, &leaf_policy) || leaf_policy.replicated)
+			return false;
+		if (!have_policy)
+		{
+			policy = leaf_policy;
+			keyattnos = palloc0_array(AttrNumber, policy.nkeys);
+			have_policy = true;
+		}
+		else if (leaf_policy.colocation_id != policy.colocation_id ||
+				 leaf_policy.nkeys != policy.nkeys)
+			return false;
+
+		/*
+		 * The key of the leaf may be a column of the answer, the same in
+		 * every leaf: the rows of the union sit by the key whether the
+		 * answer shows it or not, and a join of the union by the key is
+		 * colocated only where the answer shows it
+		 */
+		for (int k = 0; k < policy.nkeys; k++)
+		{
+			AttrNumber	out = 0;
+			ListCell   *lt;
+
+			foreach(lt, leaf->targetList)
+			{
+				TargetEntry *tle = lfirst_node(TargetEntry, lt);
+				Var		   *var;
+
+				if (tle->resjunk || !IsA(tle->expr, Var))
+					continue;
+				var = (Var *) tle->expr;
+				if (var->varno == ref->rtindex &&
+					var->varattno == leaf_policy.keys[k])
+				{
+					out = tle->resno;
+					break;
+				}
+			}
+			if (first)
+				keyattnos[k] = out;
+			else if (keyattnos[k] != out)
+				return false;
+		}
+	}
+	if (!have_policy)
+		return false;
+
+	table = palloc0(sizeof(GpJoinTable));
+	table->rti = rti;
+	table->query = query;
+	table->depth = depth;
+	table->policy = policy;
+	table->policy.keys = keyattnos;
+	table->synthetic = true;
+	*tables = lappend(*tables, table);
+	return true;
+}
+
+/*
  * Collect the base tables of a join tree and all its join conditions;
  * false when a leaf is not a base table or a join type is not supported
  */
@@ -3628,6 +3725,17 @@ gp_slice_join_collect(Node *node, Query *query, int depth, List *ancestors,
 			 * and no placement of whole tables answers it */
 			if (rte->subquery == NULL || rte->lateral)
 				return false;
+
+			/*
+			 * A UNION ALL of scans of colocated tables is a table of the
+			 * join; a union the leaves do not qualify for rides in the
+			 * SQL of the slice as it stands, and no table of the join
+			 * comes out of it
+			 */
+			if (rte->subquery->setOperations != NULL &&
+				gp_slice_join_union_derived(query, rti, rte->subquery,
+											depth, tables))
+				return true;
 			nested = lappend(list_copy(ancestors), query);
 			return gp_slice_join_from_depth(rte->subquery, depth + 1,
 											nested, tables, conds);
@@ -3966,8 +4074,12 @@ gp_slice_join_load_policies(Query *parse, List *tables)
 	foreach(lc, tables)
 	{
 		GpJoinTable *table = lfirst(lc);
-		RangeTblEntry *rte = rt_fetch(table->rti, table->query->rtable);
+		RangeTblEntry *rte;
 
+		/* The policy of a synthetic table is the policy of its leaves */
+		if (table->synthetic)
+			continue;
+		rte = rt_fetch(table->rti, table->query->rtable);
 		if (rte->rtekind != RTE_RELATION ||
 			!gp_policy_get(rte->relid, &table->policy))
 			return false;
@@ -5566,8 +5678,13 @@ gp_slice_join_broadcastable(List *tables)
 static bool
 gp_slice_join_rows(Query *parse, GpJoinTable *table, double *rows)
 {
-	Relation	rel = table_open(rt_fetch(table->rti, table->query->rtable)->relid,
-							 NoLock);
+	Relation	rel;
+
+	/* A synthetic table of a UNION ALL has no count of its own */
+	if (table->synthetic)
+		return false;
+	rel = table_open(rt_fetch(table->rti, table->query->rtable)->relid,
+					 NoLock);
 
 	if (rel->rd_rel->reltuples < 0)
 	{
@@ -5729,6 +5846,10 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	 */
 	if (!stay->policy.replicated &&
 		(stay->policy.nbuckets <= 0 || gp_policy_has_coordinator(&stay->policy)))
+		return false;
+
+	/* A synthetic table of a UNION ALL is no table to move */
+	if (move->synthetic)
 		return false;
 
 	/* Equal RT indexes of different query levels name different tables */
@@ -8069,6 +8190,33 @@ gp_slice_join_whole_ok(Query *parse, List *tables, List *conds)
  * partial aggregate re-executes the derived table on every segment, and a
  * cut of its rows there is a cut of a share, not of the whole
  */
+/*
+ * A UNION ALL of scans of single tables cuts no rows: the partial
+ * aggregate re-executes it on every segment, and the rows of a segment
+ * are the rows of the leaves there
+ */
+static bool
+gp_slice_join_union_cuts(Query *union_query)
+{
+	List	   *rtis = NIL;
+	ListCell   *lc;
+
+	if (!gp_slice_union_all_tree(union_query, union_query->setOperations, &rtis))
+		return true;
+	foreach(lc, rtis)
+	{
+		RangeTblEntry *leaf_rte = rt_fetch(lfirst_int(lc), union_query->rtable);
+		Query	   *leaf = leaf_rte->subquery;
+
+		if (leaf->limitCount != NULL || leaf->limitOffset != NULL ||
+			leaf->hasWindowFuncs || leaf->setOperations != NULL ||
+			leaf->hasAggs || leaf->distinctClause != NIL ||
+			leaf->groupingSets != NIL)
+			return true;
+	}
+	return false;
+}
+
 static bool
 gp_slice_join_derived_cuts(Query *parse)
 {
@@ -8084,8 +8232,10 @@ gp_slice_join_derived_cuts(Query *parse)
 		if (rte->rtekind != RTE_SUBQUERY || sub == NULL)
 			continue;
 		if (sub->limitCount != NULL || sub->limitOffset != NULL ||
-			sub->hasWindowFuncs || sub->setOperations != NULL ||
-			sub->distinctClause != NIL || sub->groupingSets != NIL)
+			sub->hasWindowFuncs || sub->distinctClause != NIL ||
+			sub->groupingSets != NIL)
+			return true;
+		if (sub->setOperations != NULL && gp_slice_join_union_cuts(sub))
 			return true;
 	}
 	return false;
