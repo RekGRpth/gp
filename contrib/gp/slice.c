@@ -4378,10 +4378,63 @@ gp_slice_join_redistributable_columns(List *tables, List *conds,
 		 * The pairs that match must hash to one place: the columns of the
 		 * move hash the way the key columns of the stay do, and a collation
 		 * of its own would hash them another way than the equality of the
-		 * join reads them
+		 * join reads them.  The columns of a synthetic table are the
+		 * columns of the answer of its union, and the fragment reads them
+		 * by their names in the query of the union
 		 */
 		rel1 = table_open(rt_fetch(stay->rti, stay->query->rtable)->relid,
 						  AccessShareLock);
+		if (move->synthetic)
+		{
+			Query	   *uq = rt_fetch(move->rti, move->query->rtable)->subquery;
+			ListCell   *lt;
+
+			ok = uq != NULL;
+			if (ok)
+				foreach(lt, uq->targetList)
+				{
+					TargetEntry *tle = lfirst_node(TargetEntry, lt);
+					int			i;
+
+					if (tle->resjunk)
+						continue;
+					for (i = 0; i < stay->policy.nkeys; i++)
+					{
+						Form_pg_attribute katt;
+						Oid			mtype;
+						Oid			mcoll;
+
+						if (atts[i] != tle->resno)
+							continue;
+						if (tle->resname == NULL)
+						{
+							ok = false;
+							break;
+						}
+						katt = TupleDescAttr(RelationGetDescr(rel1),
+											 stay->policy.keys[i] - 1);
+						mtype = exprType((Node *) tle->expr);
+						mcoll = exprCollation((Node *) tle->expr);
+						if (katt->atttypid != mtype ||
+							!gp_slice_hashable(mtype) ||
+							(katt->attcollation != InvalidOid &&
+							 katt->attcollation != DEFAULT_COLLATION_OID) ||
+							(mcoll != InvalidOid &&
+							 mcoll != DEFAULT_COLLATION_OID))
+							ok = false;
+						break;
+					}
+					if (!ok)
+						break;
+				}
+			table_close(rel1, AccessShareLock);
+			if (!ok)
+				continue;
+			*stayp = stay;
+			*movep = move;
+			*keyatts = atts;
+			return true;
+		}
 		rel2 = table_open(rt_fetch(move->rti, move->query->rtable)->relid,
 						  AccessShareLock);
 		ok = true;
@@ -5899,12 +5952,14 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	rte = rt_fetch(move->rti, remote->rtable);
 
 	/*
-	 * A synthetic table of a UNION ALL broadcasts as its query whole: the
-	 * segment runs the union over its local tables, and every row of the
-	 * answer reaches every segment, while the rows of the staying side
-	 * each sit on one of them.  A union moves no other way: its rows sit
-	 * by the keys of the leaves, and the machinery of the buckets reads a
-	 * table, not a query
+	 * A synthetic table of a UNION ALL moves as its query whole: the
+	 * fragment of a segment runs the union over its local tables and
+	 * keeps the rows that hash to the asking segment by the columns of
+	 * the join, the way the fragment of a table keeps the rows that hash
+	 * to it by the key of the stay.  Every row of the union lives on one
+	 * segment by the key of its leaf, and the home of the row reads it
+	 * and routes it, so the asking segment sees every row of its share.
+	 * A broadcast hands the union whole to every segment instead
 	 */
 	if (move->synthetic)
 	{
@@ -5914,7 +5969,7 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 		int			estimate = 0;
 		int			pos = 0;
 
-		if (!broadcast || rte->rtekind != RTE_SUBQUERY ||
+		if (rte->rtekind != RTE_SUBQUERY ||
 			rte->subquery == NULL || rte->subquery->setOperations == NULL)
 			return false;
 		uq = rte->subquery;
@@ -5934,13 +5989,75 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 		}
 		if (coltypes == NIL)
 			return false;
+		if (!broadcast)
+		{
+			/*
+			 * The filter of the share reads the columns of the answer by
+			 * their names in the query of the union, and a column with no
+			 * name cannot be read
+			 */
+			initStringInfo(&keys);
+			for (int i = 0; i < nkeys; i++)
+			{
+				TargetEntry *tle;
+				char	   *name = NULL;
+
+				if (keyatts == NULL || keyatts[i] <= 0 ||
+					keyatts[i] > list_length(uq->targetList))
+					return false;
+				tle = list_nth(uq->targetList, keyatts[i] - 1);
+				if (tle->resjunk || tle->resname == NULL)
+					return false;
+				name = tle->resname;
+				appendStringInfo(&keys, "%s%s", i > 0 ? ", " : "",
+								 quote_identifier(name));
+			}
+		}
+
+		initStringInfo(&sql);
+		if (broadcast)
+			appendStringInfo(&sql, "%s", pg_get_querydef(gp_slice_time_copy(uq),
+														 false));
+		else
+		{
+			initStringInfo(&map);
+			appendStringInfoString(&map, "ARRAY[");
+			for (int i = 0; i < stay->policy.nbuckets; i++)
+				appendStringInfo(&map, "%s%d", i > 0 ? "," : "",
+								 stay->policy.map[i]);
+			appendStringInfoString(&map, "]");
+			appendStringInfo(&sql,
+							 "SELECT * FROM (%s) AS gp_union"
+							 " WHERE (%s)[gp.bucket(%d%s%s) + 1]"
+							 " OPERATOR(pg_catalog.=)"
+							 " current_setting('gp.requester_segment')::int4",
+							 pg_get_querydef(gp_slice_time_copy(uq), false),
+							 map.data, stay->policy.nbuckets,
+							 keys.len > 0 ? ", " : "", keys.data);
+		}
 
 		arg = makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
-						PointerGetDatum(cstring_to_text(
-							pg_get_querydef(gp_slice_time_copy(uq), false))),
+						PointerGetDatum(cstring_to_text(gp_fragment_plan(sql.data))),
 						false, false);
 		if (gp_slice_join_union_rows(uq, &urows) && urows > 0)
-			estimate = (int) ceil(urows);
+		{
+			int			nsegments = 1;
+
+			if (!broadcast)
+			{
+				for (int i = 1; i < stay->policy.nbuckets; i++)
+				{
+					bool		seen = false;
+
+					for (int j = 0; j < i; j++)
+						if (stay->policy.map[j] == stay->policy.map[i])
+							seen = true;
+					if (!seen)
+						nsegments++;
+				}
+			}
+			estimate = (int) ceil(urows / nsegments);
+		}
 		if (estimate < 1)
 			estimate = 1;
 		est = makeConst(INT4OID, -1, InvalidOid, 4,
@@ -7620,6 +7737,61 @@ gp_slice_join_derived(Query *parse)
 	return gp_slice_join_tree_subquery((Node *) parse->jointree, parse);
 }
 
+/* Whether the tree references a subquery that is no table of the join */
+static bool
+gp_slice_join_tree_real_derived(Node *node, Query *parse, List *tables)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, RangeTblRef))
+	{
+		Index		rti = ((RangeTblRef *) node)->rtindex;
+		RangeTblEntry *rte = rt_fetch(rti, parse->rtable);
+		ListCell   *lt;
+
+		if (rte->rtekind != RTE_SUBQUERY)
+			return false;
+		foreach(lt, tables)
+		{
+			GpJoinTable *table = lfirst(lt);
+
+			if (table->depth == 0 && table->rti == rti)
+				return false;	/* a table of the join, no derived level */
+		}
+		return true;
+	}
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+			if (gp_slice_join_tree_real_derived(lfirst(lc), parse, tables))
+				return true;
+		return false;
+	}
+	if (IsA(node, JoinExpr))
+		return gp_slice_join_tree_real_derived(((JoinExpr *) node)->larg,
+											   parse, tables) ||
+			gp_slice_join_tree_real_derived(((JoinExpr *) node)->rarg,
+											parse, tables);
+	return false;
+}
+
+/*
+ * Whether a subquery of the fromlist stands in the join tree of the
+ * query and is no table of the join itself: a synthetic table of a
+ * UNION ALL is a subquery the machinery of the join reads as a table,
+ * and it is no derived level of its own
+ */
+static bool
+gp_slice_join_derived_excluding_synthetic(Query *parse, List *tables)
+{
+	if (!gp_slice_join_derived(parse))
+		return false;
+	return gp_slice_join_tree_real_derived((Node *) parse->jointree, parse,
+										   tables);
+}
+
 /* The mixed kind of the outer joins of a level, declared below */
 static bool gp_slice_join_outer_mixed(Node *node, bool *outer, bool *mixed);
 
@@ -7977,7 +8149,8 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 		 * segment, the move sends every row to the one segment of its pair
 		 */
 		if (!redistributing && jointype == JOIN_INNER &&
-			!original->hasSubLinks && !gp_slice_join_derived(original) &&
+			!original->hasSubLinks &&
+			!gp_slice_join_derived_excluding_synthetic(original, tables) &&
 			gp_slice_join_redistributable_columns(tables, conds, &stay, &move,
 												  &keyatts))
 		{

@@ -34,6 +34,10 @@ sub local_query
 	$query =~ s/\bh1\b/lh1/g;
 	$query =~ s/\bx1\b/lx1/g;
 	$query =~ s/\bx2\b/lx2/g;
+	$query =~ s/\bj1\b/lj1/g;
+	$query =~ s/\bj2\b/lj2/g;
+	$query =~ s/\bjsmall\b/ljsmall/g;
+	$query =~ s/\bjbig\b/ljbig/g;
 	return $query;
 }
 
@@ -131,6 +135,26 @@ run('INSERT INTO x1 SELECT i FROM generate_series(1, 100) i');
 run('INSERT INTO x2 SELECT i FROM generate_series(50, 150) i');
 run('CREATE TABLE lx1 AS SELECT * FROM x1');
 run('CREATE TABLE lx2 AS SELECT * FROM x2');
+
+# Sizes that make the join move the union: the segments run the fragment
+# of the union, and the answers are checked against the local tables
+run('CREATE TABLE j1 (a int, b int)');
+run("SELECT gp.distribute('j1', ARRAY['a'])");
+run('CREATE TABLE j2 (a int, b int)');
+run("SELECT gp.distribute('j2', ARRAY['a'])");
+run('CREATE TABLE jsmall (c int)');
+run("SELECT gp.distribute('jsmall', ARRAY['c'])");
+run('CREATE TABLE jbig (c int)');
+run("SELECT gp.distribute('jbig', ARRAY['c'])");
+run('INSERT INTO j1 SELECT i, i % 9 FROM generate_series(1, 2000) i');
+run('INSERT INTO j2 SELECT i, i % 9 FROM generate_series(1, 2000) i');
+run('INSERT INTO jsmall SELECT i % 30 FROM generate_series(1, 600) i');
+run('INSERT INTO jbig SELECT i % 30 FROM generate_series(1, 6000) i');
+run('ANALYZE j1; ANALYZE j2; ANALYZE jsmall; ANALYZE jbig');
+run('CREATE TABLE lj1 AS SELECT * FROM j1');
+run('CREATE TABLE lj2 AS SELECT * FROM j2');
+run('CREATE TABLE ljsmall AS SELECT * FROM jsmall');
+run('CREATE TABLE ljbig AS SELECT * FROM jbig');
 
 my $union = 'SELECT a FROM t1 UNION ALL SELECT a FROM t2';
 like(plan_for($union), qr/GpSlice/, 'equal hash loci of two branches make one slice');
@@ -301,6 +325,11 @@ my @queries = (
 	'SELECT c, count(v) FROM h1 LEFT JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c ORDER BY 1',
 	'SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2 UNION ALL SELECT a, v FROM s1) u JOIN h1 ON u.a = h1.c GROUP BY c ORDER BY 1, 2',
 	'SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u JOIN h1 ON u.a = h1.c WHERE v > 2 GROUP BY c ORDER BY 1, 2',
+	'SELECT jbig.c, count(*) FROM jbig JOIN (SELECT b AS v FROM j1 UNION ALL SELECT b AS v FROM j2) u ON u.v = jbig.c GROUP BY jbig.c ORDER BY 1',
+	'SELECT jbig.c, sum(u.v) FROM jbig JOIN (SELECT b AS v FROM j1 UNION ALL SELECT b AS v FROM j2) u ON u.v = jbig.c GROUP BY jbig.c ORDER BY 1',
+	'SELECT jsmall.c, count(*) FROM jsmall JOIN (SELECT b AS v FROM j1 UNION ALL SELECT b AS v FROM j2) u ON u.v = jsmall.c GROUP BY jsmall.c ORDER BY 1',
+	'SELECT jsmall.c, sum(u.v) FROM jsmall JOIN (SELECT b AS v FROM j1 UNION ALL SELECT b AS v FROM j2) u ON u.v = jsmall.c GROUP BY jsmall.c ORDER BY 1',
+	'SELECT jsmall.c, count(*) FROM jsmall JOIN (SELECT b AS v FROM j1 UNION ALL SELECT b AS v FROM j2) u ON u.v = jsmall.c WHERE u.v > 2 GROUP BY jsmall.c ORDER BY 1',
 );
 foreach my $query (@queries)
 {
