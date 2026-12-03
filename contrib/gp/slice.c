@@ -5674,15 +5674,60 @@ gp_slice_join_broadcastable(List *tables)
 		t1->policy.colocation_id != 0 && t2->policy.colocation_id != 0;
 }
 
+/*
+ * The rows of a UNION ALL of scans, as the sum of the rows of the tables
+ * of its leaves; false when a leaf keeps no count
+ */
+static bool
+gp_slice_join_union_rows(Query *union_query, double *rows)
+{
+	List	   *rtis = NIL;
+	ListCell   *lc;
+	double		sum = 0;
+
+	if (!gp_slice_union_all_tree(union_query, union_query->setOperations, &rtis))
+		return false;
+	foreach(lc, rtis)
+	{
+		RangeTblEntry *leaf_rte = rt_fetch(lfirst_int(lc), union_query->rtable);
+		Query	   *leaf;
+		RangeTblRef *ref;
+		RangeTblEntry *scan;
+		Relation	rel;
+
+		leaf = leaf_rte->subquery;
+		if (leaf == NULL || !IsA(leaf->jointree, FromExpr) ||
+			list_length(leaf->jointree->fromlist) != 1 ||
+			!IsA(linitial(leaf->jointree->fromlist), RangeTblRef))
+			return false;
+		ref = linitial_node(RangeTblRef, leaf->jointree->fromlist);
+		scan = rt_fetch(ref->rtindex, leaf->rtable);
+		if (scan->rtekind != RTE_RELATION || scan->relid == 0)
+			return false;
+		rel = table_open(scan->relid, NoLock);
+		if (rel->rd_rel->reltuples < 0)
+		{
+			table_close(rel, NoLock);
+			return false;
+		}
+		sum += rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	*rows = sum;
+	return true;
+}
+
 /* The imported row count of a table, if ANALYZE has provided one */
 static bool
 gp_slice_join_rows(Query *parse, GpJoinTable *table, double *rows)
 {
 	Relation	rel;
 
-	/* A synthetic table of a UNION ALL has no count of its own */
+	/* The rows of a synthetic table are the rows of the leaves of its union */
 	if (table->synthetic)
-		return false;
+		return gp_slice_join_union_rows(rt_fetch(table->rti,
+												 table->query->rtable)->subquery,
+										rows);
 	rel = table_open(rt_fetch(table->rti, table->query->rtable)->relid,
 					 NoLock);
 
@@ -5848,14 +5893,82 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 		(stay->policy.nbuckets <= 0 || gp_policy_has_coordinator(&stay->policy)))
 		return false;
 
-	/* A synthetic table of a UNION ALL is no table to move */
-	if (move->synthetic)
-		return false;
-
 	/* Equal RT indexes of different query levels name different tables */
 	if (move->query != NULL)
 		remote = move->query;
 	rte = rt_fetch(move->rti, remote->rtable);
+
+	/*
+	 * A synthetic table of a UNION ALL broadcasts as its query whole: the
+	 * segment runs the union over its local tables, and every row of the
+	 * answer reaches every segment, while the rows of the staying side
+	 * each sit on one of them.  A union moves no other way: its rows sit
+	 * by the keys of the leaves, and the machinery of the buckets reads a
+	 * table, not a query
+	 */
+	if (move->synthetic)
+	{
+		Query	   *uq;
+		ListCell   *lt;
+		double		urows;
+		int			estimate = 0;
+		int			pos = 0;
+
+		if (!broadcast || rte->rtekind != RTE_SUBQUERY ||
+			rte->subquery == NULL || rte->subquery->setOperations == NULL)
+			return false;
+		uq = rte->subquery;
+		foreach(lt, uq->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lt);
+
+			if (tle->resjunk)
+				continue;
+			pos++;
+			coltypes = lappend_oid(coltypes, exprType((Node *) tle->expr));
+			coltypmods = lappend_int(coltypmods, exprTypmod((Node *) tle->expr));
+			colnames = lappend(colnames,
+							   tle->resname ? makeString(pstrdup(tle->resname)) :
+							   makeString(psprintf("gp_col%d", pos)));
+			colcolls = lappend_oid(colcolls, exprCollation((Node *) tle->expr));
+		}
+		if (coltypes == NIL)
+			return false;
+
+		arg = makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
+						PointerGetDatum(cstring_to_text(
+							pg_get_querydef(gp_slice_time_copy(uq), false))),
+						false, false);
+		if (gp_slice_join_union_rows(uq, &urows) && urows > 0)
+			estimate = (int) ceil(urows);
+		if (estimate < 1)
+			estimate = 1;
+		est = makeConst(INT4OID, -1, InvalidOid, 4,
+						Int32GetDatum(estimate), false, true);
+
+		func = makeNode(FuncExpr);
+		func->funcid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+										CStringGetDatum("gp.peer_query(text,integer)")));
+		func->funcresulttype = RECORDOID;
+		func->funcretset = true;
+		func->funcformat = COERCE_EXPLICIT_CALL;
+		func->funccollid = InvalidOid;
+		func->inputcollid = DEFAULT_COLLATION_OID;
+		func->args = list_make2(arg, est);
+
+		rtf = makeNode(RangeTblFunction);
+		rtf->funccolcount = list_length(coltypes);
+		rtf->funccoltypes = coltypes;
+		rtf->funccoltypmods = coltypmods;
+		rtf->funccolnames = colnames;
+		rtf->funccolcollations = colcolls;
+		rtf->funcexpr = (Node *) func;
+
+		rte->rtekind = RTE_FUNCTION;
+		rte->functions = list_make1(rtf);
+		return true;
+	}
+
 	rel = table_open(rte->relid, AccessShareLock);
 	tupdesc = RelationGetDescr(rel);
 
