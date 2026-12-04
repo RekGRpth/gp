@@ -18,6 +18,7 @@ my ($coordinator, @segments) = start_cluster();
 
 sub run { return $coordinator->safe_psql('postgres', shift); }
 sub plan_for { return $coordinator->safe_psql('postgres', "EXPLAIN (COSTS OFF) $_[0]"); }
+sub vplan_for { return $coordinator->safe_psql('postgres', "EXPLAIN (VERBOSE, COSTS OFF) $_[0]"); }
 sub local_query
 {
 	my ($query) = @_;
@@ -25,6 +26,7 @@ sub local_query
 	$query =~ s/\bt\b/l/g;
 	$query =~ s/\br\b/lr/g;
 	$query =~ s/\bu\b/lu/g;
+	$query =~ s/\bw\b/lw/g;
 	return $query;
 }
 
@@ -37,6 +39,9 @@ run('INSERT INTO r VALUES (10), (20)');
 run('CREATE TABLE u (b text, n int)');
 run("SELECT gp.distribute('u', ARRAY['b'])");
 run("INSERT INTO u VALUES ('x', 1), ('y', 2)");
+run('CREATE TABLE w (b text, c int, n int)');
+run("SELECT gp.distribute('w', ARRAY['c'])");
+run("INSERT INTO w VALUES ('x', 1, 5), ('y', 2, 6)");
 run('CREATE TABLE l AS SELECT * FROM t');
 run('CREATE TABLE lr AS SELECT * FROM r');
 run('CREATE TABLE lu AS SELECT * FROM u');
@@ -166,6 +171,46 @@ like(plan_for("WITH s AS MATERIALIZED (SELECT b, sum(v) AS t FROM t GROUP BY b)
 	SELECT s.b, s.t, u.n FROM s LEFT JOIN u ON s.b = u.b
 	  AND s.t = (SELECT max(t) FROM s)"),
 	qr/Join/, 'a sublink in the condition of an outer join keeps the join above');
+
+# A self-join of one CTE, two references of it and more and nothing else,
+# answers by one fragment: every segment computes the whole CTE for the
+# buckets the column the join pairs by assigns to it and joins the shares
+# there.  The query carries WITH s AS in its remote SQL, and nothing else
+# of the query does
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b'),
+	qr/GpSlice/, 'a self-join of one CTE answers by one fragment');
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b'),
+	qr/WITH s AS/, 'the remote SQL of the self-join carries the CTE');
+unlike(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b'),
+	qr/CTE Scan/, 'the self-join keeps no CteScan on the coordinator');
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b UNION ALL SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b WHERE t.a > 0 GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b'),
+	qr/WITH s AS/, 'the self-join of a union CTE answers by one fragment');
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.b, s2.total LIMIT 3'),
+	qr/GpSlice/, 'the sort and the limit of the self-join stay above the fragment');
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.b, s2.total LIMIT 3'),
+	qr/WITH s AS/, 'the fragment answers the sorted and limited self-join too');
+unlike(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT count(*) FROM s s1 CROSS JOIN s s2'),
+	qr/WITH s AS/, 'a cross join of the references pairs by nothing');
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b AND s1.a > s2.a'),
+	qr/WITH s AS/, 'an inequality of another column leaves the pairing intact');
+like(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, min(v) AS lo, max(v) AS hi FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s2.lo FROM s s1 JOIN s s2 ON s1.b = s2.b'),
+	qr/WITH s AS/, 'min and max of the body combine on the segments');
+unlike(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a) SELECT s1.total, s2.total FROM s s1 JOIN s s2 ON s1.total = s2.total'),
+	qr/WITH s AS/, 'the join may not pair by an aggregate');
+unlike(vplan_for('WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b), q AS MATERIALIZED (SELECT a FROM t) SELECT s1.b FROM s s1 JOIN q ON s1.a = q.a JOIN s s2 ON s1.b = s2.b'),
+	qr/WITH s AS/, 'a mixed FROM of two CTEs and a table stays on the coordinator');
+
+my @selfjoin = (
+	'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.b, s2.total',
+	'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b UNION ALL SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b WHERE t.a > 0 GROUP BY t.a, u.b) SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.b, s2.total',
+	'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, min(v) AS lo, max(v) AS hi FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.lo, s2.hi FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.lo, s2.hi',
+	'WITH s AS MATERIALIZED (SELECT b, avg(v) AS mean FROM t GROUP BY b) SELECT s1.b, s2.mean FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.b, s2.mean',
+	'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total, count(*) AS n FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.total / s1.n FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.total, s1.n',
+	'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b) SELECT s1.a, s1.b FROM s s1 JOIN s s2 ON s1.b = s2.b ORDER BY s1.a, s1.b LIMIT 2',
+);
+is(run($_), run(local_query($_)),
+	"the same answer as on the coordinator: $_")
+	foreach (@selfjoin);
 
 my @queries = (
 	'WITH s AS MATERIALIZED (SELECT a, b, v FROM t) SELECT a, b, v FROM s ORDER BY a, b',
