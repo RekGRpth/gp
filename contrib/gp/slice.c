@@ -12697,6 +12697,1302 @@ gp_slice_join_redistributed_agg(Query *original, PlannedStmt *stmt, Plan *plan,
 }
 
 /*
+ * A self-join of one CTE answered by one fragment: every segment computes
+ * the whole CTE for the buckets the column the join pairs by assigns to it
+ * -- the partial aggregates of the branches of the body travel through
+ * gp.peer_query(), and each segment combines the groups that hash to its
+ * own buckets -- and joins the shares there, for a pair of the join has
+ * equal values of the pairing column and so lives by one hash on one
+ * segment.  The coordinator reads the answers and keeps the sort and the
+ * limit.
+ */
+
+/* One equality of the conditions: two references of the CTE pair by it */
+typedef struct GpSelfjoinAtom
+{
+	Index		rti1;
+	AttrNumber	attno1;
+	Index		rti2;
+	AttrNumber	attno2;
+} GpSelfjoinAtom;
+
+/*
+ * The leaves of the tree of the FROM and the conditions of its joins: the
+ * reads of the CTE and every condition the join pairs by
+ */
+static void
+gp_slice_selfjoin_leaves(Node *node, List **rtis, List **quals)
+{
+	if (node == NULL)
+		return;
+	if (IsA(node, RangeTblRef))
+	{
+		*rtis = lappend_int(*rtis, ((RangeTblRef *) node)->rtindex);
+		return;
+	}
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *join = (JoinExpr *) node;
+
+		gp_slice_selfjoin_leaves(join->larg, rtis, quals);
+		gp_slice_selfjoin_leaves(join->rarg, rtis, quals);
+		if (join->quals != NULL)
+			*quals = lappend(*quals, join->quals);
+	}
+}
+
+/* The walk of the conditions that collects the equalities of the references */
+typedef struct GpSelfjoinAtoms
+{
+	List	   *refs;			/* the rt indexes of the references */
+	List	   *atoms;			/* of GpSelfjoinAtom */
+} GpSelfjoinAtoms;
+
+static bool
+gp_slice_selfjoin_atoms(Node *node, GpSelfjoinAtoms *ctx)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+		Node	   *larg = linitial(op->args);
+		Node	   *rarg = lsecond(op->args);
+
+		if (list_length(op->args) == 2 && IsA(larg, Var) && IsA(rarg, Var) &&
+			op_hashjoinable(op->opno, ((Var *) larg)->vartype))
+		{
+			Var		   *a = (Var *) larg;
+			Var		   *b = (Var *) rarg;
+
+			if (a->varlevelsup == 0 && b->varlevelsup == 0 &&
+				a->varattno > 0 && b->varattno > 0 && a->varno != b->varno &&
+				list_member_int(ctx->refs, a->varno) &&
+				list_member_int(ctx->refs, b->varno))
+			{
+				GpSelfjoinAtom *atom = palloc0(sizeof(GpSelfjoinAtom));
+
+				atom->rti1 = a->varno;
+				atom->attno1 = a->varattno;
+				atom->rti2 = b->varno;
+				atom->attno2 = b->varattno;
+				ctx->atoms = lappend(ctx->atoms, atom);
+			}
+			return false;
+		}
+	}
+	return expression_tree_walker(node, gp_slice_selfjoin_atoms, ctx);
+}
+
+/*
+ * The one column of the answer of the CTE the references pair by, or 0:
+ * every equality of two references pairs the same column, and every
+ * reference takes part in one
+ */
+static int
+gp_slice_selfjoin_pairpos(List *refs, List *atoms)
+{
+	int			pos;
+	ListCell   *lc;
+
+	if (atoms == NIL)
+		return 0;
+	foreach_int(rti, refs)
+	{
+		bool		found = false;
+		ListCell   *la;
+
+		foreach(la, atoms)
+		{
+			GpSelfjoinAtom *atom = lfirst(la);
+
+			if (atom->rti1 == rti || atom->rti2 == rti)
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return 0;
+	}
+	pos = ((GpSelfjoinAtom *) linitial(atoms))->attno1;
+	foreach(lc, atoms)
+	{
+		GpSelfjoinAtom *atom = lfirst(lc);
+
+		if (atom->attno1 != pos || atom->attno2 != pos)
+			return 0;
+	}
+	return pos;
+}
+
+/* Whether one column of the answer is a key of the grouping */
+static bool
+gp_slice_selfjoin_grouped(Query *raw, TargetEntry *tle)
+{
+	ListCell   *lc;
+
+	foreach(lc, raw->groupClause)
+	{
+		if (get_sortgroupclause_tle(lfirst_node(SortGroupClause, lc),
+									raw->targetList) == tle)
+			return true;
+	}
+	return false;
+}
+
+/* The constant of the answer that owns the partial column of the position */
+static TargetEntry *
+gp_slice_selfjoin_const_at(List *consts, int npos, int p)
+{
+	ListCell   *lc;
+
+	foreach(lc, consts)
+	{
+		if (npos + foreach_current_index(lc) + 1 == p)
+			return lfirst_node(TargetEntry, lc);
+	}
+	return NULL;
+}
+
+/*
+ * Whether one branch of the body answers the fragment: its columns are the
+ * keys of the grouping, the aggregates the partial machinery splits, and
+ * constants; the column the join pairs by is a key of its grouping; it has
+ * no sort, limit or having of its own, and nothing in it answers differently
+ * on a segment
+ */
+static bool
+gp_slice_selfjoin_branch_ok(Query *raw, int pairpos)
+{
+	GpPartialState state;
+	TargetEntry *pairtle;
+	ListCell   *lc;
+
+	if (raw == NULL || raw->sortClause != NIL || raw->havingQual != NULL ||
+		raw->limitCount != NULL || raw->limitOffset != NULL ||
+		raw->groupClause == NIL)
+		return false;
+
+	/* The column the join pairs by is a key of the grouping here */
+	if (pairpos > list_length(raw->targetList))
+		return false;
+	pairtle = list_nth(raw->targetList, pairpos - 1);
+	if (pairtle == NULL || pairtle->resjunk || pairtle->ressortgroupref == 0 ||
+		!gp_slice_selfjoin_grouped(raw, pairtle) ||
+		!gp_slice_hashable(exprType((Node *) pairtle->expr)))
+		return false;
+
+	/* A volatile key answers differently on the segments */
+	foreach(lc, raw->groupClause)
+	{
+		TargetEntry *tle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
+															   lc),
+												   raw->targetList);
+
+		if (tle == NULL || tle->resjunk ||
+			contain_volatile_functions((Node *) tle->expr))
+			return false;
+	}
+
+	memset(&state, 0, sizeof(state));
+	state.aggs = NIL;
+	state.avgs = NIL;
+	state.keys = NIL;
+	state.allow_avg = true;
+	state.npos = 0;
+	state.nextaggno = 0;
+	state.below = NULL;
+	state.ok = true;
+	gp_partial_walker((Node *) raw->targetList, &state);
+	if (!state.ok || (state.aggs == NIL && state.avgs == NIL))
+		return false;
+	if (gp_partial_mutable_parts(raw, &state))
+		return false;
+	if (raw->jointree->quals != NULL &&
+		gp_slice_extern_param_walker(raw->jointree->quals, NULL))
+		return false;
+
+	/* Every column of the answer is a key, a splittable aggregate or a constant */
+	foreach(lc, raw->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Node	   *expr = (Node *) tle->expr;
+		bool		collected = false;
+		ListCell   *la;
+
+		if (tle->resjunk)
+			return false;
+		if (tle->ressortgroupref != 0)
+		{
+			if (!gp_slice_selfjoin_grouped(raw, tle))
+				return false;
+			continue;
+		}
+		if (IsA(expr, Const))
+			continue;
+		if (IsA(expr, Aggref))
+		{
+			foreach(la, state.aggs)
+			{
+				if (equal(((GpPartialAgg *) lfirst(la))->aggref, expr))
+				{
+					collected = true;
+					break;
+				}
+			}
+			if (!collected)
+			{
+				foreach(la, state.avgs)
+				{
+					if (equal(((GpPartialAvg *) lfirst(la))->aggref, expr))
+					{
+						collected = true;
+						break;
+					}
+				}
+			}
+			if (!collected)
+				return false;
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The text of the final answer of an average over its partial columns: the
+ * sum of the partial sums divided by the sum of the partial counts, NULL
+ * when the count is zero
+ */
+static bool
+gp_slice_selfjoin_avg_sql(StringInfo sql, GpPartialAvg *pa)
+{
+	Oid			sumcoltype = exprType((Node *) pa->sum);
+	Oid			sumoid = gp_partial_func("sum", sumcoltype);
+	Oid			cntsumoid = gp_partial_func("sum", exprType((Node *) pa->count));
+	Oid			combtype;
+	Oid			casetype;
+	Oid			opno;
+	const char *sums;
+	const char *cnts;
+	const char *divisor;
+	const char *zero;
+
+	if (!OidIsValid(sumoid) || !OidIsValid(cntsumoid))
+		return false;
+	combtype = get_func_rettype(sumoid);
+	if (combtype != pa->aggref->aggtype)
+		return false;
+	sums = psprintf("sum(%s)", quote_identifier(psprintf("gp_p%u", pa->pos_sum)));
+	cnts = psprintf("sum(%s)", quote_identifier(psprintf("gp_p%u", pa->pos_count)));
+	casetype = get_func_rettype(cntsumoid);
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "/")),
+						  combtype, casetype, true, -1);
+	if (OidIsValid(opno))
+	{
+		divisor = cnts;
+	}
+	else
+	{
+		casetype = combtype;
+		divisor = psprintf("(%s)::%s", cnts, format_type_be(combtype));
+		opno = LookupOperName(NULL, list_make1(makeString((char *) "/")),
+							  combtype, combtype, true, -1);
+		if (!OidIsValid(opno))
+		{
+			casetype = INT8OID;
+			divisor = psprintf("(%s)::int8", cnts);
+			opno = LookupOperName(NULL, list_make1(makeString((char *) "/")),
+								  combtype, INT8OID, true, -1);
+			if (!OidIsValid(opno))
+				return false;
+		}
+	}
+	if (!OidIsValid(LookupOperName(NULL, list_make1(makeString((char *) "=")),
+								   casetype, casetype, true, -1)))
+		return false;
+	zero = psprintf("0::%s", format_type_be(casetype));
+	appendStringInfo(sql, "%s OPERATOR(pg_catalog./) "
+					 "(CASE WHEN %s OPERATOR(pg_catalog.=) %s "
+					 "THEN NULL::%s ELSE %s END)",
+					 sums, cnts, zero, format_type_be(casetype), divisor);
+	return true;
+}
+
+/*
+ * The SQL of one branch of the body in the fragment: the partial aggregate
+ * of the branch travels as a plan through gp.peer_query(), every segment
+ * combines the groups the hash of the column the join pairs by assigns to
+ * it, and the answer of the branch is whole there
+ */
+static bool
+gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
+							 StringInfo sql)
+{
+	GpPartialState state;
+	GpPolicy	policy;
+	bool		policy_ok = false;
+	StringInfoData marker;
+	StringInfoData keys;
+	StringInfoData items;
+	StringInfoData defs;
+	StringInfoData map;
+	char	   *planned;
+	char	   *partsql;
+	char	   *own;
+	const char *bucketkey;
+	List	   *consts = NIL;
+	int			nkeys = list_length(raw->groupClause);
+	int			pairkey = 0;
+	int			k = 0;
+	int			p;
+	int			ntotal;
+	ListCell   *lc;
+	ListCell   *la;
+
+	/* The number of the key the join pairs by, among the keys of the grouping */
+	foreach(lc, raw->groupClause)
+	{
+		TargetEntry *gtle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
+															   lc),
+												   raw->targetList);
+
+		k++;
+		if (gtle == list_nth(raw->targetList, pairpos - 1))
+			pairkey = k;
+	}
+	if (pairkey == 0)
+		return false;
+
+	/* The policy of the first hash table of the branch moves the groups */
+	foreach_node(RangeTblEntry, rte, raw->rtable)
+	{
+		if (rte->rtekind == RTE_RELATION &&
+			gp_policy_get(rte->relid, &policy) &&
+			!policy.replicated && policy.nbuckets > 0 &&
+			!gp_policy_has_coordinator(&policy))
+		{
+			policy_ok = true;
+			break;
+		}
+	}
+	if (!policy_ok)
+		return false;
+	initStringInfo(&map);
+	appendStringInfoString(&map, "ARRAY[");
+	for (p = 0; p < policy.nbuckets; p++)
+		appendStringInfo(&map, "%s%d", p > 0 ? "," : "", policy.map[p]);
+	appendStringInfoString(&map, "]");
+
+	/* The partial columns: the keys first, then the aggregates, the constants */
+	memset(&state, 0, sizeof(state));
+	state.aggs = NIL;
+	state.avgs = NIL;
+	state.keys = NIL;
+	state.allow_avg = true;
+	state.npos = nkeys;
+	state.nextaggno = 0;
+	state.below = NULL;
+	state.ok = true;
+	gp_partial_walker((Node *) raw->targetList, &state);
+	if (!state.ok || (state.aggs == NIL && state.avgs == NIL))
+		return false;
+	foreach(lc, raw->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (!tle->resjunk && tle->ressortgroupref == 0 && IsA(tle->expr, Const))
+			consts = lappend(consts, tle);
+	}
+	ntotal = state.npos + list_length(consts);
+
+	/*
+	 * The query of the partial aggregate: its whole answer is the grouping
+	 * columns, the partial aggregates and the constants, named for the
+	 * combine query
+	 */
+	{
+		Query	   *remote = copyObject(raw);
+
+		/*
+		 * The walks of the rewriter read every entry of the range table,
+		 * and the planner dropped the query of an entry it pulled up in
+		 * place: an empty query stands in for one of those
+		 */
+		foreach_node(RangeTblEntry, rrte, remote->rtable)
+		{
+			Query	   *empty;
+
+			if (rrte->rtekind != RTE_SUBQUERY || rrte->subquery != NULL)
+				continue;
+			empty = makeNode(Query);
+			empty->commandType = CMD_SELECT;
+			empty->jointree = makeFromExpr(NIL, NULL);
+			rrte->subquery = empty;
+		}
+		if (remote->jointree->quals != NULL &&
+			IsA(remote->jointree->quals, List))
+			remote->jointree->quals =
+				(Node *) make_ands_explicit(castNode(List,
+													 remote->jointree->quals));
+		remote->targetList = NIL;
+		for (p = 1; p <= ntotal;)
+		{
+			GpPartialAgg *partial = NULL;
+			GpPartialAvg *pa = NULL;
+			TargetEntry *tle;
+
+			if (p <= nkeys)
+			{
+				TargetEntry *gtle = get_sortgroupclause_tle(list_nth_node(SortGroupClause,
+																		 raw->groupClause,
+																		 p - 1),
+															raw->targetList);
+
+				tle = makeTargetEntry((Expr *) copyObject(gtle->expr), p,
+									  psprintf("gp_k%u", p), false);
+				tle->ressortgroupref = gtle->ressortgroupref;
+				remote->targetList = lappend(remote->targetList, tle);
+				p++;
+				continue;
+			}
+			foreach(la, state.aggs)
+			{
+				partial = lfirst(la);
+
+				if (partial->pos == p)
+					break;
+				partial = NULL;
+			}
+			if (partial != NULL)
+			{
+				tle = makeTargetEntry((Expr *) copyObject(partial->aggref),
+									  partial->pos,
+									  psprintf("gp_p%u", partial->pos), false);
+				remote->targetList = lappend(remote->targetList, tle);
+				p++;
+				continue;
+			}
+			foreach(la, state.avgs)
+			{
+				pa = lfirst(la);
+
+				if (pa->pos_sum == p)
+					break;
+				pa = NULL;
+			}
+			if (pa != NULL)
+			{
+				tle = makeTargetEntry((Expr *) copyObject(pa->sum), pa->pos_sum,
+									  psprintf("gp_p%u", pa->pos_sum), false);
+				remote->targetList = lappend(remote->targetList, tle);
+				tle = makeTargetEntry((Expr *) copyObject(pa->count),
+									  pa->pos_count,
+									  psprintf("gp_p%u", pa->pos_count), false);
+				remote->targetList = lappend(remote->targetList, tle);
+				p += 2;
+				continue;
+			}
+			tle = gp_slice_selfjoin_const_at(consts, state.npos, p);
+			if (tle == NULL)
+				return false;
+			tle = makeTargetEntry((Expr *) copyObject(tle->expr), p,
+								  psprintf("gp_c%u", p - state.npos), false);
+			remote->targetList = lappend(remote->targetList, tle);
+			p++;
+		}
+		remote->havingQual = NULL;
+		remote->sortClause = NIL;
+		remote->limitCount = NULL;
+		remote->limitOffset = NULL;
+
+		/* The rows of a broken move keep out of the partials */
+		partsql = pg_get_querydef(gp_slice_time_copy(remote), false);
+		own = gp_slice_own_sql(remote);
+		if (own != NULL)
+			partsql = psprintf("%s %s %s", partsql,
+							   remote->jointree->quals != NULL ? "AND" : "WHERE",
+							   own);
+	}
+
+	/*
+	 * The marker: every segment computes the partials of the groups the
+	 * hash of the column the join pairs by assigns to the asking segment
+	 */
+	initStringInfo(&marker);
+	appendStringInfo(&marker,
+					 "SELECT * FROM (%s) AS gp_partial WHERE (%s)"
+					 "[gp.bucket(%d, %s) + 1] OPERATOR(pg_catalog.=) "
+					 "(SELECT current_setting('gp.requester_segment')::int4)",
+					 partsql, map.data, policy.nbuckets,
+					 quote_identifier(psprintf("gp_k%u", pairkey)));
+	planned = gp_fragment_plan(marker.data);
+
+	/*
+	 * The combine query of every segment over the partials of all of them:
+	 * the columns of the answer of the branch, the groups whose hash of the
+	 * pairing column lands on the segment
+	 */
+	initStringInfo(&keys);
+	initStringInfo(&items);
+	initStringInfo(&defs);
+	for (p = 1; p <= nkeys; p++)
+	{
+		TargetEntry *gtle = get_sortgroupclause_tle(list_nth_node(SortGroupClause,
+																 raw->groupClause,
+																 p - 1),
+													raw->targetList);
+		const char *name = quote_identifier(psprintf("gp_k%u", p));
+
+		appendStringInfo(&keys, "%s%s", keys.len > 0 ? ", " : "", name);
+		appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "", name,
+						 format_type_with_typemod(exprType((Node *) gtle->expr),
+												  exprTypmod((Node *) gtle->expr)));
+	}
+	for (p = nkeys + 1; p <= ntotal;)
+	{
+		GpPartialAgg *partial = NULL;
+		GpPartialAvg *pa = NULL;
+		TargetEntry *constle;
+		const char *name;
+
+		foreach(la, state.aggs)
+		{
+			partial = lfirst(la);
+
+			if (partial->pos == p)
+				break;
+			partial = NULL;
+		}
+		if (partial != NULL)
+		{
+			Aggref	   *aggref = partial->aggref;
+
+			name = quote_identifier(psprintf("gp_p%u", partial->pos));
+			appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "", name,
+							 format_type_be(aggref->aggtype));
+			p++;
+			continue;
+		}
+		foreach(la, state.avgs)
+		{
+			pa = lfirst(la);
+
+			if (pa->pos_sum == p)
+				break;
+			pa = NULL;
+		}
+		if (pa != NULL)
+		{
+			appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "",
+							 quote_identifier(psprintf("gp_p%u", pa->pos_sum)),
+							 format_type_be(exprType((Node *) pa->sum)));
+			appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "",
+							 quote_identifier(psprintf("gp_p%u", pa->pos_count)),
+							 format_type_be(exprType((Node *) pa->count)));
+			p += 2;
+			continue;
+		}
+		constle = gp_slice_selfjoin_const_at(consts, state.npos, p);
+		if (constle == NULL)
+			return false;
+		appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "",
+						 quote_identifier(psprintf("gp_c%u", p - state.npos)),
+						 format_type_with_typemod(((Const *) constle->expr)->consttype,
+												  ((Const *) constle->expr)->consttypmod));
+		/*
+		 * The constant is a column of the answer of the partials here, and
+		 * the grouping reads it as one: every row of a group carries the
+		 * same value of it
+		 */
+		appendStringInfo(&keys, "%s%s", keys.len > 0 ? ", " : "",
+						 quote_identifier(psprintf("gp_c%u", p - state.npos)));
+		p++;
+	}
+
+	/* The answer of the branch, in the order of the columns of the CTE */
+	foreach(lc, raw->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Node	   *expr = (Node *) tle->expr;
+		const char *alias = quote_identifier(strVal(list_nth(colnames,
+															 tle->resno - 1)));
+		char	   *item = NULL;
+
+		if (tle->ressortgroupref != 0)
+		{
+			k = 0;
+			foreach(la, raw->groupClause)
+			{
+				k++;
+				if (get_sortgroupclause_tle(lfirst_node(SortGroupClause, la),
+											raw->targetList) == tle)
+				{
+					item = psprintf("gp_k%u", k);
+					break;
+				}
+			}
+		}
+		else if (IsA(expr, Const))
+		{
+			foreach(la, consts)
+			{
+				if (lfirst(la) == tle)
+				{
+					item = psprintf("gp_c%u", foreach_current_index(la) + 1);
+					break;
+				}
+			}
+		}
+		else if (IsA(expr, Aggref))
+		{
+			foreach(la, state.aggs)
+			{
+				GpPartialAgg *partial = lfirst(la);
+
+				if (equal(partial->aggref, expr))
+				{
+					const char *proname = get_func_name(partial->aggref->aggfnoid);
+					char	   *name = psprintf("gp_p%u", partial->pos);
+
+					if (partial->iscount || strcmp(proname, "sum") == 0)
+					{
+						Oid			sumoid = gp_partial_func("sum",
+															 partial->aggref->aggtype);
+						Oid			combtype;
+						const char *combine;
+
+						if (!OidIsValid(sumoid))
+							return false;
+						combtype = get_func_rettype(sumoid);
+						combine = combtype != partial->aggref->aggtype ?
+							psprintf("::%s",
+									 format_type_be(partial->aggref->aggtype)) : "";
+						item = psprintf("sum(%s)%s", quote_identifier(name),
+										combine);
+					}
+					else
+						item = psprintf("%s(%s)", proname,
+										quote_identifier(name));
+					break;
+				}
+			}
+			if (item == NULL)
+			{
+				foreach(la, state.avgs)
+				{
+					GpPartialAvg *pa = lfirst(la);
+
+					if (equal(pa->aggref, expr))
+					{
+						StringInfoData avg;
+
+						initStringInfo(&avg);
+						if (!gp_slice_selfjoin_avg_sql(&avg, pa))
+							return false;
+						item = avg.data;
+						break;
+					}
+				}
+			}
+			if (item == NULL)
+				return false;
+		}
+		if (item == NULL)
+			return false;
+		appendStringInfo(&items, "%s%s AS %s", items.len > 0 ? ", " : "",
+						 item, alias);
+	}
+	bucketkey = quote_identifier(psprintf("gp_k%u", pairkey));
+	appendStringInfo(sql,
+					 "SELECT %s FROM gp.peer_query(%s) AS gp_two_phase(%s) "
+					 "GROUP BY %s HAVING (%s)[gp.bucket(%d, %s) + 1] "
+					 "OPERATOR(pg_catalog.=) "
+					 "current_setting('gp.segment_id')::int4",
+					 items.data, quote_literal_cstr(planned), defs.data,
+					 keys.data, map.data, policy.nbuckets, bucketkey);
+	return true;
+}
+
+/*
+ * Whether the query is a self-join of one CTE the segments answer whole,
+ * and what it needs: the references of the FROM, the column they pair by,
+ * the branches of the body, the names of the columns of the answer.  The
+ * plan phase repeats this analysis on the copy the query phase returns
+ */
+static bool
+gp_slice_selfjoin_analyze(Query *parse, List **branches_p, Query **body_p,
+						  CommonTableExpr **cte_p, int *pairpos_p,
+						  List **colnames_p, bool *union_p)
+{
+	GpSelfjoinAtoms atoms;
+	CommonTableExpr *cte;
+	Query	   *body;
+	List	   *refs = NIL;
+	List	   *branches = NIL;
+	List	   *colnames;
+	Oid			pairtype = InvalidOid;
+	int			arity = 0;
+	int			pairpos;
+	bool		union_body;
+	ListCell   *lc;
+
+	*branches_p = NIL;
+	*body_p = NULL;
+	*cte_p = NULL;
+	*pairpos_p = 0;
+	*colnames_p = NIL;
+	*union_p = false;
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		list_length(parse->cteList) != 1 || parse->hasSubLinks ||
+		parse->hasWindowFuncs || parse->hasAggs || parse->hasTargetSRFs ||
+		parse->hasRowSecurity || parse->setOperations != NULL ||
+		parse->groupingSets != NIL || parse->distinctClause != NIL ||
+		parse->rowMarks != NIL || parse->groupClause != NIL ||
+		parse->jointree == NULL || !IsA(parse->jointree, FromExpr))
+		return false;
+
+	/*
+	 * The FROM reads one CTE, two references of it or more, and nothing
+	 * else: the leaves of the tree of the FROM, inner or outer joins
+	 * between them
+	 */
+	{
+		List	   *quals = NIL;
+		ListCell   *lq;
+
+		foreach(lc, parse->jointree->fromlist)
+			gp_slice_selfjoin_leaves(lfirst(lc), &refs, &quals);
+		foreach(lc, refs)
+		{
+			RangeTblEntry *rte = rt_fetch(lfirst_int(lc), parse->rtable);
+
+			if (rte->rtekind != RTE_CTE || rte->lateral ||
+				rte->self_reference || rte->ctelevelsup != 0)
+				return false;
+		}
+		if (parse->jointree->quals != NULL)
+			quals = lappend(quals, parse->jointree->quals);
+
+		/* The column the references pair by */
+		atoms.refs = refs;
+		atoms.atoms = NIL;
+		foreach(lq, quals)
+			gp_slice_selfjoin_atoms(lfirst(lq), &atoms);
+	}
+	if (list_length(refs) < 2)
+		return false;
+	cte = list_nth_node(CommonTableExpr, parse->cteList, 0);
+	foreach_int(rti, refs)
+	{
+		RangeTblEntry *rte = rt_fetch(rti, parse->rtable);
+
+		if (strcmp(rte->ctename, cte->ctename) != 0)
+			return false;
+	}
+	if (cte->cterecursive)
+		return false;
+	body = castNode(Query, cte->ctequery);
+	if (body->commandType != CMD_SELECT)
+		return false;
+
+	/* The branches of the body: a UNION ALL of them, or the one body */
+	union_body = body->setOperations != NULL;
+	if (union_body)
+	{
+		if (!gp_slice_setop_all_union(body->setOperations))
+			return false;
+		branches = gp_slice_union_branches_of(body, true);
+	}
+	else
+	{
+		GpUnionBranch *branch = palloc0(sizeof(GpUnionBranch));
+
+		branch->leaf_rti = 0;
+		branch->nrtes = list_length(body->rtable);
+		if (!body->hasSubLinks && (gp_slice_agg_query(body) != NULL ||
+								   gp_slice_join_query(body) != NULL))
+			branch->raw = gp_slice_query_copy(body);
+		branches = lappend(branches, branch);
+	}
+
+	/* The names of the columns of the answer, one per column, all distinct */
+	colnames = rt_fetch(linitial_int(refs), parse->rtable)->eref->colnames;
+	foreach(lc, body->targetList)
+		if (!lfirst_node(TargetEntry, lc)->resjunk)
+			arity++;
+	if (arity != list_length(colnames))
+		return false;
+	{
+		int			gi;
+		int			gj;
+
+		for (gi = 0; gi < arity; gi++)
+			for (gj = gi + 1; gj < arity; gj++)
+				if (strcmp(strVal(list_nth(colnames, gi)),
+						   strVal(list_nth(colnames, gj))) == 0)
+				{
+					return false;
+				}
+	}
+
+	pairpos = gp_slice_selfjoin_pairpos(refs, atoms.atoms);
+	if (pairpos == 0 || pairpos > arity)
+		return false;
+	{
+		TargetEntry *pairtle = list_nth(body->targetList, pairpos - 1);
+
+		if (pairtle == NULL || pairtle->resjunk)
+			return false;
+		pairtype = exprType((Node *) pairtle->expr);
+		if (!gp_slice_hashable(pairtype))
+			return false;
+	}
+
+	/* Every branch answers, and pairs by a key of the very same type */
+	foreach(lc, branches)
+	{
+		GpUnionBranch *branch = lfirst(lc);
+		TargetEntry *pairtle;
+
+		if (branch->raw == NULL ||
+			!gp_slice_selfjoin_branch_ok(branch->raw, pairpos))
+			return false;
+		pairtle = list_nth(branch->raw->targetList, pairpos - 1);
+		if (exprType((Node *) pairtle->expr) != pairtype)
+			return false;
+	}
+
+	/*
+	 * Nothing of the query that rides into the fragment verbatim answers
+	 * differently on a segment
+	 */
+	{
+		Oid			segment_fn;
+
+		segment_fn = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+										  CStringGetDatum("gp.segment_id()")));
+		if (parse->jointree->quals != NULL &&
+			gp_partial_mutable_walker(parse->jointree->quals, &segment_fn))
+			return false;
+		foreach(lc, parse->targetList)
+		{
+			if (gp_partial_mutable_walker(
+					(Node *) lfirst_node(TargetEntry, lc)->expr, &segment_fn))
+				return false;
+		}
+	}
+	if (gp_dispatch_in_xact())
+		return false;
+	*branches_p = branches;
+	*body_p = body;
+	*cte_p = cte;
+	*pairpos_p = pairpos;
+	*colnames_p = colnames;
+	*union_p = union_body;
+	return true;
+}
+
+/*
+ * The query the segments answer whole: a self-join of one CTE, read two
+ * times of the FROM or more and nothing else
+ */
+Query *
+gp_slice_cte_selfjoin_query(Query *parse)
+{
+	List	   *branches;
+	Query	   *body;
+	CommonTableExpr *cte;
+	List	   *colnames;
+	int			pairpos;
+	bool		union_body;
+
+
+	if (!gp_slice_selfjoin_analyze(parse, &branches, &body, &cte, &pairpos,
+								   &colnames, &union_body))
+		return NULL;
+	return gp_slice_query_copy(parse);
+}
+
+/*
+ * Replace the plan of a self-join of one CTE with one scan of the fragment:
+ * every segment computes the CTE whole for the buckets the column the join
+ * pairs by assigns to it and joins the shares there.  The sort and the
+ * limit of the query stay on the coordinator
+ */
+bool
+gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
+{
+	List	   *branches;
+	Query	   *body;
+	CommonTableExpr *cte;
+	List	   *colnames;
+	List	   *sqls = NIL;
+	int			pairpos;
+	bool		union_body;
+	bool		saw_sort = false;
+	bool		saw_limit = false;
+	Plan	   *plan;
+	Plan	   *parent = NULL;
+	Plan	   *top;
+	Plan	   *subplan;
+	CustomScan *cscan;
+	StringInfoData frag;
+	int			base;
+	int			offset;
+	int			i = 0;
+	ListCell   *lc;
+
+	if (!gp_slice_selfjoin_analyze(original, &branches, &body, &cte, &pairpos,
+								   &colnames, &union_body))
+		return false;
+
+	/* The chain above the join: limits, then a sort, then the join */
+	plan = stmt->planTree;
+	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit)))
+	{
+		if (IsA(plan, Sort))
+		{
+			saw_sort = true;
+		}
+		else
+		{
+			if (saw_sort)
+				return false;
+			if (!saw_limit)
+				parent = plan;
+			saw_limit = true;
+		}
+		plan = plan->lefttree;
+	}
+	if (plan == NULL)
+		return false;
+	if (saw_limit != (original->limitCount != NULL ||
+					  original->limitOffset != NULL))
+		return false;
+	if (saw_sort != (original->sortClause != NIL))
+		return false;
+
+	/* The plan of the body, the one subplan the scans of the CTE read */
+	{
+		List	   *ids = NIL;
+
+		gp_slice_cte_scan_ids(stmt->planTree, &ids);
+		if (list_length(ids) != 1 || linitial_int(ids) != 1 ||
+			list_length(stmt->subplans) < 1)
+			return false;
+		subplan = linitial(stmt->subplans);
+	}
+
+	/*
+	 * The plans of the branches: of a UNION ALL an append below the sort of
+	 * the body, of one body the plan itself.  The entries of the level of
+	 * the body stand in the range table of the statement behind the entries
+	 * of the query; of a union the copy of the leftmost leaf belongs to the
+	 * level as well
+	 */
+	while (subplan != NULL && (IsA(subplan, Sort) || IsA(subplan, Limit) ||
+							   IsA(subplan, Result)))
+		subplan = subplan->lefttree;
+	if (subplan == NULL)
+		return false;
+	if (union_body && (!IsA(subplan, Append) ||
+					   list_length(((Append *) subplan)->appendplans) !=
+					   list_length(branches)))
+		return false;
+	base = list_length(original->rtable);
+
+	/*
+	 * The place of the branches in the range table of the statement: the
+	 * appendrel of a flattened union names the base of the level, the way
+	 * the machinery of the unions finds it, and the entries of the first
+	 * branch prove it.  A union the planner plans as a set operation has
+	 * no appendrel, and the fragments of its branches wait for the rewrite
+	 * of their own place in the range table
+	 */
+	if (union_body)
+	{
+		GpUnionBranch *first = linitial(branches);
+		ListCell   *lap;
+		bool		found = false;
+
+		offset = 0;
+		foreach(lap, stmt->appendRelations)
+		{
+			AppendRelInfo *appinfo = lfirst_node(AppendRelInfo, lap);
+			List	   *children = NIL;
+			bool		ok = true;
+			int			k = 0;
+			RangeTblEntry *lvlrte;
+			ListCell   *lch;
+
+			if (appinfo->parent_relid - first->leaf_rti < base ||
+				appinfo->parent_relid > list_length(stmt->rtable))
+				continue;
+			lvlrte = rt_fetch(appinfo->parent_relid, stmt->rtable);
+			if (lvlrte->rtekind != RTE_SUBQUERY || !lvlrte->inh)
+				continue;
+			foreach(lch, stmt->appendRelations)
+			{
+				AppendRelInfo *child = lfirst_node(AppendRelInfo, lch);
+
+				if (child->parent_relid == appinfo->parent_relid)
+					children = lappend_int(children, child->child_relid);
+			}
+			if (list_length(children) != list_length(branches))
+				continue;
+			foreach(lch, children)
+			{
+				GpUnionBranch *branch = list_nth(branches, k);
+
+				k++;
+				if (k > 1 && lfirst_int(lch) != (appinfo->parent_relid -
+												 first->leaf_rti) +
+													   branch->leaf_rti)
+				{
+					ok = false;
+					break;
+				}
+			}
+			if (!ok)
+				continue;
+			if (first->raw != NULL &&
+				!gp_slice_union_branch_block(first->raw, stmt,
+											 appinfo->parent_relid -
+											 first->leaf_rti +
+											 list_length(body->rtable) + 1,
+											 first->nrtes))
+				continue;
+			base = appinfo->parent_relid - first->leaf_rti;
+			offset = base + list_length(body->rtable) + 1;
+			found = true;
+			break;
+		}
+		if (!found)
+			return false;
+	}
+	else
+		offset = base;
+
+	/*
+	 * Every branch moves to the entries of the statement, the planner of
+	 * the coordinator answers it in the form of a partial aggregate, and
+	 * the SQL of the branch assembles around that answer
+	 */
+	if (union_body)
+	{
+		foreach_ptr(Plan, child, ((Append *) subplan)->appendplans)
+		{
+			GpUnionBranch *branch = list_nth(branches, i);
+			PlannedStmt sub;
+			Query	   *cand;
+			Query	   *sqlq;
+			Plan	   *agg;
+			bool		done = false;
+			StringInfoData sql;
+
+			if (!gp_slice_union_branch_block(branch->raw, stmt, offset,
+											 branch->nrtes))
+				return false;
+			gp_slice_union_remap(branch->raw, stmt, offset);
+			offset += branch->nrtes;
+
+			memcpy(&sub, stmt, sizeof(PlannedStmt));
+			sub.planTree = copyObject(child);
+			cand = gp_slice_agg_query(branch->raw);
+			if (cand != NULL)
+			{
+				done = gp_slice_agg_plan(cand, branch->raw, &sub);
+				sqlq = branch->raw;
+			}
+			if (!done)
+			{
+				cand = gp_slice_join_query(branch->raw);
+				if (cand != NULL)
+				{
+					done = gp_slice_join_plan(cand, &sub);
+
+					/*
+					 * The machinery of the join writes the marks of the
+					 * motions into the copy of the detection, and the SQL of
+					 * the branch reads them there
+					 */
+					sqlq = cand;
+				}
+			}
+			if (!done)
+				return false;
+			agg = sub.planTree;
+			if (!IsA(agg, Agg) || agg->lefttree == NULL ||
+				!IsA(agg->lefttree, CustomScan) ||
+				((CustomScan *) agg->lefttree)->methods != &gp_slice_plan_methods)
+				return false;
+			initStringInfo(&sql);
+			if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames,
+											  &sql))
+				return false;
+			sqls = lappend(sqls, sql.data);
+			i++;
+		}
+	}
+	else
+	{
+		GpUnionBranch *branch = linitial(branches);
+		PlannedStmt sub;
+		Query	   *cand;
+		Query	   *sqlq;
+		Plan	   *agg;
+		bool		done = false;
+		StringInfoData sql;
+
+		if (!gp_slice_union_branch_block(branch->raw, stmt, offset,
+										 branch->nrtes))
+			return false;
+		gp_slice_union_remap(branch->raw, stmt, offset);
+
+		memcpy(&sub, stmt, sizeof(PlannedStmt));
+		sub.planTree = copyObject(subplan);
+		cand = gp_slice_agg_query(branch->raw);
+		if (cand != NULL)
+		{
+			done = gp_slice_agg_plan(cand, branch->raw, &sub);
+			sqlq = branch->raw;
+		}
+		if (!done)
+		{
+			cand = gp_slice_join_query(branch->raw);
+			if (cand != NULL)
+			{
+				done = gp_slice_join_plan(cand, &sub);
+
+				/*
+				 * The machinery of the join writes the marks of the motions
+				 * into the copy of the detection, and the SQL of the branch
+				 * reads them there
+				 */
+				sqlq = cand;
+			}
+		}
+		if (!done)
+			return false;
+		agg = sub.planTree;
+		if (!IsA(agg, Agg) || agg->lefttree == NULL ||
+			!IsA(agg->lefttree, CustomScan) ||
+			((CustomScan *) agg->lefttree)->methods != &gp_slice_plan_methods)
+			return false;
+		initStringInfo(&sql);
+		if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames, &sql))
+			return false;
+		sqls = lappend(sqls, sql.data);
+	}
+
+	/* The fragment: the CTE of the answers of the branches, then the query */
+	initStringInfo(&frag);
+	appendStringInfo(&frag, "WITH %s AS (", quote_identifier(cte->ctename));
+	i = 0;
+	foreach(lc, sqls)
+	{
+		if (i++ > 0)
+			appendStringInfoString(&frag, " UNION ALL ");
+		appendStringInfoString(&frag, lfirst(lc));
+	}
+	appendStringInfoString(&frag, ") ");
+	{
+		Query	   *dep = copyObject(original);
+		ListCell   *lt;
+
+		dep->cteList = NIL;
+		dep->sortClause = NIL;
+		dep->limitCount = NULL;
+		dep->limitOffset = NULL;
+		foreach(lt, dep->targetList)
+			lfirst_node(TargetEntry, lt)->resjunk = false;
+		appendStringInfoString(&frag,
+							   pg_get_querydef(gp_slice_time_copy(dep), false));
+	}
+
+	/* The scan of the fragment, with the columns of the answer */
+	cscan = makeNode(CustomScan);
+	{
+		List	   *tlist = NIL;
+		int			pos = 0;
+
+		foreach(lc, original->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+			Var		   *var = makeVar(INDEX_VAR, ++pos,
+									   exprType((Node *) tle->expr),
+									   exprTypmod((Node *) tle->expr),
+									   exprCollation((Node *) tle->expr), 0);
+
+			tlist = lappend(tlist, makeTargetEntry((Expr *) var, tle->resno,
+												   tle->resname, tle->resjunk));
+		}
+		cscan->scan.plan.targetlist = tlist;
+	}
+	cscan->custom_scan_tlist = copyObject(original->targetList);
+	cscan->scan.plan.qual = NIL;
+	cscan->scan.scanrelid = 0;
+	cscan->scan.plan.startup_cost = plan->startup_cost;
+	cscan->scan.plan.total_cost = plan->total_cost;
+	cscan->scan.plan.plan_rows = plan->plan_rows;
+	cscan->scan.plan.plan_width = plan->plan_width;
+	cscan->custom_private = list_make4(makeString(frag.data),
+									   makeBoolean(false), makeBoolean(true),
+									   makeBoolean(gp_slice_autonomous(original)));
+	cscan->methods = &gp_slice_plan_methods;
+	top = &cscan->scan.plan;
+
+	/* The order of the answers: the sort of the query, built over the scan */
+	if (original->sortClause != NIL)
+	{
+		Sort	   *sort = makeNode(Sort);
+		AttrNumber *colidx = palloc_array(AttrNumber,
+										  list_length(original->sortClause));
+		Oid		   *operators = palloc_array(Oid,
+											  list_length(original->sortClause));
+		Oid		   *collations = palloc_array(Oid,
+											   list_length(original->sortClause));
+		bool	   *nulls = palloc_array(bool,
+										  list_length(original->sortClause));
+
+		i = 0;
+		foreach_node(SortGroupClause, sc, original->sortClause)
+		{
+			TargetEntry *tle = get_sortgroupclause_tle(sc, original->targetList);
+
+			colidx[i] = tle->resno;
+			operators[i] = sc->sortop;
+			collations[i] = exprCollation((Node *) tle->expr);
+			nulls[i] = sc->nulls_first;
+			i++;
+		}
+		sort->numCols = i;
+		sort->sortColIdx = colidx;
+		sort->sortOperators = operators;
+		sort->collations = collations;
+		sort->nullsFirst = nulls;
+		sort->plan.targetlist = copyObject(cscan->custom_scan_tlist);
+		sort->plan.qual = NIL;
+		sort->plan.lefttree = &cscan->scan.plan;
+		sort->plan.startup_cost = cscan->scan.plan.startup_cost;
+		sort->plan.total_cost = cscan->scan.plan.total_cost;
+		sort->plan.plan_rows = cscan->scan.plan.plan_rows;
+		sort->plan.plan_width = cscan->scan.plan.plan_width;
+		top = &sort->plan;
+	}
+
+	if (parent != NULL)
+		parent->lefttree = top;
+	else
+		stmt->planTree = top;
+	stmt->parallelModeNeeded = false;
+	return true;
+}
+
+/*
  * Install the node on the coordinator; called from _PG_init()
  */
 void
