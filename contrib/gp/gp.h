@@ -125,6 +125,9 @@ extern Oid	gp_cmp_proc_of(Oid typid);
 extern bool gp_copy_from(PlannedStmt *pstmt, const char *queryString,
 						 QueryCompletion *qc);
 
+/* Seconds to wait for a segment to confirm a cancel */
+#define GP_CANCEL_TIMEOUT 5
+
 /* route.c */
 typedef struct GpRoute GpRoute;
 extern GpRoute *gp_route_begin(Relation rel, const GpPolicy *policy, int only);

@@ -139,6 +139,7 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	MemoryContext rowcxt;
 	TupleTableSlot *loadslot;
 	PGresult   *res;
+	bool		done = false;
 	int			natts = tupdesc->natts;
 
 	if (nsegments == 0)
@@ -315,6 +316,7 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 		}
 		ExecDropSingleTupleTableSlot(loadslot);
 		MemoryContextDelete(rowcxt);
+		done = true;
 	}
 	PG_FINALLY();
 	{
@@ -324,6 +326,18 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 
 			if (conn == NULL)
 				continue;
+			/*
+			 * The peer keeps its fragment query busy and reads no socket:
+			 * a connection closed under it goes unnoticed, and the peer
+			 * answers the heavy fragment to nobody for the minutes it
+			 * takes.  Cancel the query of the peer first, the way the
+			 * query of the dispatch ends.  The cancel of libpq reports no
+			 * error of its own
+			 */
+			if (!done)
+				(void) libpqsrv_cancel(conn,
+									   TimestampTzPlusSeconds(GetCurrentTimestamp(),
+															  GP_CANCEL_TIMEOUT));
 			if (local[i])
 			{
 				if (PQsendQuery(conn, "COMMIT"))

@@ -67,9 +67,6 @@
 
 #include "gp.h"
 
-/* Seconds to wait for a segment to confirm a cancel */
-#define GP_CANCEL_TIMEOUT 5
-
 typedef struct GpConnection
 {
 	int			segment_id;		/* hash key */
