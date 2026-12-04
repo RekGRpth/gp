@@ -26,6 +26,7 @@
 
 #include "miscadmin.h"
 #include "nodes/readfuncs.h"
+#include "optimizer/cost.h"
 #include "optimizer/planner.h"
 #include "parser/analyze.h"
 #include "parser/parser.h"
@@ -206,6 +207,43 @@ gp_fragment_plan(const char *sql)
 	}
 	PG_FINALLY();
 	{
+		gp_gather_fragment(old);
+	}
+	PG_END_TRY();
+	return nodeToString(stmt);
+}
+
+/*
+ * The plan of a fragment, planned with the nested loops and the sorts of
+ * the aggregates disabled: the estimates of a partial query run at the
+ * selectivities of the default and land at units where the answer counts
+ * in hundred-thousands, and for units the planner of the join picks the
+ * nested loops, whose inner scan reads the share of the table whole per
+ * pair, and the aggregate the planner picks is the sorted one, whose sort
+ * absorbs the whole answer of the join before the first interrupt of the
+ * segment.  The hash join and the hash aggregate answer the real size and
+ * answer a cancel between their batches
+ */
+char *
+gp_fragment_plan_nosort(const char *sql)
+{
+	PlannedStmt *stmt;
+	RawStmt    *raw = linitial(pg_parse_query(sql));
+	Query	   *query = parse_analyze_fixedparams(raw, sql, NULL, 0, NULL);
+	bool		old = gp_gather_fragment(true);
+	bool		oldsort = enable_sort;
+	bool		oldnl = enable_nestloop;
+
+	PG_TRY();
+	{
+		enable_sort = false;
+		enable_nestloop = false;
+		stmt = standard_planner(query, sql, 0, NULL, NULL);
+	}
+	PG_FINALLY();
+	{
+		enable_sort = oldsort;
+		enable_nestloop = oldnl;
 		gp_gather_fragment(old);
 	}
 	PG_END_TRY();

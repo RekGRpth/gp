@@ -233,7 +233,8 @@ gp_stats_relation(Oid relid, bool replicated)
 	query = gp_query_start(psprintf(
 		"SELECT relpages::text, reltuples::text, "
 		"relallvisible::text, relallfrozen::text "
-		"FROM pg_catalog.pg_class WHERE oid = %u", relid), 0, NULL);
+		"FROM pg_catalog.pg_class WHERE oid = %u", relid), 0, NULL,
+		NULL);
 	while ((res = gp_query_next(query)) != NULL)
 	{
 		if (PQnfields(res) != 4 || PQntuples(res) != 1)
@@ -303,7 +304,8 @@ gp_stats_attributes(Oid relid, int only)
 		"FROM pg_catalog.pg_stats s "
 		"JOIN pg_catalog.pg_attribute a "
 		"ON a.attrelid = s.tableid AND a.attname = s.attname "
-		"WHERE s.tableid = %u ORDER BY a.attnum, s.inherited", relid), only, NULL);
+		"WHERE s.tableid = %u ORDER BY a.attnum, s.inherited", relid),
+																	  only, NULL, NULL);
 	while ((res = gp_query_next(query)) != NULL)
 	{
 		StringInfoData sql;
@@ -412,7 +414,7 @@ gp_autoanalyze_check(void)
 		query = gp_query_start("SELECT relid::text, "
 			"n_mod_since_analyze::text "
 			"FROM pg_catalog.pg_stat_user_tables "
-			"WHERE n_mod_since_analyze > 0", 0, NULL);
+			"WHERE n_mod_since_analyze > 0", 0, NULL, NULL);
 		while ((res = gp_query_next(query)) != NULL)
 		{
 			Oid			relid;
