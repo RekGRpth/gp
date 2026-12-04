@@ -1656,7 +1656,8 @@ struct GpQuery
  * transaction has written.
  */
 GpQuery *
-gp_query_start(const char *sql, int only, GpSnapshots *snapshots)
+gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
+			   const char *setup)
 {
 	GpQuery    *query = palloc0_object(GpQuery);
 	GpConnection **entries;
@@ -1708,6 +1709,10 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots)
 		char	   *attach = psprintf(
 			"SELECT gp.attach_statement_snapshots('%s')",
 			gp_snapshots_serialize(snapshots));
+
+		/* The settings of the query live in its transaction */
+		if (setup != NULL && setup[0] != '\0')
+			attach = psprintf("%s; %s", setup, attach);
 
 		query->attached = true;
 		for (int i = 0; i < query->nsegments; i++)
@@ -2200,7 +2205,8 @@ gp_stop_segment(PG_FUNCTION_ARGS)
 				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				errmsg("the coordinator has no number: stop it as an ordinary server"));
 
-	query = gp_query_start("SELECT gp.stop_node()", segment_id, NULL);
+	query = gp_query_start("SELECT gp.stop_node()", segment_id, NULL,
+						   NULL);
 
 	/*
 	 * The answer may come back before the node is down, or the going-away

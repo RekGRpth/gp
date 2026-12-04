@@ -199,6 +199,7 @@ extern bool gp_is_motion(Plan *plan);
 
 /* fragment.c */
 extern char *gp_fragment_plan(const char *sql);
+extern char *gp_fragment_plan_nosort(const char *sql);
 extern GpSnapshots *gp_fragment_snapshots(void);
 
 /* recovery.c */
@@ -228,7 +229,7 @@ extern void gp_copy_send(int segment_id, const char *data, int len);
 extern void gp_copy_close(void);
 typedef struct GpQuery GpQuery;
 extern GpQuery *gp_query_start(const char *sql, int only,
-							   GpSnapshots *snapshots);
+							   GpSnapshots *snapshots, const char *setup);
 extern PGresult *gp_query_next(GpQuery *query);
 extern int	gp_query_nsegments(GpQuery *query);
 extern int	gp_query_row_segment(GpQuery *query);

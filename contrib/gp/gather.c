@@ -202,7 +202,7 @@ gp_gather_load_libpq(GpGatherState *state)
 			state->stores[state->nstores] =
 				tuplestore_begin_heap(true, false, work_mem);
 			state->storesegs[state->nstores] = target;
-			query = gp_query_start(state->sql, target, NULL);
+			query = gp_query_start(state->sql, target, NULL, NULL);
 			while ((res = gp_query_next(query)) != NULL)
 			{
 				MemoryContext oldcontext;
@@ -352,7 +352,7 @@ gp_gather_load_libpq(GpGatherState *state)
 		}
 	}
 
-	query = gp_query_start(state->sql, only, NULL);
+	query = gp_query_start(state->sql, only, NULL, NULL);
 	{
 		int			nrows = 0;
 		int			nshares = 0;

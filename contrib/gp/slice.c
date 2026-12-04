@@ -80,6 +80,7 @@ typedef struct GpSliceState
 	bool		motion;
 	bool		autonomous;
 	int			only;			/* the one segment to read, 0 for all */
+	char	   *setup;			/* the settings of the session of the pull */
 	Tuplestorestate *store;		/* all rows, once read */
 } GpSliceState;
 
@@ -1052,7 +1053,8 @@ ScanState  *ss = &state->css.ss;
 	 * its own scans see the same distributed state */
 	query = gp_query_start(state->sql, only,
 						   state->motion ?
-						   gp_dtx_statement_snapshots(ss->ps.state) : NULL);
+						   gp_dtx_statement_snapshots(ss->ps.state) : NULL,
+						   state->setup);
 	done = false;
 	PG_TRY();
 	{
@@ -1127,6 +1129,8 @@ gp_slice_begin(CustomScanState *node, EState *estate, int eflags)
 	CustomScan *cscan = (CustomScan *) node->ss.ps.plan;
 
 	state->sql = strVal(linitial(cscan->custom_private));
+	state->setup = list_length(cscan->custom_private) >= 6 ?
+		strVal(list_nth(cscan->custom_private, 5)) : NULL;
 	state->replicated = boolVal(lsecond(cscan->custom_private));
 	state->motion = boolVal(lthird(cscan->custom_private));
 	state->autonomous = boolVal(lfourth(cscan->custom_private));
@@ -13029,7 +13033,7 @@ gp_slice_selfjoin_avg_sql(StringInfo sql, GpPartialAvg *pa)
  */
 static bool
 gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
-							 StringInfo sql)
+							 double est, StringInfo sql)
 {
 	GpPartialState state;
 	GpPolicy	policy;
@@ -13228,7 +13232,7 @@ gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
 					 "(SELECT current_setting('gp.requester_segment')::int4)",
 					 partsql, map.data, policy.nbuckets,
 					 quote_identifier(psprintf("gp_k%u", pairkey)));
-	planned = gp_fragment_plan(marker.data);
+	planned = gp_fragment_plan_nosort(marker.data);
 
 	/*
 	 * The combine query of every segment over the partials of all of them:
@@ -13407,11 +13411,11 @@ gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
 	}
 	bucketkey = quote_identifier(psprintf("gp_k%u", pairkey));
 	appendStringInfo(sql,
-					 "SELECT %s FROM gp.peer_query(%s) AS gp_two_phase(%s) "
+					 "SELECT %s FROM gp.peer_query(%s, %d) AS gp_two_phase(%s) "
 					 "GROUP BY %s HAVING (%s)[gp.bucket(%d, %s) + 1] "
 					 "OPERATOR(pg_catalog.=) "
 					 "current_setting('gp.segment_id')::int4",
-					 items.data, quote_literal_cstr(planned), defs.data,
+					 items.data, quote_literal_cstr(planned), (int) est, defs.data,
 					 keys.data, map.data, policy.nbuckets, bucketkey);
 	return true;
 }
@@ -13791,6 +13795,7 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 			Query	   *sqlq;
 			Plan	   *agg;
 			bool		done = false;
+			double		est;
 			StringInfoData sql;
 
 			if (!gp_slice_union_branch_block(branch->raw, stmt, offset,
@@ -13830,8 +13835,21 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 				((CustomScan *) agg->lefttree)->methods != &gp_slice_plan_methods)
 				return false;
 			initStringInfo(&sql);
+
+			/*
+			 * The rows of the pull: the estimate of the branch itself,
+			 * counted by default selectivities, runs to units where the
+			 * answer counts in hundred-thousands, and a pull estimated at
+			 * units makes the planner of the segment join the references in
+			 * nested loops and the plans of the markers sort aggregates,
+			 * whose sort swallows a cancel for its whole length.  The floor
+			 * keeps the hash paths
+			 */
+			est = ((Agg *) agg)->plan.plan_rows;
+			if (est < 100000)
+				est = 100000;
 			if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames,
-											  &sql))
+											  est, &sql))
 				return false;
 			sqls = lappend(sqls, sql.data);
 			i++;
@@ -13845,6 +13863,7 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 		Query	   *sqlq;
 		Plan	   *agg;
 		bool		done = false;
+		double		est;
 		StringInfoData sql;
 
 		if (!gp_slice_union_branch_block(branch->raw, stmt, offset,
@@ -13883,12 +13902,23 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 			((CustomScan *) agg->lefttree)->methods != &gp_slice_plan_methods)
 			return false;
 		initStringInfo(&sql);
-		if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames, &sql))
+		est = ((Agg *) agg)->plan.plan_rows;
+		if (est < 100000)
+			est = 100000;
+		if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames, est, &sql))
 			return false;
 		sqls = lappend(sqls, sql.data);
 	}
 
 	/* The fragment: the CTE of the answers of the branches, then the query */
+	/*
+	 * The fragment opens by disabling the nested loops of the session: the
+	 * estimates of the query run at the selectivities of the default, and
+	 * a reference of the CTE estimated at a row makes the planner of the
+	 * segment join the references in nested loops, whose inner scan reads
+	 * the whole answer of the CTE per pair.  The setting lives in the
+	 * transaction of the pull alone
+	 */
 	initStringInfo(&frag);
 	appendStringInfo(&frag, "WITH %s AS (", quote_identifier(cte->ctename));
 	i = 0;
@@ -13907,6 +13937,75 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 		dep->sortClause = NIL;
 		dep->limitCount = NULL;
 		dep->limitOffset = NULL;
+
+		{
+			List	   *refs = NIL;
+			List	   *refquals = NIL;
+
+			foreach(lt, dep->jointree->fromlist)
+				gp_slice_selfjoin_leaves(lfirst(lt), &refs, &refquals);
+		/*
+		 * The planner of the segment knows the size of a fragment function
+		 * no better than a guess, and the conditions of the query settle on
+		 * the scans of the CTE, whose selectivities run to nothing: a
+		 * reference estimated at a row makes the join read the CTE in
+		 * nested loops, and the rescan of the CTE reads its whole answer
+		 * per pair.  Every reference reads the CTE behind a barrier, so
+		 * the conditions stay with the join and the join pairs the shares
+		 * in hashes
+		 */
+		foreach_int(rti, refs)
+		{
+			RangeTblEntry *ref = rt_fetch(rti, dep->rtable);
+			RangeTblEntry *wrapper;
+			RangeTblEntry *cter;
+			RangeTblRef *refnode;
+			Query	   *sub;
+			List	   *tlist = NIL;
+			int			ci = 0;
+
+			if (ref->rtekind != RTE_CTE)
+				continue;
+			sub = makeNode(Query);
+			sub->commandType = CMD_SELECT;
+			cter = makeNode(RangeTblEntry);
+			cter->rtekind = RTE_CTE;
+			cter->ctename = ref->ctename;
+			cter->eref = ref->eref;
+			cter->inFromCl = true;
+			sub->rtable = list_make1(cter);
+			refnode = makeNode(RangeTblRef);
+			refnode->rtindex = 1;
+			sub->jointree = makeFromExpr(list_make1(refnode), NULL);
+			for (ci = 0; ci < list_length(ref->eref->colnames); ci++)
+			{
+				Var		   *var = makeVar(1, ci + 1,
+										  list_nth_oid(ref->coltypes, ci),
+										  list_nth_int(ref->coltypmods, ci),
+										  list_nth_oid(ref->colcollations, ci),
+										  0);
+				TargetEntry *tle = makeTargetEntry((Expr *) var, ci + 1,
+												   strVal(list_nth(ref->eref->colnames,
+																  ci)),
+												   false);
+
+				tlist = lappend(tlist, tle);
+			}
+			sub->targetList = tlist;
+			sub->limitOffset = (Node *) makeConst(INT8OID, -1, InvalidOid, 8,
+												  Int64GetDatum(0), false, true);
+
+			/* The reference reads the barrier under its own name */
+			wrapper = makeNode(RangeTblEntry);
+			wrapper->rtekind = RTE_SUBQUERY;
+			wrapper->subquery = sub;
+			wrapper->alias = ref->alias;
+			wrapper->eref = ref->eref;
+			wrapper->lateral = ref->lateral;
+			wrapper->inFromCl = true;
+			lfirst(list_nth_cell(dep->rtable, rti - 1)) = wrapper;
+		}
+		}
 		foreach(lt, dep->targetList)
 			lfirst_node(TargetEntry, lt)->resjunk = false;
 		appendStringInfoString(&frag,
@@ -13939,9 +14038,12 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 	cscan->scan.plan.total_cost = plan->total_cost;
 	cscan->scan.plan.plan_rows = plan->plan_rows;
 	cscan->scan.plan.plan_width = plan->plan_width;
-	cscan->custom_private = list_make4(makeString(frag.data),
-									   makeBoolean(false), makeBoolean(true),
-									   makeBoolean(gp_slice_autonomous(original)));
+	cscan->custom_private = lappend(lappend(list_make4(makeString(frag.data),
+													   makeBoolean(false),
+													   makeBoolean(true),
+													   makeBoolean(gp_slice_autonomous(original))),
+											makeInteger(0)),
+									makeString("SET LOCAL enable_nestloop = off"));
 	cscan->methods = &gp_slice_plan_methods;
 	top = &cscan->scan.plan;
 
