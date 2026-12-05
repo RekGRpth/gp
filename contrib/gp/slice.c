@@ -14247,7 +14247,7 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 /* One CTE of a join of the answers of aggregates, each the body of its own */
 typedef struct GpCtemultiCte
 {
-	CommonTableExpr *cte;		/* the CTE itself */
+	char	   *refname;		/* the name the answer carries in the fragment */
 	Query	   *body;			/* the query of the body */
 	List	   *branches;		/* the one body, as the machinery of unions reads it */
 	List	   *pairposs;		/* the positions of the columns the join pairs by */
@@ -14286,7 +14286,7 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 
 	*ctes_p = NIL;
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
-		list_length(parse->cteList) < 2 || parse->hasSubLinks ||
+		parse->hasSubLinks ||
 		parse->hasWindowFuncs || parse->hasAggs || parse->hasTargetSRFs ||
 		parse->hasRowSecurity || parse->setOperations != NULL ||
 		parse->groupingSets != NIL || parse->distinctClause != NIL ||
@@ -14320,8 +14320,10 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	{
 		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), parse->rtable);
 
-		if (rte->rtekind != RTE_CTE || rte->lateral ||
-			rte->self_reference || rte->ctelevelsup != 0)
+		if (rte->rtekind != RTE_CTE && rte->rtekind != RTE_SUBQUERY)
+			return false;
+		if (rte->lateral || (rte->rtekind == RTE_CTE &&
+			(rte->self_reference || rte->ctelevelsup != 0)))
 			return false;
 	}
 	if (parse->jointree->quals != NULL)
@@ -14338,8 +14340,7 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	atoms.atoms = NIL;
 	foreach(lq, quals)
 		gp_slice_selfjoin_atoms(lfirst(lq), &atoms);
-	if (atoms.atoms == NIL)
-		return false;
+	if (atoms.atoms != NIL)
 	{
 		List	   *positions = NIL;
 		List	   *visited = NIL;
@@ -14418,12 +14419,17 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		pairposs = positions;
 	}
 
-	foreach(lc, parse->cteList)
+	/*
+	 * The bodies of the references: the query of a CTE, or the query of a
+	 * derived table the rewriter has not inlined.  Each answers one
+	 * branch: an aggregate above a join or a table, no unions, no
+	 * recursion
+	 */
+	foreach_int(rti, refs)
 	{
-		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+		RangeTblEntry *rte = rt_fetch(rti, parse->rtable);
 		GpCtemultiCte *m;
 		GpUnionBranch *branch;
-		RangeTblEntry *ref = NULL;
 		Query	   *body;
 		int			arity = 0;
 		int			gi;
@@ -14431,26 +14437,41 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		ListCell   *lt;
 
 		m = palloc0(sizeof(GpCtemultiCte));
-		m->cte = cte;
-		foreach_int(rti, refs)
+		if (rte->rtekind == RTE_CTE)
 		{
-			RangeTblEntry *rte = rt_fetch(rti, parse->rtable);
+			CommonTableExpr *cte = NULL;
+			ListCell   *lc_cte;
 
-			if (strcmp(rte->ctename, cte->ctename) == 0)
+			foreach(lc_cte, parse->cteList)
 			{
-				ref = rte;
-				break;
-			}
-		}
+				CommonTableExpr *candidate = lfirst_node(CommonTableExpr,
+														 lc_cte);
 
-		/*
-		 * The body of the CTE answers one branch: a join with an aggregate
-		 * above it, no unions of branches, no recursion
-		 */
-		if (cte->cterecursive)
+				if (strcmp(candidate->ctename, rte->ctename) == 0)
+				{
+					cte = candidate;
+					break;
+				}
+			}
+			if (cte == NULL || cte->cterecursive)
+				return false;
+			body = castNode(Query, cte->ctequery);
+			m->refname = pstrdup(cte->ctename);
+		}
+		else if (rte->rtekind == RTE_SUBQUERY)
+		{
+			body = rte->subquery;
+			m->refname = rte->eref != NULL &&
+				rte->eref->aliasname != NULL ?
+				pstrdup(rte->eref->aliasname) : NULL;
+			if (m->refname == NULL)
+				return false;
+		}
+		else
 			return false;
-		body = castNode(Query, cte->ctequery);
-		if (body->commandType != CMD_SELECT || body->setOperations != NULL)
+
+		if (body == NULL || body->commandType != CMD_SELECT ||
+			body->setOperations != NULL)
 			return false;
 		m->body = body;
 		branch = palloc0(sizeof(GpUnionBranch));
@@ -14461,9 +14482,7 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		m->branches = list_make1(branch);
 
 		/* The names of the columns of the answer, one per column, all distinct */
-		if (ref == NULL)
-			return false;
-		m->colnames = ref->eref->colnames;
+		m->colnames = rte->eref->colnames;
 		foreach(lt, body->targetList)
 			if (!lfirst_node(TargetEntry, lt)->resjunk)
 				arity++;
@@ -14475,58 +14494,38 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 						   strVal(list_nth(m->colnames, gj))) == 0)
 					return false;
 		m->arity = arity;
-		foreach_int(pos, pairposs)
-			if (pos > arity)
-				return false;
 		m->pairposs = pairposs;
 
 		/*
-		 * The body answers the fragment: every column the join pairs by is
-		 * a key of the grouping of it, and the types of the columns all the
-		 * bodies share
+		 * The body answers the fragment: when the query pairs the answers,
+		 * every column the join pairs by is a key of the grouping of it,
+		 * and the types of the columns all the bodies share
 		 */
 		if (branch->raw == NULL)
 			return false;
-		foreach_int(pos, pairposs)
+		if (pairposs != NIL)
 		{
-			Oid			type;
-
-			if (!gp_slice_selfjoin_branch_ok(branch->raw, pos))
-				return false;
-			type = exprType((Node *) castNode(TargetEntry,
-									 list_nth(branch->raw->targetList,
-												  pos - 1))->expr);
-			if (!gp_slice_hashable(type))
-				return false;
-			m->pairtypes = lappend_oid(m->pairtypes, type);
-		}
-		if (pairtypes == NIL)
-			pairtypes = m->pairtypes;
-		else if (!equal(pairtypes, m->pairtypes))
-			return false;
-		ctes = lappend(ctes, m);
-	}
-
-	/* Every CTE of the list stands in the FROM, every reference names one */
-	foreach(lc, ctes)
-	{
-		GpCtemultiCte *m = lfirst(lc);
-		bool		found = false;
-
-		foreach_int(rti, refs)
-		{
-			RangeTblEntry *rte = rt_fetch(rti, parse->rtable);
-
-			if (strcmp(rte->ctename, m->cte->ctename) == 0)
+			foreach_int(pos, pairposs)
 			{
-				found = true;
-				break;
-			}
-		}
-		if (!found)
-		{
+				Oid			type;
+
+				if (pos > arity)
 					return false;
+				if (!gp_slice_selfjoin_branch_ok(branch->raw, pos))
+					return false;
+				type = exprType((Node *) castNode(TargetEntry,
+										 list_nth(branch->raw->targetList,
+													  pos - 1))->expr);
+				if (!gp_slice_hashable(type))
+					return false;
+				m->pairtypes = lappend_oid(m->pairtypes, type);
+			}
+			if (pairtypes == NIL)
+				pairtypes = m->pairtypes;
+			else if (!equal(pairtypes, m->pairtypes))
+				return false;
 		}
+		ctes = lappend(ctes, m);
 	}
 
 	/* Nothing of the query that rides into the fragment answers differently
@@ -14587,6 +14586,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 	Plan	   *top;
 	CustomScan *cscan;
 	StringInfoData frag;
+	int			entry = 0;
 	int			i = 0;
 	ListCell   *lc;
 
@@ -14689,7 +14689,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		GpCtemultiCte *m = lfirst(lc);
 
 		appendStringInfo(&frag, "%s%s AS (%s)", i++ > 0 ? ", " : "WITH ",
-						 quote_identifier(m->cte->ctename), m->sql);
+						 quote_identifier(m->refname), m->sql);
 	}
 	appendStringInfoChar(&frag, ' ');
 	{
@@ -14725,6 +14725,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			Query	   *sub;
 			List	   *tlist = NIL;
 			int			ci = 0;
+			GpCtemultiCte *m = list_nth(ctes, entry);
 
 			if (ref->rtekind != RTE_CTE)
 				continue;
@@ -14732,7 +14733,8 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			sub->commandType = CMD_SELECT;
 			cter = makeNode(RangeTblEntry);
 			cter->rtekind = RTE_CTE;
-			cter->ctename = ref->ctename;
+			cter->ctename = pstrdup(m->refname);
+			entry++;
 			cter->eref = ref->eref;
 			cter->inFromCl = true;
 			sub->rtable = list_make1(cter);
@@ -14771,6 +14773,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			lfirst_node(TargetEntry, lt)->resjunk = false;
 		appendStringInfoString(&frag,
 							   pg_get_querydef(gp_slice_time_copy(dep), false));
+			entry++;
 		}
 
 	/* The scan of the fragment, with the columns of the answer */
@@ -14803,7 +14806,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 													   makeBoolean(false),
 													   makeBoolean(true),
 													   makeBoolean(gp_slice_autonomous(original))),
-											makeInteger(0)),
+									makeInteger(((GpCtemultiCte *) linitial(ctes))->pairposs != NIL ? 0 : 1)),
 									makeString("SET LOCAL enable_nestloop = off"));
 	cscan->methods = &gp_slice_plan_methods;
 	top = &cscan->scan.plan;
