@@ -13095,7 +13095,7 @@ gp_slice_selfjoin_avg_sql(StringInfo sql, GpPartialAvg *pa)
  * it, and the answer of the branch is whole there
  */
 static bool
-gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
+gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 							 double est, StringInfo sql)
 {
 	GpPartialState state;
@@ -13106,32 +13106,47 @@ gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
 	StringInfoData items;
 	StringInfoData defs;
 	StringInfoData map;
+	StringInfoData bucketkeys;
 	char	   *planned;
 	char	   *partsql;
 	char	   *own;
-	const char *bucketkey;
 	List	   *consts = NIL;
+	List	   *pairkeys = NIL;
 	int			nkeys = list_length(raw->groupClause);
-	int			pairkey = 0;
 	int			k = 0;
 	int			p;
 	int			ntotal;
 	ListCell   *lc;
 	ListCell   *la;
-
-	/* The number of the key the join pairs by, among the keys of the grouping */
-	foreach(lc, raw->groupClause)
+	/*
+	 * The numbers of the keys of the grouping the join pairs by, one per
+	 * column of the pairing
+	 */
+	foreach_int(pairpos, pairposs)
 	{
-		TargetEntry *gtle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
-															   lc),
+		foreach(lc, raw->groupClause)
+		{
+			TargetEntry *gtle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
+																   lc),
 												   raw->targetList);
 
-		k++;
-		if (gtle == list_nth(raw->targetList, pairpos - 1))
-			pairkey = k;
+			k++;
+			if (gtle == list_nth(raw->targetList, pairpos - 1))
+			{
+				pairkeys = lappend_int(pairkeys, k);
+				break;
+			}
+		}
+		k = 0;
 	}
-	if (pairkey == 0)
+	if (list_length(pairkeys) != list_length(pairposs))
+	{
+		char			tr__[64];
+
+		snprintf(tr__, sizeof(tr__), "bsql hunt fail keys %d poss %d",
+				 list_length(pairkeys), list_length(pairposs));
 		return false;
+	}
 
 	/* The policy of the first hash table of the branch moves the groups */
 	foreach_node(RangeTblEntry, rte, raw->rtable)
@@ -13146,7 +13161,9 @@ gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
 		}
 	}
 	if (!policy_ok)
+	{
 		return false;
+	}
 	initStringInfo(&map);
 	appendStringInfoString(&map, "ARRAY[");
 	for (p = 0; p < policy.nbuckets; p++)
@@ -13288,13 +13305,19 @@ gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
 	 * The marker: every segment computes the partials of the groups the
 	 * hash of the column the join pairs by assigns to the asking segment
 	 */
+	if (pairposs == NIL || pairkeys == NIL ||
+		list_length(pairkeys) != list_length(pairposs))
+		return false;
+	initStringInfo(&bucketkeys);
+	foreach_int(pairkey, pairkeys)
+		appendStringInfo(&bucketkeys, "%sgp_k%u", bucketkeys.len > 0 ? ", " : "",
+						 pairkey);
 	initStringInfo(&marker);
 	appendStringInfo(&marker,
 					 "SELECT * FROM (%s) AS gp_partial WHERE (%s)"
 					 "[gp.bucket(%d, %s) + 1] OPERATOR(pg_catalog.=) "
 					 "(SELECT current_setting('gp.requester_segment')::int4)",
-					 partsql, map.data, policy.nbuckets,
-					 quote_identifier(psprintf("gp_k%u", pairkey)));
+					 partsql, map.data, policy.nbuckets, bucketkeys.data);
 	planned = gp_fragment_plan_nosort(marker.data);
 
 	/*
@@ -13472,14 +13495,13 @@ gp_slice_selfjoin_branch_sql(Query *raw, int pairpos, List *colnames,
 		appendStringInfo(&items, "%s%s AS %s", items.len > 0 ? ", " : "",
 						 item, alias);
 	}
-	bucketkey = quote_identifier(psprintf("gp_k%u", pairkey));
 	appendStringInfo(sql,
 					 "SELECT %s FROM gp.peer_query(%s, %d) AS gp_two_phase(%s) "
 					 "GROUP BY %s HAVING (%s)[gp.bucket(%d, %s) + 1] "
 					 "OPERATOR(pg_catalog.=) "
 					 "current_setting('gp.segment_id')::int4",
 					 items.data, quote_literal_cstr(planned), (int) est, defs.data,
-					 keys.data, map.data, policy.nbuckets, bucketkey);
+					 keys.data, map.data, policy.nbuckets, bucketkeys.data);
 	return true;
 }
 
@@ -13970,8 +13992,8 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 			est = ((Agg *) agg)->plan.plan_rows;
 			if (est < 100000)
 				est = 100000;
-			if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames,
-											  est, &sql))
+			if (!gp_slice_selfjoin_branch_sql(sqlq, list_make1_int(pairpos),
+											  colnames, est, &sql))
 				return false;
 			sqls = lappend(sqls, sql.data);
 			i++;
@@ -14032,7 +14054,8 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 		est = ((Agg *) agg)->plan.plan_rows;
 		if (est < 100000)
 			est = 100000;
-		if (!gp_slice_selfjoin_branch_sql(sqlq, pairpos, colnames, est, &sql))
+		if (!gp_slice_selfjoin_branch_sql(sqlq, list_make1_int(pairpos),
+										  colnames, est, &sql))
 			return false;
 		sqls = lappend(sqls, sql.data);
 	}
@@ -14227,12 +14250,20 @@ typedef struct GpCtemultiCte
 	CommonTableExpr *cte;		/* the CTE itself */
 	Query	   *body;			/* the query of the body */
 	List	   *branches;		/* the one body, as the machinery of unions reads it */
-	int			pairpos;		/* the position of the column the join pairs by */
-	Oid			pairtype;		/* the type of that column */
+	List	   *pairposs;		/* the positions of the columns the join pairs by */
+	List	   *pairtypes;		/* their types, in the same order */
 	List	   *colnames;		/* the names of the columns of the answer */
 	int			arity;			/* their count */
 	char	   *sql;			/* the SQL of the two phases of the body */
 } GpCtemultiCte;
+
+/*
+ * Whether the query pairs the answers of two aggregates or more, each the
+ * body of its own CTE: the references of the FROM name those CTEs and
+ * nothing else, the equalities pair one column of them all, the column is
+ * a key of the grouping of every body, and nothing of the query answers
+ * differently on a segment.  The CTEs come back, one entry each
+ */
 
 /*
  * Whether the query pairs the answers of two aggregates or more, each the
@@ -14248,8 +14279,8 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	List	   *refs = NIL;
 	List	   *quals = NIL;
 	GpSelfjoinAtoms atoms;
-	int			pairpos;
-	Oid			pairtype = InvalidOid;
+	List	   *pairposs = NIL;
+	List	   *pairtypes = NIL;
 	ListCell   *lc;
 	ListCell   *lq;
 
@@ -14261,7 +14292,22 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		parse->groupingSets != NIL || parse->distinctClause != NIL ||
 		parse->rowMarks != NIL || parse->groupClause != NIL ||
 		parse->jointree == NULL || !IsA(parse->jointree, FromExpr))
-		return false;
+		{
+			char			tr[160];
+
+			RangeTblEntry *first = parse->rtable != NIL ?
+				linitial_node(RangeTblEntry, parse->rtable) : NULL;
+
+			snprintf(tr, sizeof(tr),
+					 "gate 1: ctes %d fromlist %d rtable %d "
+					 "first-rtekind %d sublinks %d aggs %d",
+					 list_length(parse->cteList),
+					 list_length(parse->jointree->fromlist),
+					 list_length(parse->rtable),
+					 first != NULL ? (int) first->rtekind : -1,
+					 (int) parse->hasSubLinks, (int) parse->hasAggs);
+			return false;
+		}
 
 	/*
 	 * The FROM reads the CTEs of the list, one reference each or more, and
@@ -14281,14 +14327,96 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	if (parse->jointree->quals != NULL)
 		quals = lappend(quals, parse->jointree->quals);
 
-	/* The column the references pair by, one and the same of them all */
+	/*
+	 * The columns the references pair by: every equality pairs the same
+	 * column of the two answers, every reference pairs by all the columns
+	 * and none else, and the equalities connect the references in one
+	 * group, so the buckets of the hashes of the columns name the segment
+	 * every pair meets on
+	 */
 	atoms.refs = refs;
 	atoms.atoms = NIL;
 	foreach(lq, quals)
 		gp_slice_selfjoin_atoms(lfirst(lq), &atoms);
-	pairpos = gp_slice_selfjoin_pairpos(refs, atoms.atoms);
-	if (pairpos == 0)
+	if (atoms.atoms == NIL)
 		return false;
+	{
+		List	   *positions = NIL;
+		List	   *visited = NIL;
+		bool		grew = true;
+		ListCell   *la;
+
+		foreach(la, atoms.atoms)
+		{
+			GpSelfjoinAtom *atom = lfirst(la);
+
+			if (atom->attno1 != atom->attno2)
+				return false;
+			if (!list_member_int(positions, atom->attno1))
+				positions = lappend_int(positions, atom->attno1);
+		}
+		{
+			int			total = list_length(positions);
+			int		   *arr = palloc_array(int, total);
+			int			a;
+			int			b;
+
+			for (a = 0; a < total; a++)
+				arr[a] = list_nth_int(positions, a);
+			for (a = 1; a < total; a++)
+			{
+				int			key = arr[a];
+
+				for (b = a - 1; b >= 0 && arr[b] > key; b--)
+					arr[b + 1] = arr[b];
+				arr[b + 1] = key;
+			}
+			positions = NIL;
+			for (a = 0; a < total; a++)
+				positions = lappend_int(positions, arr[a]);
+		}
+		foreach_int(rti, refs)
+		{
+			List	   *mine = NIL;
+			ListCell   *lb;
+
+			foreach(lb, atoms.atoms)
+			{
+				GpSelfjoinAtom *atom = lfirst(lb);
+
+				if (atom->rti1 == rti && !list_member_int(mine, atom->attno1))
+					mine = lappend_int(mine, atom->attno1);
+				if (atom->rti2 == rti && !list_member_int(mine, atom->attno2))
+					mine = lappend_int(mine, atom->attno2);
+			}
+			if (list_length(mine) != list_length(positions))
+				return false;
+			foreach_int(pos, positions)
+				if (!list_member_int(mine, pos))
+					return false;
+		}
+		visited = list_make1_int(linitial_int(refs));
+		while (grew)
+		{
+			grew = false;
+			foreach(la, atoms.atoms)
+			{
+				GpSelfjoinAtom *atom = lfirst(la);
+				bool		a = list_member_int(visited, atom->rti1);
+				bool		b = list_member_int(visited, atom->rti2);
+
+				if (a != b)
+				{
+					visited = list_append_unique_int(visited,
+													 a ? atom->rti2 : atom->rti1);
+					grew = true;
+				}
+			}
+		}
+		if (list_length(visited) != list_length(refs))
+			return false;
+		pairposs = positions;
+	}
 
 	foreach(lc, parse->cteList)
 	{
@@ -14347,25 +14475,34 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 						   strVal(list_nth(m->colnames, gj))) == 0)
 					return false;
 		m->arity = arity;
-		if (pairpos > arity)
-			return false;
-		m->pairpos = pairpos;
+		foreach_int(pos, pairposs)
+			if (pos > arity)
+				return false;
+		m->pairposs = pairposs;
 
 		/*
-		 * The body answers the fragment: the column the join pairs by is a
-		 * key of the grouping of it, of the type all the bodies share
+		 * The body answers the fragment: every column the join pairs by is
+		 * a key of the grouping of it, and the types of the columns all the
+		 * bodies share
 		 */
-		if (branch->raw == NULL ||
-			!gp_slice_selfjoin_branch_ok(branch->raw, pairpos))
+		if (branch->raw == NULL)
 			return false;
-		m->pairtype = exprType((Node *) castNode(TargetEntry,
+		foreach_int(pos, pairposs)
+		{
+			Oid			type;
+
+			if (!gp_slice_selfjoin_branch_ok(branch->raw, pos))
+				return false;
+			type = exprType((Node *) castNode(TargetEntry,
 									 list_nth(branch->raw->targetList,
-													  pairpos - 1))->expr);
-		if (!gp_slice_hashable(m->pairtype))
-			return false;
-		if (pairtype == InvalidOid)
-			pairtype = m->pairtype;
-		else if (pairtype != m->pairtype)
+												  pos - 1))->expr);
+			if (!gp_slice_hashable(type))
+				return false;
+			m->pairtypes = lappend_oid(m->pairtypes, type);
+		}
+		if (pairtypes == NIL)
+			pairtypes = m->pairtypes;
+		else if (!equal(pairtypes, m->pairtypes))
 			return false;
 		ctes = lappend(ctes, m);
 	}
@@ -14414,9 +14551,7 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		}
 	}
 	if (gp_dispatch_in_xact())
-	{
-			return false;
-	}
+		return false;
 	*ctes_p = ctes;
 	return true;
 }
@@ -14463,7 +14598,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
 							IsA(plan, IncrementalSort)))
 	{
-			if (IsA(plan, Sort) || IsA(plan, IncrementalSort))
+		if (IsA(plan, Sort) || IsA(plan, IncrementalSort))
 			saw_sort = true;
 		else
 		{
@@ -14474,18 +14609,12 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		plan = plan->lefttree;
 	}
 	if (plan == NULL)
-	{
-			return false;
-	}
+		return false;
 	if (saw_limit != (original->limitCount != NULL ||
 					  original->limitOffset != NULL))
-	{
-			return false;
-	}
+		return false;
 	if (saw_sort != (original->sortClause != NIL))
-	{
-			return false;
-	}
+		return false;
 
 	/*
 	 * The SQL of every CTE: the body planned apart, the aggregate above the
@@ -14505,12 +14634,6 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		StringInfoData sql;
 
 		psub = standard_planner(copyObject(branch->raw), NULL, 0, NULL, NULL);
-		{
-			char			tr[128];
-
-			snprintf(tr, sizeof(tr), "branch %s planned, top tag %d",
-					 m->cte->ctename, (int) nodeTag(psub->planTree));
-				}
 		sub = *psub;
 		cand = gp_slice_agg_query(branch->raw);
 		if (cand == NULL && gp_slice_join_query(branch->raw) == NULL &&
@@ -14526,9 +14649,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		{
 			cand = gp_slice_join_query(branch->raw);
 			if (cand == NULL || !gp_slice_join_plan(cand, &sub, 0, 0))
-			{
-							return false;
-			}
+				return false;
 
 			/*
 			 * The machinery of the join writes the marks of the motions
@@ -14546,10 +14667,10 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		if (est < 100000)
 			est = 100000;
 		initStringInfo(&sql);
-		if (!gp_slice_selfjoin_branch_sql(sqlq, m->pairpos, m->colnames, est,
+		if (!gp_slice_selfjoin_branch_sql(sqlq, m->pairposs, m->colnames, est,
 										  &sql))
 		{
-					return false;
+			return false;
 		}
 		m->sql = sql.data;
 	}
