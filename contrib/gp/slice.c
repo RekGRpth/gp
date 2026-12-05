@@ -1573,7 +1573,7 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 		}
 		memcpy(&sub, stmt, sizeof(PlannedStmt));
 		sub.planTree = subplan;
-		if (!gp_slice_join_plan(original, &sub))
+		if (!gp_slice_join_plan(original, &sub, 0, 0))
 			return false;
 		if (sorted)
 			sub.planTree = (Plan *) make_sort_from_sortclauses(original->groupClause,
@@ -2555,7 +2555,7 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 			{
 				cand = gp_slice_join_query(branch->raw);
 				if (cand != NULL)
-					done = gp_slice_join_plan(cand, &sub);
+					done = gp_slice_join_plan(cand, &sub, 0, 0);
 			}
 			if (done)
 			{
@@ -2607,7 +2607,7 @@ gp_slice_setop_branch_apply(Query *raw, PlannedStmt *stmt, Plan **slot,
 	{
 		cand = gp_slice_join_query(raw);
 		if (cand != NULL)
-			done = gp_slice_join_plan(cand, &sub);
+			done = gp_slice_join_plan(cand, &sub, 0, 0);
 	}
 	if (done)
 	{
@@ -4320,12 +4320,14 @@ gp_slice_join_redistributable(Query *parse, List *tables, List *conds,
 
 static bool gp_slice_hashable(Oid typid);
 static bool gp_slice_redistribute_rte(Query *remote, GpJoinTable *stay,
-									  GpJoinTable *move, bool broadcast);
+									  GpJoinTable *move, bool broadcast,
+									  Index keep_rti, AttrNumber keep_attno);
 static bool gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay,
 										   GpJoinTable *move, bool broadcast,
 										   int nkeys, const AttrNumber *keyatts,
 										   const Bitmapset *needed,
-										   bool default_collation);
+										   bool default_collation,
+										   Index keep_rti, AttrNumber keep_attno);
 
 /*
  * Whether a two-way inner join redistributes the moving side by the
@@ -5285,14 +5287,14 @@ placed:
 	{
 		if (!gp_slice_redistribute_rte_keys(original, stay, move, false,
 											stay->policy.nkeys, keyatts,
-											NULL, false))
+											NULL, false, 0, 0))
 			return false;
 	}
 	else if (redistributing)
 	{
 		foreach(lc, moves)
 		{
-			if (!gp_slice_redistribute_rte(original, stay, lfirst(lc), false))
+			if (!gp_slice_redistribute_rte(original, stay, lfirst(lc), false, 0, 0))
 				return false;
 		}
 	}
@@ -5301,7 +5303,7 @@ placed:
 		GpProbeMove *m = lfirst(lc);
 
 		if (!gp_slice_redistribute_rte_keys(original, m->stay, m->move, false,
-											m->nkeys, m->keyatts, NULL, false))
+											m->nkeys, m->keyatts, NULL, false, 0, 0))
 			return false;
 	}
 	return true;
@@ -5904,6 +5906,20 @@ gp_slice_motion_marked(Node *node, Index rti)
 }
 
 /*
+ * Whether the broadcast of the table that moves keeps to the buckets the
+ * asking segment reads: the column the join pairs by lives on that table,
+ * is a plain column of it, and no outer join supplies the table with nulls
+ */
+static bool
+gp_slice_keep_bucket(Query *remote, GpJoinTable *move, Index keep_rti,
+					 AttrNumber keep_attno, TupleDesc tupdesc)
+{
+	return keep_attno > 0 && keep_attno <= tupdesc->natts &&
+		move->rti == keep_rti &&
+		!gp_slice_join_null_supplied((Node *) remote->jointree, move->rti);
+}
+
+/*
  * Rewrite the table that moves into a pull of its rows from every segment:
  * the segment runs the query, and the function asks every segment — itself
  * among them — for the rows.  An inner join needs only the rows that the
@@ -5917,7 +5933,8 @@ static bool
 gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *move,
 						 bool broadcast, int nkeys, const AttrNumber *keyatts,
 							 const Bitmapset *needed,
-							 bool default_collation)
+							 bool default_collation,
+							 Index keep_rti, AttrNumber keep_attno)
 {
 	RangeTblEntry *rte;
 	Relation	rel;
@@ -6139,11 +6156,35 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 
 	if (broadcast)
 	{
+		bool		keep = gp_slice_keep_bucket(remote, move, keep_rti,
+												keep_attno, tupdesc);
+
 		appendStringInfo(&sql, "SELECT %s FROM %s%s",
 						 cols.data,
 						 rte->inh ? "" : "ONLY ",
 						 quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
 													RelationGetRelationName(rel)));
+
+		/*
+		 * The rows the asking segment reads: the combine of a marker keeps
+		 * the groups of its own buckets, so a broadcast of the table the
+		 * column the join pairs by lives on ships the rows of those buckets
+		 * alone, and the condition rides to the sources, which read the
+		 * asker from the setting of their connection
+		 */
+		if (keep)
+		{
+			appendStringInfo(&sql,
+							 " WHERE (%s)[gp.bucket(%d, %s%s) + 1]"
+							 " OPERATOR(pg_catalog.=)"
+							 " current_setting('gp.requester_segment')::int4",
+							 map.data, stay->policy.nbuckets,
+							 quote_identifier(NameStr(TupleDescAttr(tupdesc,
+																	keep_attno - 1)->attname)),
+							 default_collation &&
+							 TupleDescAttr(tupdesc, keep_attno - 1)->attcollation != InvalidOid ?
+							 " COLLATE pg_catalog.default" : "");
+		}
 	}
 	else
 	{
@@ -6162,6 +6203,24 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 	 * function of gp.peer_query instead of guessing
 	 */
 	rows = rel->rd_rel->reltuples;
+	if (broadcast &&
+		gp_slice_keep_bucket(remote, move, keep_rti, keep_attno, tupdesc))
+	{
+		int			owners = 0;
+
+		for (int i = 0; i < stay->policy.nbuckets; i++)
+		{
+			bool		seen = false;
+
+			for (int j = 0; j < i; j++)
+				if (stay->policy.map[j] == stay->policy.map[i])
+					seen = true;
+			if (!seen)
+				owners++;
+		}
+		if (rows > 0 && owners > 0)
+			rows = ceil(rows / owners);
+	}
 
 	/*
 	 * A table of the query that no outer join supplies with nulls keeps
@@ -6289,11 +6348,11 @@ gp_slice_redistribute_rte_keys(Query *remote, GpJoinTable *stay, GpJoinTable *mo
 /* Redistribute a join side by its distribution key */
 static bool
 gp_slice_redistribute_rte(Query *remote, GpJoinTable *stay, GpJoinTable *move,
-						 bool broadcast)
+						 bool broadcast, Index keep_rti, AttrNumber keep_attno)
 {
 	return gp_slice_redistribute_rte_keys(remote, stay, move, broadcast,
 										 move->policy.nkeys, move->policy.keys, NULL,
-										 false);
+										 false, keep_rti, keep_attno);
 }
 
 /* Whether gp.bucket() can hash a grouping column of this type */
@@ -7229,7 +7288,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 	{
 		if (!gp_slice_redistribute_rte_keys(original, &ctetable, &ctetable,
 											false, nkeys, groupkeys,
-											NULL, false))
+											NULL, false, 0, 0))
 		return false;
 		if (join->jointype == JOIN_INNER)
 		{
@@ -7239,7 +7298,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 			 */
 			if (!gp_slice_redistribute_rte_keys(original, &ctetable, &jointable,
 												false, nkeys, tablekeys,
-												NULL, false))
+												NULL, false, 0, 0))
 			return false;
 		}
 		else
@@ -7250,7 +7309,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 			 */
 			if (!gp_slice_redistribute_rte_keys(original, &ctetable, &jointable,
 												true, policy.nkeys, policy.keys,
-												NULL, false))
+												NULL, false, 0, 0))
 			return false;
 		}
 	}
@@ -7272,18 +7331,18 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 		{
 			if (!gp_slice_redistribute_rte_keys(original, &jointable, &ctetable,
 												false, nkeys, groupkeys,
-												NULL, false))
+												NULL, false, 0, 0))
 			return false;
 		}
 		else
 		{
 			if (!gp_slice_redistribute_rte_keys(original, &ctetable, &ctetable,
 												false, nkeys, groupkeys,
-												NULL, false))
+												NULL, false, 0, 0))
 			return false;
 			if (!gp_slice_redistribute_rte_keys(original, &ctetable, &jointable,
 												false, nkeys, tablekeys,
-												NULL, false))
+												NULL, false, 0, 0))
 			return false;
 		}
 	}
@@ -7400,7 +7459,7 @@ gp_slice_agg_locus(Query *original, Agg *agg, Plan *below,
 		keyatts[i] = var->varattno;
 	}
 	if (!gp_slice_redistribute_rte_keys(original, table, table, false,
-										agg->numCols, keyatts, NULL, false))
+										agg->numCols, keyatts, NULL, false, 0, 0))
 		return false;
 	locus->colocation_id = table->policy.colocation_id;
 	locus->nkeys = agg->numCols;
@@ -7558,7 +7617,7 @@ gp_slice_insert_motion(Query *parse, bool *motion)
 	if (!*motion)
 		return true;
 	return gp_slice_redistribute_rte_keys(motion_query, &stay, &move, false,
-										  stay.policy.nkeys, keyatts, needed, true);
+										  stay.policy.nkeys, keyatts, needed, true, 0, 0);
 
 unsupported:
 	table_close(target_rel, AccessShareLock);
@@ -8024,7 +8083,7 @@ gp_slice_join_flat_outer(Query *parse, List *tables)
 static bool
 gp_slice_join_motion(Query *original, List *tables, List *conds,
 					 bool *single_segment, GpJoinTable **agg_stay,
-					 bool *kept_rows)
+					 bool *kept_rows, Index keep_rti, AttrNumber keep_attno)
 {
 	GpJoinTable *stay = NULL;
 	GpJoinTable *move = NULL;
@@ -8116,7 +8175,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 
 			if (move == stay || move->policy.replicated)
 				continue;
-			if (!gp_slice_redistribute_rte(original, stay, move, true))
+			if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 				return false;
 		}
 		return true;
@@ -8131,7 +8190,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 
 			if (move->policy.replicated)
 				continue;
-			if (!gp_slice_redistribute_rte(original, stay, move, true))
+			if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 				return false;
 		}
 		*single_segment = true;
@@ -8239,7 +8298,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 				foreach(lc, moves)
 				{
 					move = lfirst(lc);
-					if (!gp_slice_redistribute_rte(original, stay, move, false))
+					if (!gp_slice_redistribute_rte(original, stay, move, false, 0, 0))
 						return false;
 				}
 			}
@@ -8247,7 +8306,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 			{
 				if (!gp_slice_redistribute_rte_keys(original, stay, move, false,
 													stay->policy.nkeys, keyatts,
-													NULL, false))
+													NULL, false, 0, 0))
 					return false;
 			}
 			else if (multiway)
@@ -8255,11 +8314,11 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 				foreach(lc, moves)
 				{
 					move = lfirst(lc);
-					if (!gp_slice_redistribute_rte(original, stay, move, true))
+					if (!gp_slice_redistribute_rte(original, stay, move, true, keep_rti, keep_attno))
 						return false;
 				}
 			}
-			else if (!gp_slice_redistribute_rte(original, stay, move, true))
+			else if (!gp_slice_redistribute_rte(original, stay, move, true, keep_rti, keep_attno))
 				return false;
 			break;
 		case JOIN_LEFT:
@@ -8271,15 +8330,15 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 
 					if (move == stay || move->policy.replicated)
 						continue;
-					if (!gp_slice_redistribute_rte(original, stay, move, true))
+					if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 						return false;
 				}
 			}
-			else if (!gp_slice_redistribute_rte(original, stay, move, true))
+			else if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 				return false;
 			break;
 		case JOIN_RIGHT:
-			if (!gp_slice_redistribute_rte(original, move, stay, true))
+			if (!gp_slice_redistribute_rte(original, move, stay, true, 0, 0))
 				return false;
 			break;
 		case JOIN_FULL:
@@ -8295,12 +8354,12 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 
 					if (move->policy.replicated)
 						continue;
-					if (!gp_slice_redistribute_rte(original, stay, move, true))
+					if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 						return false;
 				}
 			}
-			else if (!gp_slice_redistribute_rte(original, stay, move, true) ||
-					 !gp_slice_redistribute_rte(original, move, stay, true))
+			else if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0) ||
+					 !gp_slice_redistribute_rte(original, move, stay, true, 0, 0))
 				return false;
 			*single_segment = true;
 			break;
@@ -9266,7 +9325,8 @@ gp_slice_join_derived_global(Query *parse)
  * the segments, keeping the sort and the limit of the query here
  */
 bool
-gp_slice_join_plan(Query *original, PlannedStmt *stmt)
+gp_slice_join_plan(Query *original, PlannedStmt *stmt,
+				   Index keep_rti, AttrNumber keep_attno)
 {
 	Plan	   *parent = NULL;
 	Plan	   *plan = stmt->planTree;
@@ -9396,7 +9456,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 				gp_slice_join_whole_ok(original, tables, conds))
 				motion_ok = gp_slice_join_motion(original, tables, conds,
 												 &single_segment, &agg_stay,
-												 &kept_rows);
+												 &kept_rows, keep_rti,
+												 keep_attno);
 			if (!motion_ok)
 				return false;
 		}
@@ -9411,7 +9472,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		if (original->hasSubLinks)
 			return false;
 		if (!gp_slice_join_motion(original, tables, conds, &single_segment,
-								  &agg_stay, &kept_rows))
+								  &agg_stay, &kept_rows, keep_rti,
+								  keep_attno))
 			return false;
 		motion = true;
 	}
@@ -9834,7 +9896,7 @@ gp_slice_subquery_walk(Query *parse, Plan **planp, bool sort_above)
 			if (candidate->hasSubLinks && candidate->hasAggs)
 				return gp_locus_make(GP_LOCUS_COORDINATOR);
 			if (!gp_slice_join_motion(candidate, tables, conds, &single_segment,
-									  &agg_stay, &kept_rows))
+									  &agg_stay, &kept_rows, 0, 0))
 				return gp_locus_make(GP_LOCUS_COORDINATOR);
 			motion = true;
 		}
@@ -9843,7 +9905,7 @@ gp_slice_subquery_walk(Query *parse, Plan **planp, bool sort_above)
 		{
 			/* A full join that is not colocated still broadcasts both sides */
 			if (!gp_slice_join_motion(candidate, tables, conds, &single_segment,
-									  &agg_stay, &kept_rows))
+									  &agg_stay, &kept_rows, 0, 0))
 				return gp_locus_make(GP_LOCUS_COORDINATOR);
 			motion = true;
 		}
@@ -12628,7 +12690,7 @@ gp_slice_join_redistributed_agg(Query *original, PlannedStmt *stmt, Plan *plan,
 				return false;
 			keyatts[0] = move_attno;
 			if (!gp_slice_redistribute_rte_keys(inner, stay, move, false, 1,
-												keyatts, NULL, false))
+												keyatts, NULL, false, 0, 0))
 				return false;
 		}
 	}
@@ -13621,6 +13683,60 @@ gp_slice_cte_selfjoin_query(Query *parse)
 }
 
 /*
+ * The column of a branch the join pairs by, as a column of its table: the
+ * broadcast of that table ships the rows of the asking segment's buckets
+ * alone when the plan of the branch carries it.  A pair that is no plain
+ * column of one table keeps no such condition
+ */
+static void
+gp_slice_selfjoin_keep(Query *raw, int pairpos, Index *keep_rti,
+					   AttrNumber *keep_attno)
+{
+	TargetEntry *pairtle;
+	Node	   *pairexpr;
+	int			pairkey = 0;
+	int			k = 0;
+	ListCell   *lc;
+
+	*keep_rti = 0;
+	*keep_attno = 0;
+	foreach(lc, raw->groupClause)
+	{
+		TargetEntry *gtle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
+																lc),
+													raw->targetList);
+
+		k++;
+		if (gtle == list_nth(raw->targetList, pairpos - 1))
+			pairkey = k;
+	}
+	if (pairkey == 0)
+		return;
+	pairtle = get_sortgroupclause_tle(list_nth_node(SortGroupClause,
+													raw->groupClause,
+													pairkey - 1),
+									  raw->targetList);
+	pairexpr = (Node *) pairtle->expr;
+	if (IsA(pairexpr, Var) && ((Var *) pairexpr)->varattno > 0)
+	{
+		RangeTblEntry *group = rt_fetch(((Var *) pairexpr)->varno, raw->rtable);
+
+		if (group->rtekind == RTE_GROUP &&
+			((Var *) pairexpr)->varattno <= list_length(group->groupexprs))
+			pairexpr = (Node *) list_nth(group->groupexprs,
+										 ((Var *) pairexpr)->varattno - 1);
+	}
+	if (!IsA(pairexpr, Var) || ((Var *) pairexpr)->varattno <= 0 ||
+		((Var *) pairexpr)->varlevelsup != 0)
+		return;
+	if (rt_fetch(((Var *) pairexpr)->varno, raw->rtable)->rtekind !=
+		RTE_RELATION)
+		return;
+	*keep_rti = ((Var *) pairexpr)->varno;
+	*keep_attno = ((Var *) pairexpr)->varattno;
+}
+
+/*
  * Replace the plan of a self-join of one CTE with one scan of the fragment:
  * every segment computes the CTE whole for the buckets the column the join
  * pairs by assigns to it and joins the shares there.  The sort and the
@@ -13796,12 +13912,16 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 			Plan	   *agg;
 			bool		done = false;
 			double		est;
+			AttrNumber	keep_attno;
+			Index		keep_rti;
 			StringInfoData sql;
 
 			if (!gp_slice_union_branch_block(branch->raw, stmt, offset,
 											 branch->nrtes))
 				return false;
 			gp_slice_union_remap(branch->raw, stmt, offset);
+				gp_slice_selfjoin_keep(branch->raw, pairpos, &keep_rti,
+								   &keep_attno);
 			offset += branch->nrtes;
 
 			memcpy(&sub, stmt, sizeof(PlannedStmt));
@@ -13817,7 +13937,8 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 				cand = gp_slice_join_query(branch->raw);
 				if (cand != NULL)
 				{
-					done = gp_slice_join_plan(cand, &sub);
+					done = gp_slice_join_plan(cand, &sub, keep_rti,
+								 keep_attno);
 
 					/*
 					 * The machinery of the join writes the marks of the
@@ -13864,12 +13985,16 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 		Plan	   *agg;
 		bool		done = false;
 		double		est;
+		AttrNumber	keep_attno;
+		Index		keep_rti;
 		StringInfoData sql;
 
 		if (!gp_slice_union_branch_block(branch->raw, stmt, offset,
 										 branch->nrtes))
 			return false;
 		gp_slice_union_remap(branch->raw, stmt, offset);
+			gp_slice_selfjoin_keep(branch->raw, pairpos, &keep_rti,
+							   &keep_attno);
 
 		memcpy(&sub, stmt, sizeof(PlannedStmt));
 		sub.planTree = copyObject(subplan);
@@ -13884,7 +14009,8 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 			cand = gp_slice_join_query(branch->raw);
 			if (cand != NULL)
 			{
-				done = gp_slice_join_plan(cand, &sub);
+				done = gp_slice_join_plan(cand, &sub, keep_rti,
+							 keep_attno);
 
 				/*
 				 * The machinery of the join writes the marks of the motions

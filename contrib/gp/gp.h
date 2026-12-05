@@ -151,7 +151,8 @@ extern Query *gp_slice_agg_query(Query *parse);
 extern bool gp_slice_agg_plan(Query *original, Query *parse,
 				PlannedStmt *stmt);
 extern Query *gp_slice_join_query(Query *parse);
-extern bool gp_slice_join_plan(Query *original, PlannedStmt *stmt);
+extern bool gp_slice_join_plan(Query *original, PlannedStmt *stmt,
+							   Index keep_rti, AttrNumber keep_attno);
 extern void gp_slice_subquery_plans(Query *parse, PlannedStmt *stmt);
 extern List *gp_slice_initplan_query(Query *parse);
 extern bool gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt);
