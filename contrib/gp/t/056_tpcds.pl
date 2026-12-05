@@ -51,8 +51,8 @@ run(slurp_file("$tpcds_dir/setup.sql"));
 my %slice = map { $_ => 1 }
   qw(query01 query04 query08 query09 query11 query15 query19 query24 query25 query29
      query30 query31 query32 query34 query40 query45 query48 query50 query53 query55
-     query59 query62 query65 query71 query72 query73 query74 query76 query79 query81 query84 query89 query90
-     query91 query92 query93 query96 query99);
+     query58 query59 query62 query65 query71 query72 query73 query74 query76 query79 query81 query83 query84
+     query89 query90 query91 query92 query93 query96 query99);
 
 # query14 orders its answer by a sort key with ties; the distributed and
 # the local plan break the ties differently, so compare the sorted rows.
