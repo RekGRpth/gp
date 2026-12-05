@@ -135,6 +135,7 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	bool	   *local;
 	char	   *setup = NULL;
 	char		port[12];
+	int			requester;
 	StringInfoData sql;
 	MemoryContext rowcxt;
 	TupleTableSlot *loadslot;
@@ -191,14 +192,31 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	 * The fragments of one statement are read-only, the way the dispatched
 	 * queries are: an immutable function that hides a write must not write
 	 */
+	/*
+	 * A session that runs the fragment of another segment relays its own
+	 * pulls for that segment: the setting carries the asker, so the filters
+	 * that rode into the plans of the pull read the asker on the sources,
+	 * not the relaying segment.  A session of its own computation keeps its
+	 * own number, and so does one whose setting says no segment: the number
+	 * of the coordinator, the default of the setting, stands for no asker
+	 * among the segments
+	 */
+	{
+		const char *setting = GetConfigOption("gp.requester_segment", true,
+											  false);
+
+		requester = setting != NULL ? atoi(setting) : 0;
+	}
+	requester = requester > 0 && requester != gp_segment_id ?
+		requester : gp_segment_id;
 	if (snapshots != NULL)
 		setup = psprintf("BEGIN READ ONLY; SET gp.requester_segment = %d; %s",
-						 gp_segment_id,
+						 requester,
 						 psprintf("SELECT gp.attach_statement_snapshots('%s')",
 								  gp_snapshots_serialize(snapshots)));
 	else
 		setup = psprintf("SET default_transaction_read_only = on; "
-						 "SET gp.requester_segment = %d", gp_segment_id);
+						 "SET gp.requester_segment = %d", requester);
 
 	PG_TRY();
 	{

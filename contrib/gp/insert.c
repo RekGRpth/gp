@@ -1075,7 +1075,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (agg_original != NULL)
 		replaced = gp_slice_agg_plan(agg_original, parse, stmt);
 	else if (join_original != NULL)
-		replaced = gp_slice_join_plan(join_original, stmt);
+		replaced = gp_slice_join_plan(join_original, stmt, 0, 0);
 
 	if (!replaced && union_original != NULL)
 		replaced = gp_slice_union_plan(union_original, stmt);
@@ -1115,7 +1115,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		{
 			flattened = gp_slice_join_query(parse);
 			if (flattened != NULL)
-				replaced = gp_slice_join_plan(flattened, stmt);
+				replaced = gp_slice_join_plan(flattened, stmt, 0, 0);
 		}
 		if (!replaced)
 		{

@@ -1706,13 +1706,21 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
 	 * transaction the query begins and commits itself. */
 	if (snapshots != NULL)
 	{
-		char	   *attach = psprintf(
-			"SELECT gp.attach_statement_snapshots('%s')",
-			gp_snapshots_serialize(snapshots));
+		char	   *attach = pstrdup("SELECT set_config('gp.requester_segment', "
+									 "gp.segment_id()::text, false)");
+
+		/*
+		 * The fragment answers the segment that runs it: the session opens
+		 * with its own number in the setting, and a pull of the fragment
+		 * keeps the filters that rode into its plans reading the asker
+		 */
 
 		/* The settings of the query live in its transaction */
 		if (setup != NULL && setup[0] != '\0')
-			attach = psprintf("%s; %s", setup, attach);
+			attach = psprintf("%s; %s", attach, setup);
+
+		attach = psprintf("%s; SELECT gp.attach_statement_snapshots('%s')",
+						  attach, gp_snapshots_serialize(snapshots));
 
 		query->attached = true;
 		for (int i = 0; i < query->nsegments; i++)
