@@ -40,6 +40,7 @@
 #include "access/table.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
+#include "commands/extension.h"
 #include "catalog/namespace.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
@@ -1015,32 +1016,40 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		gp_slice_scalarize(parse);
 	}
 
-	agg_original = gp_slice_agg_query(parse);
-	if (agg_original == NULL)
-		join_original = gp_slice_join_query(parse);
-	if (agg_original == NULL && join_original == NULL)
-		union_original = gp_slice_union_query(parse);
-	if (union_original == NULL)
-		union_branches = gp_slice_union_branches_query(parse);
-	if (union_original == NULL)
-		window_original = gp_slice_window_query(parse);
-	if (window_original == NULL)
-		cte_original = gp_slice_cte_query(parse);
-	if (cte_original == NULL)
-		distinct_original = gp_slice_distinct_query(parse);
-	if (distinct_original == NULL)
-		grouping_original = gp_slice_grouping_query(parse);
-	if (grouping_original == NULL)
+	/*
+	 * The slices read the functions of the extension: a database the
+	 * extension does not live in answers every query by the server on
+	 * its own, as the database of the tests of PostgreSQL does
+	 */
+	if (get_extension_oid("gp", true) != InvalidOid)
 	{
-		cte_join_original = gp_slice_cte_join_query(parse);
-		cte_slices = gp_slice_cte_slices_query(parse);
+		agg_original = gp_slice_agg_query(parse);
+		if (agg_original == NULL)
+			join_original = gp_slice_join_query(parse);
+		if (agg_original == NULL && join_original == NULL)
+			union_original = gp_slice_union_query(parse);
+		if (union_original == NULL)
+			union_branches = gp_slice_union_branches_query(parse);
+		if (union_original == NULL)
+			window_original = gp_slice_window_query(parse);
+		if (window_original == NULL)
+			cte_original = gp_slice_cte_query(parse);
+		if (cte_original == NULL)
+			distinct_original = gp_slice_distinct_query(parse);
+		if (distinct_original == NULL)
+			grouping_original = gp_slice_grouping_query(parse);
+		if (grouping_original == NULL)
+		{
+			cte_join_original = gp_slice_cte_join_query(parse);
+			cte_slices = gp_slice_cte_slices_query(parse);
+		}
+		if (grouping_original == NULL)
+			cte_selfjoin = gp_slice_cte_selfjoin_query(parse);
+		if (grouping_original == NULL && cte_selfjoin == NULL)
+			cte_ctemulti = gp_slice_ctemulti_query(parse);
+		if (grouping_original == NULL)
+			initplan_cands = gp_slice_initplan_query(parse);
 	}
-	if (grouping_original == NULL)
-		cte_selfjoin = gp_slice_cte_selfjoin_query(parse);
-	if (grouping_original == NULL && cte_selfjoin == NULL)
-		cte_ctemulti = gp_slice_ctemulti_query(parse);
-	if (grouping_original == NULL)
-		initplan_cands = gp_slice_initplan_query(parse);
 	if (parse->commandType == CMD_INSERT)
 		insert_original = copyObject(parse);
 
