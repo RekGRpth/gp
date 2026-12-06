@@ -9962,6 +9962,7 @@ typedef struct GpPartialAgg
 	Aggref	   *aggref;			/* the aggregate of the query */
 	Index		pos;			/* its column in the answer of the segments */
 	bool		iscount;		/* count moves through a sum of its counts */
+	bool		isdistinct;		/* the segments move the distinct values */
 } GpPartialAgg;
 
 /* A grouping column of the segments' answer */
@@ -9990,6 +9991,7 @@ typedef struct GpPartialState
 	List	   *avgs;			/* GpPartialAvg */
 	List	   *keys;			/* GpPartialKey */
 	bool		allow_avg;		/* the segments may answer an average */
+	bool		allow_distinct;		/* the segments may move distinct values */
 	Index		npos;			/* columns of the answer so far */
 	int			nextaggno;		/* aggno for the next combining aggregate */
 	Plan	   *below;			/* old input, for resolving planned join Vars */
@@ -10004,6 +10006,7 @@ typedef struct GpPartialState
  * up.  The average divides, so it moves through a partial sum and a partial
  * count of its own.
  */
+
 static bool
 gp_partial_splittable(Aggref *aggref)
 {
@@ -10016,7 +10019,8 @@ gp_partial_splittable(Aggref *aggref)
 	bool		iscount = aggref->aggstar;
 
 	if (aggref->aggkind != AGGKIND_NORMAL || aggref->aggvariadic ||
-		aggref->aggdirectargs != NIL || aggref->aggdistinct != NIL ||
+		aggref->aggdirectargs != NIL ||
+		(aggref->aggdistinct != NIL && list_length(aggref->aggdistinct) != 1) ||
 		aggref->aggorder != NIL || aggref->aggfilter != NULL)
 		return false;
 	if (iscount)
@@ -10046,7 +10050,8 @@ gp_partial_splittable(Aggref *aggref)
 	if (iscount)
 		return strcmp(name, "count") == 0;
 	ok = (strcmp(name, "min") == 0 || strcmp(name, "max") == 0 ||
-		  strcmp(name, "sum") == 0 || strcmp(name, "avg") == 0);
+		  strcmp(name, "sum") == 0 || strcmp(name, "avg") == 0 ||
+		  strcmp(name, "count") == 0);
 	if (!ok)
 		return false;
 
@@ -10298,6 +10303,17 @@ gp_partial_walker(Node *node, GpPartialState *state)
 			state->ok = false;
 			return true;
 		}
+
+		/*
+		 * The segments answer a distinct aggregate through the distinct
+		 * values of their share, and not every builder of a fragment
+		 * carries those
+		 */
+		if (aggref->aggdistinct != NIL && !state->allow_distinct)
+		{
+			state->ok = false;
+			return true;
+		}
 		foreach(lc, state->aggs)
 		{
 			partial = lfirst(lc);
@@ -10353,6 +10369,7 @@ gp_partial_walker(Node *node, GpPartialState *state)
 			partial = palloc0(sizeof(GpPartialAgg));
 			partial->aggref = aggref;
 			partial->iscount = strcmp(proname, "count") == 0;
+			partial->isdistinct = aggref->aggdistinct != NIL;
 			state->npos++;
 			partial->pos = state->npos;
 			state->aggs = lappend(state->aggs, partial);
@@ -13094,7 +13111,9 @@ gp_slice_selfjoin_avg_sql(StringInfo sql, GpPartialAvg *pa)
  * combines the groups the hash of the column the join pairs by assigns to
  * it, and the answer of the branch is whole there
  */
+
 static bool
+
 gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 							 double est, StringInfo sql)
 {
@@ -13118,6 +13137,7 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 	int			ntotal;
 	ListCell   *lc;
 	ListCell   *la;
+
 	/*
 	 * The numbers of the keys of the grouping the join pairs by, one per
 	 * column of the pairing
@@ -13141,10 +13161,6 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 	}
 	if (list_length(pairkeys) != list_length(pairposs))
 	{
-		char			tr__[64];
-
-		snprintf(tr__, sizeof(tr__), "bsql hunt fail keys %d poss %d",
-				 list_length(pairkeys), list_length(pairposs));
 		return false;
 	}
 
@@ -13176,13 +13192,16 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 	state.avgs = NIL;
 	state.keys = NIL;
 	state.allow_avg = true;
+	state.allow_distinct = true;
 	state.npos = nkeys;
 	state.nextaggno = 0;
 	state.below = NULL;
 	state.ok = true;
 	gp_partial_walker((Node *) raw->targetList, &state);
 	if (!state.ok || (state.aggs == NIL && state.avgs == NIL))
+	{
 		return false;
+	}
 	foreach(lc, raw->targetList)
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
@@ -13252,6 +13271,39 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 			}
 			if (partial != NULL)
 			{
+				if (partial->isdistinct)
+				{
+					/*
+					 * The segments answer a distinct aggregate with the
+					 * distinct values of their share: the combine reads
+					 * them from one array per segment
+					 */
+					TargetEntry *arg = linitial_node(TargetEntry,
+														 partial->aggref->args);
+					Oid			argtype = linitial_oid(partial->aggref->aggargtypes);
+					Oid			arrayoid = gp_partial_func("array_agg",
+															ANYARRAYOID);
+					Aggref	   *arrayagg;
+
+					if (!OidIsValid(arrayoid))
+					{
+						return false;
+					}
+					arrayagg = makeNode(Aggref);
+					arrayagg->aggkind = AGGKIND_NORMAL;
+					arrayagg->aggfnoid = arrayoid;
+					arrayagg->aggtype = get_func_rettype(arrayoid);
+					arrayagg->args = list_make1(copyObject(arg));
+					arrayagg->aggargtypes = list_make1_oid(argtype);
+					arrayagg->aggdistinct = copyObject(partial->aggref->aggdistinct);
+					arrayagg->aggorder = copyObject(partial->aggref->aggdistinct);
+					arrayagg->aggcollid = exprCollation((Node *) arg->expr);
+					tle = makeTargetEntry((Expr *) arrayagg, partial->pos,
+										  psprintf("gp_p%u", partial->pos), false);
+					remote->targetList = lappend(remote->targetList, tle);
+					p++;
+					continue;
+				}
 				tle = makeTargetEntry((Expr *) copyObject(partial->aggref),
 									  partial->pos,
 									  psprintf("gp_p%u", partial->pos), false);
@@ -13281,7 +13333,9 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 			}
 			tle = gp_slice_selfjoin_const_at(consts, state.npos, p);
 			if (tle == NULL)
+			{
 				return false;
+			}
 			tle = makeTargetEntry((Expr *) copyObject(tle->expr), p,
 								  psprintf("gp_c%u", p - state.npos), false);
 			remote->targetList = lappend(remote->targetList, tle);
@@ -13317,7 +13371,9 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 	else
 	{
 		if (pairkeys == NIL || list_length(pairkeys) != list_length(pairposs))
+		{
 			return false;
+		}
 		initStringInfo(&bucketkeys);
 		foreach_int(pairkey, pairkeys)
 			appendStringInfo(&bucketkeys, "%sgp_k%u",
@@ -13372,8 +13428,13 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 			Aggref	   *aggref = partial->aggref;
 
 			name = quote_identifier(psprintf("gp_p%u", partial->pos));
-			appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "", name,
-							 format_type_be(aggref->aggtype));
+			if (partial->isdistinct)
+				appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "", name,
+								 format_type_be(get_array_type(
+									 linitial_oid(aggref->aggargtypes))));
+			else
+				appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "", name,
+								 format_type_be(aggref->aggtype));
 			p++;
 			continue;
 		}
@@ -13398,7 +13459,9 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 		}
 		constle = gp_slice_selfjoin_const_at(consts, state.npos, p);
 		if (constle == NULL)
+		{
 			return false;
+		}
 		appendStringInfo(&defs, "%s%s %s", defs.len > 0 ? ", " : "",
 						 quote_identifier(psprintf("gp_c%u", p - state.npos)),
 						 format_type_with_typemod(((Const *) constle->expr)->consttype,
@@ -13458,7 +13521,56 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 					const char *proname = get_func_name(partial->aggref->aggfnoid);
 					char	   *name = psprintf("gp_p%u", partial->pos);
 
-					if (partial->iscount || strcmp(proname, "sum") == 0)
+					if (partial->isdistinct)
+					{
+						/*
+						 * The answer finishes the distinct aggregate over the
+						 * values of the arrays of every segment: the rows of
+						 * the peers must not mix with the values, so the
+						 * values ride in a subquery of their own, grouped by
+						 * the keys of the group when the branches group
+						 */
+						Oid			argtype = linitial_oid(partial->aggref->aggargtypes);
+						Oid			sigtype = strcmp(proname, "count") == 0 ?
+							ANYOID : argtype;
+						Oid			comboid = gp_partial_func(proname, sigtype);
+						Oid			combtype;
+						const char *combine;
+
+						if (!OidIsValid(comboid))
+						{
+							return false;
+						}
+						combtype = get_func_rettype(comboid);
+						combine = combtype != partial->aggref->aggtype ?
+							psprintf("::%s",
+										 format_type_be(partial->aggref->aggtype)) : "";
+						if (nkeys == 0)
+							item = psprintf("(SELECT %s(DISTINCT v)%s FROM "
+											"(SELECT unnest(gp_two_phase.gp_p%u) "
+											"AS v FROM gp.peer_query(%s, %d) AS "
+											"gp_two_phase(%s)) AS gp_z)",
+											proname, combine, partial->pos,
+											quote_literal_cstr(planned), (int) est,
+											defs.data);
+						else
+						{
+							StringInfoData kq;
+							int			ki;
+
+							initStringInfo(&kq);
+							for (ki = 1; ki <= nkeys; ki++)
+								appendStringInfo(&kq, "%sp.gp_k%d OPERATOR(pg_catalog.=) "
+												 "gp_two_phase.gp_k%d",
+											 ki > 1 ? " AND " : "", ki, ki);
+							item = psprintf("(SELECT %s(DISTINCT v)%s FROM "
+											"(SELECT unnest(p.gp_p%u) AS v "
+											"FROM gp_two_phase p WHERE %s) "
+											"AS gp_z)",
+											proname, combine, partial->pos, kq.data);
+						}
+					}
+					else if (partial->iscount || strcmp(proname, "sum") == 0)
 					{
 						Oid			sumoid = gp_partial_func("sum",
 															 partial->aggref->aggtype);
@@ -13466,7 +13578,9 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 						const char *combine;
 
 						if (!OidIsValid(sumoid))
+						{
 							return false;
+						}
 						combtype = get_func_rettype(sumoid);
 						combine = combtype != partial->aggref->aggtype ?
 							psprintf("::%s",
@@ -13492,17 +13606,23 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 
 						initStringInfo(&avg);
 						if (!gp_slice_selfjoin_avg_sql(&avg, pa))
+						{
 							return false;
+						}
 						item = avg.data;
 						break;
 					}
 				}
 			}
 			if (item == NULL)
+			{
 				return false;
+			}
 		}
 		if (item == NULL)
+		{
 			return false;
+		}
 		appendStringInfo(&items, "%s%s AS %s", items.len > 0 ? ", " : "",
 						 item, alias);
 	}
@@ -14350,14 +14470,20 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	foreach(lc, parse->jointree->fromlist)
 		gp_slice_selfjoin_leaves(lfirst(lc), &refs, &quals);
 	if (refs == NIL)
+	{
 		return false;
+	}
 
 	foreach(lc, refs)
 	{
 		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), parse->rtable);
 
 		if (rte->rtekind != RTE_CTE && rte->rtekind != RTE_SUBQUERY)
+		{
+			{
 			return false;
+			}
+		}
 		if (rte->lateral || (rte->rtekind == RTE_CTE &&
 			(rte->self_reference || rte->ctelevelsup != 0)))
 			return false;
@@ -14388,7 +14514,11 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 			GpSelfjoinAtom *atom = lfirst(la);
 
 			if (atom->attno1 != atom->attno2)
+			{
+				{
 				return false;
+				}
+			}
 			if (!list_member_int(positions, atom->attno1))
 				positions = lappend_int(positions, atom->attno1);
 		}
@@ -14427,7 +14557,11 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 					mine = lappend_int(mine, atom->attno2);
 			}
 			if (list_length(mine) != list_length(positions))
+			{
+				{
 				return false;
+				}
+			}
 			foreach_int(pos, positions)
 				if (!list_member_int(mine, pos))
 					return false;
@@ -14451,7 +14585,11 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 			}
 		}
 		if (list_length(visited) != list_length(refs))
+		{
+			{
 			return false;
+			}
+		}
 		pairposs = positions;
 	}
 
@@ -14490,7 +14628,11 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 				}
 			}
 			if (cte == NULL || cte->cterecursive)
+			{
+				{
 				return false;
+				}
+			}
 			body = castNode(Query, cte->ctequery);
 			m->refname = pstrdup(cte->ctename);
 		}
@@ -14501,7 +14643,11 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 				rte->eref->aliasname != NULL ?
 				pstrdup(rte->eref->aliasname) : NULL;
 			if (m->refname == NULL)
+			{
+				{
 				return false;
+				}
+			}
 		}
 		else
 			return false;
@@ -14520,7 +14666,9 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 			RangeTblEntry *brte = lfirst_node(RangeTblEntry, lt);
 
 			if (brte->rtekind == RTE_CTE && brte->ctelevelsup != 0)
+			{
 				return false;
+			}
 		}
 		m->body = body;
 		branch = palloc0(sizeof(GpUnionBranch));
@@ -14536,12 +14684,18 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 			if (!lfirst_node(TargetEntry, lt)->resjunk)
 				arity++;
 		if (arity != list_length(m->colnames))
+		{
+			{
 			return false;
+			}
+		}
 		for (gi = 0; gi < arity; gi++)
 			for (gj = gi + 1; gj < arity; gj++)
 				if (strcmp(strVal(list_nth(m->colnames, gi)),
 						   strVal(list_nth(m->colnames, gj))) == 0)
+					{
 					return false;
+					}
 		m->arity = arity;
 		m->pairposs = pairposs;
 
@@ -14551,7 +14705,11 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		 * and the types of the columns all the bodies share
 		 */
 		if (branch->raw == NULL)
+		{
+			{
 			return false;
+			}
+		}
 		if (pairposs != NIL)
 		{
 			foreach_int(pos, pairposs)
@@ -14559,20 +14717,30 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 				Oid			type;
 
 				if (pos > arity)
+				{
+					{
 					return false;
+					}
+				}
 				if (!gp_slice_selfjoin_branch_ok(branch->raw, pos))
 					return false;
 				type = exprType((Node *) castNode(TargetEntry,
 										 list_nth(branch->raw->targetList,
 													  pos - 1))->expr);
 				if (!gp_slice_hashable(type))
+				{
+					{
 					return false;
+					}
+				}
 				m->pairtypes = lappend_oid(m->pairtypes, type);
 			}
 			if (pairtypes == NIL)
 				pairtypes = m->pairtypes;
 			else if (!equal(pairtypes, m->pairtypes))
+				{
 				return false;
+				}
 		}
 		ctes = lappend(ctes, m);
 	}
@@ -14599,7 +14767,9 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		}
 	}
 	if (gp_dispatch_in_xact())
+	{
 		return false;
+	}
 	*ctes_p = ctes;
 	return true;
 }
@@ -14616,6 +14786,41 @@ gp_slice_ctemulti_query(Query *parse)
 	if (!gp_slice_ctemulti_analyze(parse, &ctes))
 		return NULL;
 	return gp_slice_query_copy(parse);
+}
+
+/*
+ * The aggregate of one table without grouping stands alone in the plan of
+ * its branch: the segments answer it in the phases of the branch, and the
+ * plan keeps the aggregate above the scan of the fragment for the estimate
+ * of the branch to read
+ */
+static bool
+gp_slice_ctemulti_solo_plan(PlannedStmt *sub)
+{
+	Plan       *plan = sub->planTree;
+	Plan       *below;
+	CustomScan *cscan;
+
+	while (plan != NULL && !IsA(plan, Agg))
+	{
+		if (plan->righttree != NULL)
+			return false;
+		plan = plan->lefttree;
+	}
+	if (plan == NULL || plan->lefttree == NULL)
+		return false;
+	below = plan->lefttree;
+	cscan = makeNode(CustomScan);
+	cscan->scan.plan.targetlist = below->targetlist;
+	cscan->scan.plan.qual = NIL;
+	cscan->scan.scanrelid = 0;
+	cscan->scan.plan.startup_cost = below->startup_cost;
+	cscan->scan.plan.total_cost = below->total_cost;
+	cscan->scan.plan.plan_rows = below->plan_rows;
+	cscan->scan.plan.plan_width = below->plan_width;
+	cscan->methods = &gp_slice_plan_methods;
+	((Agg *) plan)->plan.lefttree = &cscan->scan.plan;
+	return true;
 }
 
 /*
@@ -14640,7 +14845,9 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 	ListCell   *lc;
 
 	if (!gp_slice_ctemulti_analyze(original, &ctes))
+	{
 		return false;
+	}
 
 	/* The chain above the join: limits, then a sort, then the join */
 	plan = stmt->planTree;
@@ -14697,8 +14904,11 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			cand = branch->raw;	/* the aggregate of one table */
 		if (cand != NULL)
 		{
-			if (!gp_slice_agg_plan(cand, branch->raw, &sub))
+			if (!gp_slice_agg_plan(cand, branch->raw, &sub) &&
+				!gp_slice_ctemulti_solo_plan(&sub))
+			{
 				return false;
+			}
 			sqlq = branch->raw;
 		}
 		else
