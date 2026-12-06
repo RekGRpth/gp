@@ -14316,6 +14316,9 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	 */
 	foreach(lc, parse->jointree->fromlist)
 		gp_slice_selfjoin_leaves(lfirst(lc), &refs, &quals);
+	if (refs == NIL)
+		return false;
+
 	foreach(lc, refs)
 	{
 		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), parse->rtable);
@@ -14473,6 +14476,19 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		if (body == NULL || body->commandType != CMD_SELECT ||
 			body->setOperations != NULL)
 			return false;
+
+		/*
+		 * The body reads no CTE of the list its reference rides in: the plan
+		 * of the body stands apart, and the levels of the CTEs of the query
+		 * do not live there
+		 */
+		foreach(lt, body->rtable)
+		{
+			RangeTblEntry *brte = lfirst_node(RangeTblEntry, lt);
+
+			if (brte->rtekind == RTE_CTE && brte->ctelevelsup != 0)
+				return false;
+		}
 		m->body = body;
 		branch = palloc0(sizeof(GpUnionBranch));
 		branch->leaf_rti = 0;
