@@ -247,8 +247,8 @@ like(plan_for('SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v 
 	qr/GpSlice/, 'a UNION ALL joined by another key broadcasts');
 like(plan_for('SELECT c, sum(v) FROM h1 JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c'),
 	qr/GpSlice/, 'the broadcast answers with the sides in either order');
-unlike(plan_for('SELECT c, count(v) FROM h1 LEFT JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c'),
-	qr/GpSlice/, 'a left join of a union stays on the coordinator');
+like(plan_for('SELECT c, count(v) FROM h1 LEFT JOIN (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2) u ON u.a = h1.c GROUP BY c'),
+	qr/GpSlice/, 'a left join of a union counts the values of the union');
 like(plan_for('SELECT c, sum(v) FROM (SELECT a, v FROM s1 UNION ALL SELECT a, v FROM s2 UNION ALL SELECT a, v FROM s1) u JOIN h1 ON u.a = h1.c GROUP BY c'),
 	qr/GpSlice/, 'a union of three leaves broadcasts whole');
 
