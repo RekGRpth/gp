@@ -13303,21 +13303,32 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 
 	/*
 	 * The marker: every segment computes the partials of the groups the
-	 * hash of the column the join pairs by assigns to the asking segment
+	 * hash of the column the join pairs by assigns to the asking segment.
+	 * The query without pairing columns takes the partials whole: every
+	 * segment answers the whole of it, and the pull reads the answer of
+	 * one of them alone
 	 */
-	if (pairposs == NIL || pairkeys == NIL ||
-		list_length(pairkeys) != list_length(pairposs))
-		return false;
-	initStringInfo(&bucketkeys);
-	foreach_int(pairkey, pairkeys)
-		appendStringInfo(&bucketkeys, "%sgp_k%u", bucketkeys.len > 0 ? ", " : "",
-						 pairkey);
-	initStringInfo(&marker);
-	appendStringInfo(&marker,
-					 "SELECT * FROM (%s) AS gp_partial WHERE (%s)"
-					 "[gp.bucket(%d, %s) + 1] OPERATOR(pg_catalog.=) "
-					 "(SELECT current_setting('gp.requester_segment')::int4)",
-					 partsql, map.data, policy.nbuckets, bucketkeys.data);
+	if (pairposs == NIL)
+	{
+		initStringInfo(&marker);
+		appendStringInfo(&marker, "SELECT * FROM (%s) AS gp_partial",
+						 partsql);
+	}
+	else
+	{
+		if (pairkeys == NIL || list_length(pairkeys) != list_length(pairposs))
+			return false;
+		initStringInfo(&bucketkeys);
+		foreach_int(pairkey, pairkeys)
+			appendStringInfo(&bucketkeys, "%sgp_k%u",
+							 bucketkeys.len > 0 ? ", " : "", pairkey);
+		initStringInfo(&marker);
+		appendStringInfo(&marker,
+						 "SELECT * FROM (%s) AS gp_partial WHERE (%s)"
+						 "[gp.bucket(%d, %s) + 1] OPERATOR(pg_catalog.=) "
+						 "(SELECT current_setting('gp.requester_segment')::int4)",
+						 partsql, map.data, policy.nbuckets, bucketkeys.data);
+	}
 	planned = gp_fragment_plan_nosort(marker.data);
 
 	/*
@@ -13495,13 +13506,35 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 		appendStringInfo(&items, "%s%s AS %s", items.len > 0 ? ", " : "",
 						 item, alias);
 	}
-	appendStringInfo(sql,
-					 "SELECT %s FROM gp.peer_query(%s, %d) AS gp_two_phase(%s) "
-					 "GROUP BY %s HAVING (%s)[gp.bucket(%d, %s) + 1] "
-					 "OPERATOR(pg_catalog.=) "
-					 "current_setting('gp.segment_id')::int4",
-					 items.data, quote_literal_cstr(planned), (int) est, defs.data,
-					 keys.data, map.data, policy.nbuckets, bucketkeys.data);
+	/*
+	 * The answer pairs by the buckets of the pairing columns, and the
+	 * groups of one segment alone stay.  The answer without pairing
+	 * columns keeps the groups of the whole: the pull reads the answer of
+	 * the one segment the fragment runs on.  The branches without keys of
+	 * their grouping answer one group alone, and no grouping reads the
+	 * partials of all of them
+	 */
+	if (pairposs == NIL && nkeys == 0)
+		appendStringInfo(sql,
+						 "SELECT %s FROM gp.peer_query(%s, %d) AS "
+						 "gp_two_phase(%s)",
+						 items.data, quote_literal_cstr(planned), (int) est,
+						 defs.data);
+	else if (pairposs == NIL)
+		appendStringInfo(sql,
+						 "SELECT %s FROM gp.peer_query(%s, %d) AS "
+						 "gp_two_phase(%s) GROUP BY %s",
+						 items.data, quote_literal_cstr(planned), (int) est,
+						 defs.data, keys.data);
+	else
+		appendStringInfo(sql,
+						 "SELECT %s FROM gp.peer_query(%s, %d) AS "
+						 "gp_two_phase(%s) GROUP BY %s HAVING (%s)"
+						 "[gp.bucket(%d, %s) + 1] OPERATOR(pg_catalog.=) "
+						 "current_setting('gp.segment_id')::int4",
+						 items.data, quote_literal_cstr(planned), (int) est,
+						 defs.data, keys.data, map.data, policy.nbuckets,
+						 bucketkeys.data);
 	return true;
 }
 
@@ -14629,7 +14662,14 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 	if (saw_limit != (original->limitCount != NULL ||
 					  original->limitOffset != NULL))
 		return false;
-	if (saw_sort != (original->sortClause != NIL))
+
+	/*
+	 * The node of the sort rides above the join when the planner has not
+	 * folded the sort of the query into its child: the machinery builds
+	 * the sort over the scan itself, so a plan without the node of the
+	 * sort answers too
+	 */
+	if (saw_sort && original->sortClause == NIL)
 		return false;
 
 	/*
@@ -14704,8 +14744,14 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 	{
 		GpCtemultiCte *m = lfirst(lc);
 
-		appendStringInfo(&frag, "%s%s AS (%s)", i++ > 0 ? ", " : "WITH ",
-						 quote_identifier(m->refname), m->sql);
+		/*
+		 * Every reference rides under a name of its own: the references of
+		 * one answer could read the list once, and the names would collide
+		 */
+		appendStringInfo(&frag, "%s%s AS (%s)", i > 0 ? ", " : "WITH ",
+						 quote_identifier(psprintf("%s%d", m->refname, i + 1)),
+						 m->sql);
+		i++;
 	}
 	appendStringInfoChar(&frag, ' ');
 	{
@@ -14743,13 +14789,13 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			int			ci = 0;
 			GpCtemultiCte *m = list_nth(ctes, entry);
 
-			if (ref->rtekind != RTE_CTE)
+			if (ref->rtekind != RTE_CTE && ref->rtekind != RTE_SUBQUERY)
 				continue;
 			sub = makeNode(Query);
 			sub->commandType = CMD_SELECT;
 			cter = makeNode(RangeTblEntry);
 			cter->rtekind = RTE_CTE;
-			cter->ctename = pstrdup(m->refname);
+			cter->ctename = psprintf("%s%d", m->refname, entry + 1);
 			entry++;
 			cter->eref = ref->eref;
 			cter->inFromCl = true;
@@ -14759,11 +14805,13 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			sub->jointree = makeFromExpr(list_make1(refnode), NULL);
 			for (ci = 0; ci < list_length(ref->eref->colnames); ci++)
 			{
+				TargetEntry *btle = list_nth_node(TargetEntry,
+											  m->body->targetList, ci);
 				Var		   *var = makeVar(1, ci + 1,
-										  list_nth_oid(ref->coltypes, ci),
-										  list_nth_int(ref->coltypmods, ci),
-										  list_nth_oid(ref->colcollations, ci),
-										  0);
+							  exprType((Node *) btle->expr),
+							  exprTypmod((Node *) btle->expr),
+							  exprCollation((Node *) btle->expr),
+							  0);
 				TargetEntry *tle = makeTargetEntry((Expr *) var, ci + 1,
 												   strVal(list_nth(ref->eref->colnames,
 																  ci)),

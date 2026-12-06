@@ -100,9 +100,9 @@ unlike(plan_for('SELECT t1.a, count(t2.c) FROM t1 LEFT JOIN t2 ON t1.a = t2.a GR
 like(plan_for('SELECT t2.a, count(*) FROM t1 LEFT JOIN t2 ON t1.a = t2.a GROUP BY t2.a'),
 	qr/GpSlice/,
 	'an aggregate by the null-supplying side merges its null groups');
-unlike(plan_for('SELECT a, n FROM (SELECT t2.a AS a, count(*) AS n FROM t1 LEFT JOIN t2 ON t1.a = t2.a GROUP BY t2.a) s'),
+like(plan_for('SELECT a, n FROM (SELECT t2.a AS a, count(*) AS n FROM t1 LEFT JOIN t2 ON t1.a = t2.a GROUP BY t2.a) s'),
 	qr/GpSlice/,
-	'the null group of a subquery stays on the coordinator too');
+	'the null group of a subquery answers by one fragment now');
 like(plan_for('SELECT t1.a, t2.c, t3.d FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t2.a = t3.a'),
 	qr/GpSlice/, 'a three-way join moves two tables');
 like(plan_for('SELECT t1.a, t2.c, t3.d FROM t3 JOIN t2 ON t3.a = t2.a JOIN t1 ON t2.a = t1.a'),
