@@ -216,7 +216,8 @@ is(run($_), run(local_query($_)),
 # carries no clause of its own: the analysis and the fragment read the join
 # through it, and the answer comes by one fragment the same way.  A wrapper
 # with a condition or a limit of its own keeps the join behind it: the
-# query answers the way it did before, over the scans of the CTE
+# query answers the way it did before, over the scans of the CTE.  The
+# condition of the query itself rides in the fragment with the join
 my $wrapped_cte = 'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b)';
 my $wrapped_join = 'SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b';
 like(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total"),
@@ -229,8 +230,13 @@ unlike(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join ORDER BY a, b, total
 	qr/WITH s AS/, 'an order of the wrapper keeps the join behind it');
 unlike(vplan_for("$wrapped_cte SELECT * FROM (SELECT * FROM ($wrapped_join) y LIMIT 2) x"),
 	qr/WITH s AS/, 'a limit of the wrapper keeps the join behind it');
-unlike(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x WHERE a > 1"),
-	qr/WITH s AS/, 'a condition above the wrapper keeps the join behind it');
+like(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x WHERE a > 1"),
+	qr/Remote SQL: WITH/, 'a condition of the query rides in the fragment with the join');
+	unlike(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x WHERE a > (extract(year from now()))::int"),
+	qr/Remote SQL: WITH/, 'a condition with a function of the server keeps the join behind it');
+	is(run("$wrapped_cte SELECT * FROM ($wrapped_join) x WHERE a > 1 ORDER BY a, b, total"),
+	run(local_query("$wrapped_cte SELECT * FROM ($wrapped_join) x WHERE a > 1 ORDER BY a, b, total")),
+	'the wrapped join under a condition answers the same as on the coordinator');
 is(run("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total"),
 	run(local_query("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total")),
 	'the wrapped join answers the same as on the coordinator');
