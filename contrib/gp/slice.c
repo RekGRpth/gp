@@ -46,6 +46,9 @@
 #include "parser/parse_func.h"
 #include "parser/parse_agg.h"
 #include "parser/parse_oper.h"
+#include "parser/analyze.h"
+#include "parser/parser.h"
+#include "tcop/tcopprot.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_proc.h"
@@ -9264,6 +9267,364 @@ return NULL;
 	}
 
 	return gp_slice_query_copy(parse);
+}
+
+/* The outer references of an expression tree of one body of an EXISTS */
+static bool
+gp_slice_exists_outer_walker(Node *node, List **outers)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		if (((Var *) node)->varlevelsup > 0)
+			*outers = lappend(*outers, node);
+		return false;
+	}
+	if (IsA(node, Query))
+		return false;
+	return expression_tree_walker(node, gp_slice_exists_outer_walker, outers);
+}
+
+/* The equalities of one column of the outer query and one column of a body */
+static bool
+gp_slice_exists_correlations(Node *node, List **corrs)
+{
+	if (node == NULL || IsA(node, Query))
+		return false;
+	if (IsA(node, OpExpr) && list_length(((OpExpr *) node)->args) == 2)
+	{
+		Node	   *l = linitial(((OpExpr *) node)->args);
+		Node	   *r = lsecond(((OpExpr *) node)->args);
+
+		if (IsA(l, Var) && IsA(r, Var) &&
+			(((Var *) l)->varlevelsup > 0) != (((Var *) r)->varlevelsup > 0))
+			*corrs = lappend(*corrs, node);
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_exists_correlations, corrs);
+}
+
+/* The conditions of a body without one equality, the correlation of it gone */
+static Node *
+gp_slice_exists_strip(Node *quals, OpExpr *corr)
+{
+	if (quals == NULL)
+		return NULL;
+	if ((Node *) corr == quals)
+		return NULL;
+	if (IsA(quals, BoolExpr) && ((BoolExpr *) quals)->boolop == AND_EXPR)
+	{
+		List	   *kept = NIL;
+		ListCell   *lc;
+
+		foreach(lc, ((BoolExpr *) quals)->args)
+		{
+			Node	   *arg = gp_slice_exists_strip(lfirst(lc), corr);
+
+			if (arg != NULL)
+				kept = lappend(kept, arg);
+		}
+		if (kept == NIL)
+			return NULL;
+		if (list_length(kept) == 1)
+			return linitial(kept);
+		((BoolExpr *) quals)->args = kept;
+		return quals;
+	}
+	return quals;
+}
+
+/*
+ * Whether the body of an existence turns into one branch of a union of the
+ * columns the correlations name: a plain select of joins, no aggregates of
+ * its own, one column of the outer query in its conditions, no volatile
+ * function that the one evaluation of the union would run once instead of
+ * once a row.  The column of the outer query and the column of the body
+ * come back
+ */
+static bool
+gp_slice_exists_body(Query *body, Var **outer, Var **inner)
+{
+	List	   *corrs = NIL;
+	List	   *outers = NIL;
+	OpExpr	   *corr;
+	Var		   *o;
+	Var		   *i;
+	ListCell   *lc;
+
+	if (body == NULL || !IsA(body, Query) ||
+		body->commandType != CMD_SELECT ||
+		body->hasAggs || body->hasWindowFuncs || body->hasSubLinks ||
+		body->hasRowSecurity || body->setOperations != NULL ||
+		body->cteList != NIL || body->groupClause != NIL ||
+		body->groupingSets || body->windowClause != NIL ||
+		body->distinctClause != NIL || body->sortClause != NIL ||
+		body->havingQual != NULL || body->limitCount != NULL ||
+		body->limitOffset != NULL || body->jointree == NULL ||
+		contain_volatile_functions(body->jointree->quals))
+		return false;
+	gp_slice_exists_correlations(body->jointree->quals, &corrs);
+	if (list_length(corrs) != 1)
+		return false;
+	corr = linitial(corrs);
+	o = (Var *) linitial(corr->args);
+	i = (Var *) lsecond(corr->args);
+	if (o->varlevelsup == 0)
+	{
+		o = (Var *) lsecond(corr->args);
+		i = (Var *) linitial(corr->args);
+	}
+	if (i->varlevelsup != 0 || i->varattno <= 0)
+		return false;
+	gp_slice_exists_outer_walker(body->jointree->quals, &outers);
+	foreach(lc, outers)
+	{
+		Var		   *v = lfirst(lc);
+
+		if (v->varno != o->varno || v->varattno != o->varattno ||
+			v->varlevelsup != o->varlevelsup || v->vartype != o->vartype)
+			return false;
+	}
+	*outer = o;
+	*inner = i;
+	return true;
+}
+
+/*
+ * One conjunct of the conditions of the query, whose sublinks name one
+ * column of the query alone, turns into one condition of the ANY kind over
+ * the union of the columns of the bodies: the OR of existences reads one
+ * hashed scan of the union, and the negations of the existences read its
+ * negation, instead of one evaluation of a subplan a row.  The columns of
+ * the branches keep a condition of their own, that a null of a branch not
+ * turn the negation of the existence away from a row it answers
+ */
+static bool
+gp_slice_exists_any_conj(Node *conj, Node **replacement)
+{
+	List	   *subs = NIL;
+	List	   *branches = NIL;
+	Var		   *outer = NULL;
+	Var		   *inner = NULL;
+	OpExpr	   *corr;
+	OpExpr	   *combine;
+	Param	   *param;
+	Oid			opno;
+	SubLink    *any;
+	Query	   *unionquery;
+	bool		negated = false;
+	ListCell   *lc;
+	int			p;
+
+	if (IsA(conj, BoolExpr) && ((BoolExpr *) conj)->boolop == OR_EXPR)
+	{
+		foreach(lc, ((BoolExpr *) conj)->args)
+		{
+			Node	   *arg = lfirst(lc);
+
+			if (!IsA(arg, SubLink) ||
+				((SubLink *) arg)->subLinkType != EXISTS_SUBLINK)
+				return false;
+			subs = lappend(subs, arg);
+		}
+	}
+	else if (IsA(conj, BoolExpr) && ((BoolExpr *) conj)->boolop == AND_EXPR)
+	{
+		foreach(lc, ((BoolExpr *) conj)->args)
+		{
+			Node	   *arg = lfirst(lc);
+			BoolExpr   *notexpr;
+
+			if (!IsA(arg, BoolExpr) || ((BoolExpr *) arg)->boolop != NOT_EXPR ||
+				list_length(((BoolExpr *) arg)->args) != 1 ||
+				!IsA(linitial(((BoolExpr *) arg)->args), SubLink))
+				return false;
+			notexpr = (BoolExpr *) arg;
+			if (((SubLink *) linitial(notexpr->args))->subLinkType !=
+				EXISTS_SUBLINK)
+				return false;
+			negated = true;
+			subs = lappend(subs, linitial(notexpr->args));
+		}
+	}
+	else
+		return false;
+	if (list_length(subs) < 2)
+		return false;
+
+	foreach(lc, subs)
+	{
+		SubLink    *sub = lfirst(lc);
+		Var		   *o;
+		Var		   *i;
+
+		if (!gp_slice_exists_body((Query *) sub->subselect, &o, &i))
+			return false;
+		if (outer == NULL)
+		{
+			outer = o;
+			inner = i;
+		}
+		else if (outer->varno != o->varno || outer->varattno != o->varattno ||
+				 outer->varlevelsup != o->varlevelsup ||
+				 i->vartype != inner->vartype ||
+				 i->vartypmod != inner->vartypmod)
+			return false;
+	}
+
+	if (outer->vartype != inner->vartype ||
+		outer->vartypmod != inner->vartypmod)
+		return false;
+
+	foreach(lc, subs)
+	{
+		SubLink    *sub = lfirst(lc);
+		Query	   *branch = (Query *) copyObject(sub->subselect);
+		List	   *corrs = NIL;
+		NullTest   *nullt;
+		Var		   *local;
+
+		gp_slice_exists_correlations(branch->jointree->quals, &corrs);
+		corr = linitial(corrs);
+		local = (Var *) linitial(corr->args);
+		if (local->varlevelsup > 0)
+			local = (Var *) lsecond(corr->args);
+		branch->jointree->quals =
+			gp_slice_exists_strip(branch->jointree->quals, corr);
+		nullt = makeNode(NullTest);
+		nullt->arg = (Expr *) copyObject(local);
+		nullt->nulltesttype = IS_NOT_NULL;
+		nullt->argisrow = false;
+		nullt->location = -1;
+		branch->jointree->quals = branch->jointree->quals != NULL ?
+			(Node *) make_ands_explicit(list_make2(branch->jointree->quals,
+												   (Node *) nullt)) :
+			(Node *) nullt;
+		branch->targetList = list_make1(makeTargetEntry((Expr *) copyObject(local),
+														1, "gp_col",
+														false));
+		branches = lappend(branches, branch);
+	}
+
+	/*
+	 * The union of the branches, read back through the parser: the query
+	 * of the union carries the shape of the branches of one column the
+	 * planner reads hashed once
+	 */
+	{
+		StringInfoData u;
+
+		initStringInfo(&u);
+		for (p = 0; p < list_length(branches); p++)
+			appendStringInfo(&u, "%s%s",
+							 p > 0 ? " UNION " : "",
+							 pg_get_querydef(list_nth(branches, p), false));
+		unionquery = parse_analyze_fixedparams(
+			linitial(pg_parse_query(u.data)), u.data, NULL, 0, NULL);
+	}
+	/*
+	 * The condition of the ANY kind, the way the parser reads it: the
+	 * column of the query on one side of the equality, and a parameter of
+	 * the subquery output on the other
+	 */
+	opno = LookupOperName(NULL, list_make1(makeString("=")),
+						  outer->vartype, inner->vartype, true, -1);
+	if (!OidIsValid(opno) || !OidIsValid(get_opcode(opno)))
+		return false;
+	param = makeNode(Param);
+	param->paramkind = PARAM_SUBLINK;
+	param->paramid = 1;
+	param->paramtype = inner->vartype;
+	param->paramtypmod = inner->vartypmod;
+	param->paramcollid = exprCollation((Node *) inner);
+	param->location = -1;
+	combine = makeNode(OpExpr);
+	combine->opno = opno;
+	combine->opfuncid = get_opcode(opno);
+	combine->opresulttype = BOOLOID;
+	combine->opcollid = InvalidOid;
+	combine->inputcollid = exprCollation((Node *) inner) != InvalidOid ?
+		exprCollation((Node *) inner) : exprCollation((Node *) outer);
+	combine->location = -1;
+	any = makeNode(SubLink);
+	any->subLinkType = ANY_SUBLINK;
+	any->subLinkId = 0;
+	any->location = -1;
+	any->operName = NIL;
+	any->testexpr = (Node *) copyObject(outer);
+	((Var *) any->testexpr)->varlevelsup = 0;
+	any->subselect = (Node *) unionquery;
+	combine->args = list_make2(any->testexpr, (Node *) param);
+	any->testexpr = (Node *) combine;
+	if (negated)
+	{
+		BoolExpr   *notexpr = makeNode(BoolExpr);
+
+		notexpr->boolop = NOT_EXPR;
+		notexpr->args = list_make1(any);
+		notexpr->location = -1;
+		*replacement = (Node *) notexpr;
+	}
+	else
+		*replacement = (Node *) any;
+	return true;
+}
+
+/*
+ * The conjuncts of the conditions of the query, the OR of existences and
+ * the negations of existences among them, turn into conditions of the ANY
+ * kind over the unions of the columns of their bodies, the way the
+ * planner of the query reads them hashed once instead of a subplan a row.
+ * The subqueries of the query turn their own sublinks the same way
+ */
+void
+gp_slice_exists_any(Query *parse)
+{
+	List	   *snapshot;
+	ListCell   *lc;
+
+	if (parse->jointree == NULL)
+		return;
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+			gp_slice_exists_any(rte->subquery);
+	}
+	if (parse->jointree->quals == NULL)
+		return;
+	if (IsA(parse->jointree->quals, BoolExpr) &&
+		((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
+		snapshot = list_copy(((BoolExpr *) parse->jointree->quals)->args);
+	else
+		snapshot = list_make1(parse->jointree->quals);
+	foreach(lc, snapshot)
+	{
+		Node	   *old = lfirst(lc);
+		Node	   *replacement = NULL;
+
+		if (!gp_slice_exists_any_conj(old, &replacement))
+			continue;
+		if (parse->jointree->quals == old)
+			parse->jointree->quals = replacement;
+		else if (IsA(parse->jointree->quals, BoolExpr) &&
+				 ((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
+		{
+			ListCell   *lr;
+
+			foreach(lr, ((BoolExpr *) parse->jointree->quals)->args)
+			{
+				if (lfirst(lr) == old)
+				{
+					lfirst(lr) = replacement;
+					break;
+				}
+			}
+		}
+		parse->hasSubLinks = true;
+	}
 }
 
 /*

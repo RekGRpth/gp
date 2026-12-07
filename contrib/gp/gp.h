@@ -189,6 +189,7 @@ extern void gp_stats_refresh(Node *parsetree);
 
 /* slice.c */
 extern void gp_slice_unnest(Query *parse);
+extern void gp_slice_exists_any(Query *parse);
 extern void gp_slice_scalarize(Query *parse);
 
 /* move.c */
