@@ -52,8 +52,10 @@
 #include "miscadmin.h"
 #include "replication/message.h"
 #include "storage/condition_variable.h"
+#include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "storage/waiteventset.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
@@ -1897,8 +1899,81 @@ gp_query_end(GpQuery *query, bool cancel)
 }
 
 /*
+ * Wait until one of the connections that still stream holds data, and read
+ * every connection that does: the queries of the segments keep streaming
+ * all the same, so no query stalls on a socket full of rows while the
+ * backend reads another.  done marks the connections whose results are all
+ * read; a null connection counts as read.  The connections whose sockets
+ * the wait has read are reported in fired, to fetch their results while
+ * the data stands ready
+ */
+void
+gp_connections_wait(const GpSegment *segments, PGconn **conns,
+					const bool *done, bool *fired, int nsegments,
+					uint32 wait_event_info)
+{
+	WaitEventSet *wes = CreateWaitEventSet(CurrentResourceOwner,
+										   nsegments + 2);
+	WaitEvent  *events = palloc_array(WaitEvent, nsegments + 2);
+	int			nevents;
+
+	if (fired != NULL)
+		MemSet(fired, 0, nsegments * sizeof(bool));
+
+	/* The postmaster dying ends the statement at once */
+	AddWaitEventToSet(wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
+
+	/* An interrupt wakes the drain before any socket does */
+	AddWaitEventToSet(wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+	for (int i = 0; i < nsegments; i++)
+	{
+		if (done[i] || conns[i] == NULL)
+			continue;
+		AddWaitEventToSet(wes, WL_SOCKET_READABLE, PQsocket(conns[i]),
+						  NULL, (void *) (intptr_t) i);
+	}
+	nevents = WaitEventSetWait(wes, -1, events, nsegments + 2,
+							   wait_event_info);
+
+	for (int e = 0; e < nevents; e++)
+	{
+		if ((events[e].events & WL_LATCH_SET) != 0)
+		{
+			ResetLatch(MyLatch);
+			CHECK_FOR_INTERRUPTS();
+		}
+	}
+
+	for (int e = 0; e < nevents; e++)
+	{
+		int			i;
+
+		if ((events[e].events & WL_SOCKET_READABLE) == 0)
+			continue;
+		i = (int) (intptr_t) events[e].user_data;
+		if (!PQconsumeInput(conns[i]))
+			ereport(ERROR,
+					errcode(ERRCODE_CONNECTION_FAILURE),
+					errmsg("lost the connection to segment %d at %s:%d",
+						   segments[i].segment_id, segments[i].host,
+						   segments[i].port),
+					errdetail_internal("%s",
+									   pchomp(PQerrorMessage(conns[i]))));
+		if (fired != NULL)
+			fired[i] = true;
+	}
+
+	FreeWaitEventSet(wes);
+	pfree(events);
+}
+
+/*
  * The next row of a query as a result, to be cleared by the caller, or NULL
- * when all segments are done
+ * when all segments are done.  The rows of a segment come whole, in the
+ * order of the segments, while the queries of the segments left stream all
+ * the same: when one holds no row ready, the wait reads every connection
+ * that has data, so no segment stalls on a socket full of rows while the
+ * coordinator reads another
  */
 PGresult *
 gp_query_next(GpQuery *query)
@@ -1922,13 +1997,48 @@ gp_query_next(GpQuery *query)
 			res = query->first[query->current];
 			query->first[query->current] = NULL;
 		}
-		else
-			res = libpqsrv_get_result(entry->conn, wait_event_result);
-		if (res == NULL)
+		else if (!PQisBusy(entry->conn))
 		{
-			/* All results of the segment are read */
-			entry->busy = false;
-			query->current++;
+			/* The next result of the query stands ready in libpq */
+			res = PQgetResult(entry->conn);
+			if (res == NULL)
+			{
+				/* All results of the segment are read */
+				if (PQstatus(entry->conn) == CONNECTION_BAD)
+					ereport(ERROR,
+							errcode(ERRCODE_CONNECTION_FAILURE),
+							errmsg("lost the connection to segment %d at %s:%d",
+								   segment->segment_id, segment->host,
+								   segment->port),
+							errdetail_internal("%s",
+											   pchomp(PQerrorMessage(entry->conn))));
+				entry->busy = false;
+				query->current++;
+				continue;
+			}
+		}
+		else
+		{
+			/*
+			 * The query of the segment holds no result ready yet.  The
+			 * queries of the segments left keep streaming all the same:
+			 * wait until one of their connections has data, and read
+			 * every connection that does
+			 */
+			PGconn	  **conns = palloc_array(PGconn *, query->nsegments);
+			bool	   *done = palloc_array(bool, query->nsegments);
+
+			for (int i = 0; i < query->nsegments; i++)
+			{
+				GpConnection *next = hash_search(connections,
+												 &query->segments[i].segment_id,
+												 HASH_FIND, NULL);
+
+				conns[i] = next != NULL ? next->conn : NULL;
+				done[i] = i < query->current;
+			}
+			gp_connections_wait(query->segments, conns, done, NULL,
+								query->nsegments, wait_event_result);
 			continue;
 		}
 

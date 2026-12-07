@@ -133,9 +133,12 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	Oid		   *ioparam;
 	PGconn	  **conns;
 	bool	   *local;
+	bool	   *read;
+	bool	   *fired;
 	char	   *setup = NULL;
 	char		port[12];
 	int			requester;
+	int			nread;
 	StringInfoData sql;
 	MemoryContext rowcxt;
 	TupleTableSlot *loadslot;
@@ -283,53 +286,160 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 		rowcxt = AllocSetContextCreate(CurrentMemoryContext, "motion row",
 									   ALLOCSET_DEFAULT_SIZES);
 		loadslot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
-		for (int i = 0; i < nsegments; i++)
+		read = palloc0_array(bool, nsegments);
+		fired = palloc0_array(bool, nsegments);
+		nread = 0;
+		while (nread < nsegments)
 		{
-			while ((res = libpqsrv_get_result(conns[i], gp_motion_event())) != NULL)
+			/*
+			 * The rows of the peers, whichever connection has one ready: the
+			 * pulls of the peers keep streaming all the same, the way the
+			 * dispatch reads the segments, so no peer stalls on a socket
+			 * full of rows while the pull reads another
+			 */
+			for (int i = 0; i < nsegments; i++)
 			{
 				MemoryContext oldcontext;
 
-				CHECK_FOR_INTERRUPTS();
-
-				if (PQresultStatus(res) == PGRES_TUPLES_OK)
-				{
-					PQclear(res);
+				if (read[i])
 					continue;
-				}
-				if (PQresultStatus(res) != PGRES_SINGLE_TUPLE)
-					ereport(ERROR,
-							errcode(ERRCODE_CONNECTION_FAILURE),
-							errmsg("segment %d returned an error",
-								   wanted[i].segment_id),
-							errdetail_internal("%s",
-											   pchomp(PQresultErrorMessage(res))));
-				ExecClearTuple(loadslot);
-				oldcontext = MemoryContextSwitchTo(rowcxt);
-				for (int a = 0; a < natts; a++)
+				while (!PQisBusy(conns[i]))
 				{
-					StringInfoData buf;
-
-					loadslot->tts_isnull[a] = true;
-					loadslot->tts_values[a] = (Datum) 0;
-					if (PQgetisnull(res, 0, a))
+					CHECK_FOR_INTERRUPTS();
+					res = PQgetResult(conns[i]);
+					if (res == NULL)
+					{
+						/* All results of the peer are read */
+						if (PQstatus(conns[i]) == CONNECTION_BAD)
+							ereport(ERROR,
+									errcode(ERRCODE_CONNECTION_FAILURE),
+									errmsg("lost the connection to segment %d at %s:%d",
+										   wanted[i].segment_id, wanted[i].host,
+										   wanted[i].port),
+									errdetail_internal("%s",
+													   pchomp(PQerrorMessage(conns[i]))));
+						read[i] = true;
+						nread++;
+						break;
+					}
+					if (PQresultStatus(res) == PGRES_TUPLES_OK)
+					{
+						PQclear(res);
 						continue;
+					}
+					if (PQresultStatus(res) != PGRES_SINGLE_TUPLE)
+						ereport(ERROR,
+								errcode(ERRCODE_CONNECTION_FAILURE),
+								errmsg("segment %d returned an error",
+									   wanted[i].segment_id),
+								errdetail_internal("%s",
+												   pchomp(PQresultErrorMessage(res))));
+					ExecClearTuple(loadslot);
+					oldcontext = MemoryContextSwitchTo(rowcxt);
+					for (int a = 0; a < natts; a++)
+					{
+						StringInfoData buf;
 
-					/* libpq ends every value with a zero byte, as the receive functions expect */
-					buf.data = PQgetvalue(res, 0, a);
-					buf.len = PQgetlength(res, 0, a);
-					buf.maxlen = buf.len + 1;
-					buf.cursor = 0;
-					loadslot->tts_values[a] = ReceiveFunctionCall(&recvfns[a],
-																 &buf,
-																 ioparam[a],
-																 TupleDescAttr(tupdesc, a)->atttypmod);
-					loadslot->tts_isnull[a] = false;
+						loadslot->tts_isnull[a] = true;
+						loadslot->tts_values[a] = (Datum) 0;
+						if (PQgetisnull(res, 0, a))
+							continue;
+
+						/* libpq ends every value with a zero byte, as the receive functions expect */
+						buf.data = PQgetvalue(res, 0, a);
+						buf.len = PQgetlength(res, 0, a);
+						buf.maxlen = buf.len + 1;
+						buf.cursor = 0;
+						loadslot->tts_values[a] = ReceiveFunctionCall(&recvfns[a],
+																	 &buf,
+																	 ioparam[a],
+																	 TupleDescAttr(tupdesc, a)->atttypmod);
+						loadslot->tts_isnull[a] = false;
+					}
+					ExecStoreVirtualTuple(loadslot);
+					tuplestore_puttupleslot(store, loadslot);
+					MemoryContextSwitchTo(oldcontext);
+					MemoryContextReset(rowcxt);
+					PQclear(res);
 				}
-				ExecStoreVirtualTuple(loadslot);
-				tuplestore_puttupleslot(store, loadslot);
-				MemoryContextSwitchTo(oldcontext);
-				MemoryContextReset(rowcxt);
-				PQclear(res);
+			}
+
+			if (nread < nsegments)
+			{
+				gp_connections_wait(wanted, conns, read, fired, nsegments,
+									gp_motion_event());
+
+				/*
+				 * The peers the wait read hold their results in libpq now:
+				 * fetch them at once, for the wait holds nothing more until
+				 * one of the peers streams again
+				 */
+				for (int i = 0; i < nsegments; i++)
+				{
+					MemoryContext oldcontext;
+
+					if (!fired[i] || read[i])
+						continue;
+					while (!PQisBusy(conns[i]))
+					{
+						CHECK_FOR_INTERRUPTS();
+						res = PQgetResult(conns[i]);
+						if (res == NULL)
+						{
+							/* All results of the peer are read */
+							if (PQstatus(conns[i]) == CONNECTION_BAD)
+								ereport(ERROR,
+										errcode(ERRCODE_CONNECTION_FAILURE),
+										errmsg("lost the connection to segment %d at %s:%d",
+											   wanted[i].segment_id, wanted[i].host,
+											   wanted[i].port),
+										errdetail_internal("%s",
+														   pchomp(PQerrorMessage(conns[i]))));
+							read[i] = true;
+							nread++;
+							break;
+						}
+						if (PQresultStatus(res) == PGRES_TUPLES_OK)
+						{
+							PQclear(res);
+							continue;
+						}
+						if (PQresultStatus(res) != PGRES_SINGLE_TUPLE)
+							ereport(ERROR,
+									errcode(ERRCODE_CONNECTION_FAILURE),
+									errmsg("segment %d returned an error",
+										   wanted[i].segment_id),
+									errdetail_internal("%s",
+													   pchomp(PQresultErrorMessage(res))));
+						ExecClearTuple(loadslot);
+						oldcontext = MemoryContextSwitchTo(rowcxt);
+						for (int a = 0; a < natts; a++)
+						{
+							StringInfoData buf;
+
+							loadslot->tts_isnull[a] = true;
+							loadslot->tts_values[a] = (Datum) 0;
+							if (PQgetisnull(res, 0, a))
+								continue;
+
+							/* libpq ends every value with a zero byte, as the receive functions expect */
+							buf.data = PQgetvalue(res, 0, a);
+							buf.len = PQgetlength(res, 0, a);
+							buf.maxlen = buf.len + 1;
+							buf.cursor = 0;
+							loadslot->tts_values[a] = ReceiveFunctionCall(&recvfns[a],
+																		 &buf,
+																		 ioparam[a],
+																		 TupleDescAttr(tupdesc, a)->atttypmod);
+							loadslot->tts_isnull[a] = false;
+						}
+						ExecStoreVirtualTuple(loadslot);
+						tuplestore_puttupleslot(store, loadslot);
+						MemoryContextSwitchTo(oldcontext);
+						MemoryContextReset(rowcxt);
+						PQclear(res);
+					}
+				}
 			}
 		}
 		ExecDropSingleTupleTableSlot(loadslot);
