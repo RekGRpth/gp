@@ -2057,6 +2057,7 @@ typedef struct GpUnionBranch
 	int			nrtes;			/* the entries of the range table of the branch */
 	int			offset;			/* the entries of the branch in the statement */
 	Query	   *raw;			/* a copy of the branch, NULL when not answerable */
+	bool		ctemulti;		/* the branch is a join of the answers */
 } GpUnionBranch;
 
 /* Whether every operation of the tree is UNION ALL */
@@ -2128,7 +2129,8 @@ gp_slice_union_all_tree(Query *parse, Node *node, List **rtis)
  * NIL when no branch is answerable.
  */
 static List *
-gp_slice_union_branches_of(Query *query, bool union_all)
+gp_slice_union_branches_of(Query *query, bool union_all,
+							   List *outer_ctes, int cte_depth)
 {
 	List	   *rtis = NIL;
 	List	   *branches = NIL;
@@ -2152,7 +2154,54 @@ gp_slice_union_branches_of(Query *query, bool union_all)
 		 * statement does not reach them: such a branch keeps the plan
 		 * of the coordinator
 		 */
-		if (!rte->subquery->hasSubLinks &&
+		/*
+		 * A branch that reads the answers of the CTEs of the query,
+		 * joined the way the answers join by one fragment: the CTEs of
+		 * the query ride on the branch, and its references point that
+		 * many levels up to them.  A reference of any other level keeps
+		 * the branch unread.  The machinery of the answers reads the
+		 * branch before the machinery of the joins: a join of the
+		 * answers broadcast would aggregate the share of one segment
+		 * alone
+		 */
+		if (!rte->subquery->hasSubLinks && outer_ctes != NIL)
+		{
+			Query	   *braw = gp_slice_query_copy(rte->subquery);
+			ListCell   *lr;
+			bool		mine = true;
+
+			foreach(lr, braw->rtable)
+			{
+				RangeTblEntry *r = lfirst_node(RangeTblEntry, lr);
+
+				if (r->rtekind == RTE_CTE &&
+					(r->self_reference || r->ctelevelsup != cte_depth))
+				{
+					mine = false;
+					break;
+				}
+			}
+			if (mine)
+			{
+				braw->cteList = copyObject(outer_ctes);
+				foreach(lr, braw->rtable)
+				{
+					RangeTblEntry *r = lfirst_node(RangeTblEntry, lr);
+
+					if (r->rtekind == RTE_CTE)
+						r->ctelevelsup = 0;
+				}
+				/*
+				 * Only a join of the answers pairs the rows on the
+					 * segments: a lone answer read by one segment would
+					 * aggregate its share alone
+					 */
+				branch->raw = gp_slice_ctemulti_join_query(braw);
+				branch->ctemulti = branch->raw != NULL;
+				sliceable = sliceable || branch->raw != NULL;
+			}
+		}
+		if (branch->raw == NULL && !rte->subquery->hasSubLinks &&
 			(gp_slice_agg_query(rte->subquery) != NULL ||
 			 gp_slice_join_query(rte->subquery) != NULL))
 		{
@@ -2178,7 +2227,7 @@ gp_slice_union_branches_query(Query *parse)
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
 		return NIL;
 	if (parse->setOperations != NULL)
-		return gp_slice_union_branches_of(parse, false);
+		return gp_slice_union_branches_of(parse, false, parse->cteList, 1);
 	if (!IsA(parse->jointree, FromExpr) ||
 		list_length(parse->jointree->fromlist) != 1 ||
 		!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
@@ -2188,7 +2237,8 @@ gp_slice_union_branches_query(Query *parse)
 	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
 		rte->subquery->setOperations == NULL)
 		return NIL;
-	return gp_slice_union_branches_of(rte->subquery, true);
+	return gp_slice_union_branches_of(rte->subquery, true,
+									  parse->cteList, 2);
 }
 
 /* Whether the FROM clause reads the appendrel of a flattened UNION ALL */
@@ -2523,13 +2573,15 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 			branch->raw = NULL;
 			continue;
 		}
-		gp_slice_union_remap(branch->raw, stmt, branch->offset);
+		if (!branch->ctemulti)
+			gp_slice_union_remap(branch->raw, stmt, branch->offset);
 	}
 
-	/* The append of the branches, below the sort and the limit of the union */
+	/* The append of the branches, below the sort and the limit of the
+	 * union and below the aggregate that finishes over its answer */
 	plan = plantree;
 	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
-							IsA(plan, Result)))
+							IsA(plan, Result) || IsA(plan, Agg)))
 		plan = plan->lefttree;
 	if (plan == NULL || !IsA(plan, Append))
 		return false;
@@ -2542,14 +2594,17 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 	{
 		GpUnionBranch *branch = list_nth(branches, i);
 		PlannedStmt sub;
-		Query	   *cand;
+		Query	   *cand = NULL;
 		bool		done = false;
 
 		if (branch->raw != NULL)
 		{
 			memcpy(&sub, stmt, sizeof(PlannedStmt));
 			sub.planTree = lfirst(lc);
-			cand = gp_slice_agg_query(branch->raw);
+			if (branch->ctemulti)
+				done = gp_slice_ctemulti_plan(branch->raw, &sub);
+			if (!done)
+				cand = gp_slice_agg_query(branch->raw);
 			if (cand != NULL)
 				done = gp_slice_agg_plan(cand, branch->raw, &sub);
 			if (!done)
@@ -2775,12 +2830,70 @@ gp_slice_from_union_apply(Query *parse, List *branches, PlannedStmt *stmt)
 		leaf = rt_fetch(offset + branch->leaf_rti, parse->rtable);
 		if (leaf->rtekind != RTE_SUBQUERY || leaf->subquery == NULL)
 			continue;
-		branch->raw = gp_slice_query_copy(leaf->subquery);
+		/*
+		 * A branch that reads the answers of the CTEs of the query, or
+		 * their bodies the rewriter has inlined, joined the way the
+		 * answers join by one fragment: the CTEs of the query ride on
+		 * the branch, and its references point one level up to them.
+		 * The machinery of the answers reads the branch before the
+		 * machinery of the joins: a join of the answers broadcast would
+		 * aggregate the share of one segment alone
+		 */
+		{
+			Query	   *braw = gp_slice_query_copy(leaf->subquery);
+			ListCell   *lr;
+			bool		mine = true;
+
+			foreach(lr, braw->rtable)
+			{
+				RangeTblEntry *r = lfirst_node(RangeTblEntry, lr);
+
+				if (r->rtekind == RTE_CTE &&
+					(r->self_reference || r->ctelevelsup != 1))
+				{
+					mine = false;
+					break;
+				}
+			}
+			if (mine)
+			{
+				if (parse->cteList != NIL)
+				{
+					braw->cteList = copyObject(parse->cteList);
+					foreach(lr, braw->rtable)
+					{
+						RangeTblEntry *r = lfirst_node(RangeTblEntry, lr);
+
+						if (r->rtekind == RTE_CTE)
+							r->ctelevelsup = 0;
+					}
+				}
+				branch->raw = gp_slice_ctemulti_query(braw);
+				branch->ctemulti = branch->raw != NULL;
+			}
+		}
+		if (branch->raw == NULL)
+			branch->raw = gp_slice_query_copy(leaf->subquery);
 		if (branch->raw == NULL)
 			continue;
+		if (branch->ctemulti)
+		{
+			PlannedStmt sub;
+
+			memcpy(&sub, stmt, sizeof(PlannedStmt));
+			sub.planTree = lfirst(lc);
+			if (gp_slice_ctemulti_plan(branch->raw, &sub))
+			{
+				lfirst(lc) = sub.planTree;
+				gp_slice_union_branch_rename(sub.planTree,
+											 offset + branch->leaf_rti);
+				replaced = true;
+			}
+			continue;
+		}
 		replaced |= gp_slice_setop_branch_apply(branch->raw, stmt,
-											(Plan **) &lfirst(lc),
-											offset + branch->leaf_rti);
+										(Plan **) &lfirst(lc),
+										offset + branch->leaf_rti);
 	}
 	return replaced;
 }
@@ -2880,7 +2993,8 @@ gp_slice_cte_slices_query(Query *parse)
 			if (body->setOperations != NULL)
 			{
 				bool		union_all = gp_slice_setop_all_union(body->setOperations);
-				List	   *branches = gp_slice_union_branches_of(body, union_all);
+				List	   *branches = gp_slice_union_branches_of(body, union_all,
+												   NIL, 0);
 
 				if (branches != NIL)
 				{
@@ -13795,7 +13909,7 @@ gp_slice_selfjoin_analyze(Query *parse, List **branches_p, Query **body_p,
 	{
 		if (!gp_slice_setop_all_union(body->setOperations))
 			return false;
-		branches = gp_slice_union_branches_of(body, true);
+		branches = gp_slice_union_branches_of(body, true, NIL, 0);
 	}
 	else
 	{
@@ -14460,6 +14574,7 @@ typedef struct GpCtemultiCte
 } GpCtemultiCte;
 
 /*
+
  * Whether the query pairs the answers of two aggregates or more, each the
  * body of its own CTE: the references of the FROM name those CTEs and
  * nothing else, the equalities pair one column of them all, the column is
@@ -14693,15 +14808,15 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		else if (rte->rtekind == RTE_SUBQUERY)
 		{
 			body = rte->subquery;
-			m->refname = rte->eref != NULL &&
-				rte->eref->aliasname != NULL ?
-				pstrdup(rte->eref->aliasname) : NULL;
-			if (m->refname == NULL)
-			{
-				{
-				return false;
-				}
-			}
+			/*
+			 * A reference the rewriter has built carries no name of its
+			 * own, as the inlined body of a CTE: the fragment names the
+			 * answer by the place of the reference
+			 */
+			if (rte->eref != NULL && rte->eref->aliasname != NULL)
+				m->refname = pstrdup(rte->eref->aliasname);
+			else
+				m->refname = psprintf("ref%d", rti);
 		}
 		else
 			return false;
@@ -14846,6 +14961,29 @@ gp_slice_ctemulti_query(Query *parse)
 
 	if (!gp_slice_ctemulti_analyze(parse, &ctes))
 		return NULL;
+	return gp_slice_query_copy(parse);
+}
+
+/*
+ * The same, for a branch of a union: only a join of the answers
+ * pairs the rows on the segments, and a lone answer read by one
+ * segment would aggregate its share alone
+ */
+Query *
+gp_slice_ctemulti_join_query(Query *parse)
+{
+	List	   *ctes;
+	ListCell   *lc;
+
+	if (!gp_slice_ctemulti_analyze(parse, &ctes))
+		return NULL;
+	foreach(lc, ctes)
+	{
+		GpCtemultiCte *m = (GpCtemultiCte *) lfirst(lc);
+
+		if (m->pairposs == NIL)
+			return NULL;
+	}
 	return gp_slice_query_copy(parse);
 }
 
