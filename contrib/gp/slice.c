@@ -12823,10 +12823,14 @@ gp_slice_selfjoin_leaves(Node *node, List **rtis, List **quals)
  * expressions of its list included, and the analysis and the fragment read
  * the join through it the same way.  A wrapper of any other kind stops
  * the walk: the join stays behind it, and nothing below is read.  The
- * range table comes back through the second argument, that of the query
- * when no wrapper opens, and the number of the wrappers opened through the
- * third: a CTE of the list is that many levels above the references of the
- * join, for a wrapper of the walk carries no list of its own
+ * condition of the query itself rides above the first wrapper, and the
+ * fragment carries it as it is, so the walk opens the first wrapper under
+ * it as well; a condition of any level between the wrappers stops the
+ * walk, for a wrapper that filters is not plain.  The range table comes
+ * back through the second argument, that of the query when no wrapper
+ * opens, and the number of the wrappers opened through the third: a CTE
+ * of the list is that many levels above the references of the join, for a
+ * wrapper of the walk carries no list of its own
  */
 static FromExpr *
 gp_slice_selfjoin_from(Query *parse, List **rtable_p, int *depth_p)
@@ -12834,10 +12838,12 @@ gp_slice_selfjoin_from(Query *parse, List **rtable_p, int *depth_p)
 	FromExpr  *from = parse->jointree;
 	List	   *rtable = parse->rtable;
 	int			depth = 0;
+	bool		first = true;
 
 	*rtable_p = rtable;
 	*depth_p = depth;
-	while (from->quals == NULL && list_length(from->fromlist) == 1 &&
+	while ((first || from->quals == NULL) &&
+		   list_length(from->fromlist) == 1 &&
 		   IsA(linitial(from->fromlist), RangeTblRef))
 	{
 		RangeTblRef *ref = linitial_node(RangeTblRef, from->fromlist);
@@ -12861,6 +12867,7 @@ gp_slice_selfjoin_from(Query *parse, List **rtable_p, int *depth_p)
 		from = inner->jointree;
 		rtable = inner->rtable;
 		depth++;
+		first = false;
 		*rtable_p = rtable;
 		*depth_p = depth;
 	}
@@ -14799,11 +14806,18 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 
 		segment_fn = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
 										  CStringGetDatum("gp.segment_id()")));
-		if (from->quals != NULL &&
+
+		/*
+		 * The condition of the query rides in the fragment too, and so do
+		 * the conditions of no level of the walk: a function of the server
+		 * in any of them answers differently on a segment
+		 */
+		if (parse->jointree->quals != NULL &&
+			gp_partial_mutable_walker(parse->jointree->quals, &segment_fn))
+			return false;
+		if (from->quals != NULL && from != parse->jointree &&
 			gp_partial_mutable_walker(from->quals, &segment_fn))
-		{
-					return false;
-		}
+			return false;
 		foreach(lc, parse->targetList)
 		{
 			if (gp_partial_mutable_walker(
