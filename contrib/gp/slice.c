@@ -11421,14 +11421,13 @@ gp_slice_partial_plan(Query *parse, PlannedStmt *stmt)
 		gp_policy_has_coordinator(&policy))
 		return;
 
-	/* The grouping columns lead the answer of the segments */
-	state.aggs = NIL;
-	state.avgs = NIL;
-	state.keys = NIL;
+	/*
+	 * The grouping columns lead the answer of the segments.  The whole
+	 * state zeroes first: a field the list below forgets would read the
+	 * stack, and below_seen and allow_distinct are not on the list
+	 */
+	memset(&state, 0, sizeof(state));
 	state.allow_avg = true;
-	state.npos = 0;
-	state.nextaggno = 0;
-	state.below = NULL;
 	state.ok = true;
 	foreach(lc, parse->groupClause)
 	{
@@ -12176,14 +12175,9 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 		TargetEntry *out;
 		ListCell   *lc4;
 
-		state.ok = true;
-		state.aggs = NIL;
-		state.avgs = NIL;
-		state.keys = NIL;
+		memset(&state, 0, sizeof(state));
 		state.allow_avg = true;
-		state.npos = 0;
-		state.nextaggno = 0;
-		state.below = NULL;
+		state.ok = true;
 
 		remote = copyObject(cand->query);
 		gp_partial_walker((Node *) remote->targetList, &state);
@@ -12254,13 +12248,9 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	if (agg->numCols != list_length(original->groupClause))
 		return false;
 
-	state.aggs = NIL;
-	state.avgs = NIL;
-	state.keys = NIL;
-	state.allow_avg = false;
-	state.npos = 0;
-	state.nextaggno = 0;
-	state.below = NULL;
+	/* The whole state zeroes: below_seen and allow_distinct carry no
+	 * entry of their own, and the stack must not answer for them */
+	memset(&state, 0, sizeof(state));
 	state.ok = true;
 	foreach(lc, original->groupClause)
 	{
