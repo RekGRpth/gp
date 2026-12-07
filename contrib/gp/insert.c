@@ -1013,6 +1013,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (IsUnderPostmaster && parse->commandType == CMD_SELECT)
 	{
 		gp_slice_unnest(parse);
+		gp_slice_exists_any(parse);
 		gp_slice_scalarize(parse);
 	}
 
