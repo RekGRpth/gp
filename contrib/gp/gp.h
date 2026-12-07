@@ -171,6 +171,7 @@ extern Query *gp_slice_cte_join_query(Query *parse);
 extern bool gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt);
 extern Query *gp_slice_cte_selfjoin_query(Query *parse);
 extern Query *gp_slice_ctemulti_query(Query *parse);
+extern Query *gp_slice_ctemulti_join_query(Query *parse);
 extern bool gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt);
 extern bool gp_slice_window_plan(Query *parse, PlannedStmt *stmt);
 extern Query *gp_slice_window_query(Query *parse);
