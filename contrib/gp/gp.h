@@ -238,6 +238,9 @@ extern PGresult *gp_query_next(GpQuery *query);
 extern int	gp_query_nsegments(GpQuery *query);
 extern int	gp_query_row_segment(GpQuery *query);
 extern void gp_query_end(GpQuery *query, bool cancel);
+extern void gp_connections_wait(const GpSegment *segments, PGconn **conns,
+								const bool *done, bool *fired, int nsegments,
+								uint32 wait_event_info);
 
 /* Segments may create objects of their own for a command out of a transaction */
 #define GP_NONXACT_LOCAL_DDL 0x01
