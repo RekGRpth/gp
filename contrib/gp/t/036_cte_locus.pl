@@ -212,6 +212,32 @@ is(run($_), run(local_query($_)),
 	"the same answer as on the coordinator: $_")
 	foreach (@selfjoin);
 
+# The join of the references can sit behind a wrapper, a derived table that
+# carries no clause of its own: the analysis and the fragment read the join
+# through it, and the answer comes by one fragment the same way.  A wrapper
+# with a condition or a limit of its own keeps the join behind it: the
+# query answers the way it did before, over the scans of the CTE
+my $wrapped_cte = 'WITH s AS MATERIALIZED (SELECT t.a AS a, u.b AS b, sum(t.v) AS total FROM t JOIN u ON t.b = u.b GROUP BY t.a, u.b)';
+my $wrapped_join = 'SELECT s1.a, s1.b, s2.total FROM s s1 JOIN s s2 ON s1.b = s2.b';
+like(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total"),
+	qr/Remote SQL: WITH/, 'the join of the references answers by one fragment behind a wrapper');
+unlike(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total"),
+	qr/CTE Scan/, 'the wrapper keeps no CteScan on the coordinator');
+like(vplan_for("$wrapped_cte SELECT * FROM (SELECT * FROM ($wrapped_join) y) x ORDER BY a, b, total"),
+	qr/Remote SQL: WITH/, 'the join answers by one fragment behind two wrappers');
+unlike(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join ORDER BY a, b, total) x"),
+	qr/WITH s AS/, 'an order of the wrapper keeps the join behind it');
+unlike(vplan_for("$wrapped_cte SELECT * FROM (SELECT * FROM ($wrapped_join) y LIMIT 2) x"),
+	qr/WITH s AS/, 'a limit of the wrapper keeps the join behind it');
+unlike(vplan_for("$wrapped_cte SELECT * FROM ($wrapped_join) x WHERE a > 1"),
+	qr/WITH s AS/, 'a condition above the wrapper keeps the join behind it');
+is(run("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total"),
+	run(local_query("$wrapped_cte SELECT * FROM ($wrapped_join) x ORDER BY a, b, total")),
+	'the wrapped join answers the same as on the coordinator');
+is(run("$wrapped_cte SELECT * FROM (SELECT * FROM ($wrapped_join) y) x ORDER BY a, b, total"),
+	run(local_query("$wrapped_cte SELECT * FROM (SELECT * FROM ($wrapped_join) y) x ORDER BY a, b, total")),
+	'the join behind two wrappers answers the same as on the coordinator');
+
 my @queries = (
 	'WITH s AS MATERIALIZED (SELECT a, b, v FROM t) SELECT a, b, v FROM s ORDER BY a, b',
 	'WITH s AS MATERIALIZED (SELECT a FROM t) SELECT a FROM s WHERE a > 1 ORDER BY a',

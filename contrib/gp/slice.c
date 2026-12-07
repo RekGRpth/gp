@@ -12815,6 +12815,58 @@ gp_slice_selfjoin_leaves(Node *node, List **rtis, List **quals)
 	}
 }
 
+/*
+ * The FROM the join of the answers lives in, and the range table its
+ * references index.  The join can sit behind wrappers, derived tables that
+ * carry no clause of their own: no condition, no order and no limit, no
+ * grouping and no aggregate.  The planner pulls such a wrapper up, the
+ * expressions of its list included, and the analysis and the fragment read
+ * the join through it the same way.  A wrapper of any other kind stops
+ * the walk: the join stays behind it, and nothing below is read.  The
+ * range table comes back through the second argument, that of the query
+ * when no wrapper opens, and the number of the wrappers opened through the
+ * third: a CTE of the list is that many levels above the references of the
+ * join, for a wrapper of the walk carries no list of its own
+ */
+static FromExpr *
+gp_slice_selfjoin_from(Query *parse, List **rtable_p, int *depth_p)
+{
+	FromExpr  *from = parse->jointree;
+	List	   *rtable = parse->rtable;
+	int			depth = 0;
+
+	*rtable_p = rtable;
+	*depth_p = depth;
+	while (from->quals == NULL && list_length(from->fromlist) == 1 &&
+		   IsA(linitial(from->fromlist), RangeTblRef))
+	{
+		RangeTblRef *ref = linitial_node(RangeTblRef, from->fromlist);
+		RangeTblEntry *rte = rt_fetch(ref->rtindex, rtable);
+		Query	   *inner;
+
+		if (rte->rtekind != RTE_SUBQUERY || rte->lateral ||
+			rte->subquery == NULL)
+			break;
+		inner = rte->subquery;
+		if (inner->commandType != CMD_SELECT || inner->hasAggs ||
+			inner->hasSubLinks || inner->hasWindowFuncs ||
+			inner->hasTargetSRFs || inner->hasRowSecurity ||
+			inner->setOperations != NULL || inner->cteList != NIL ||
+			inner->groupClause != NIL || inner->groupingSets != NIL ||
+			inner->distinctClause != NIL || inner->sortClause != NIL ||
+			inner->limitCount != NULL || inner->limitOffset != NULL ||
+			inner->rowMarks != NIL || inner->jointree == NULL ||
+			!IsA(inner->jointree, FromExpr))
+			break;
+		from = inner->jointree;
+		rtable = inner->rtable;
+		depth++;
+		*rtable_p = rtable;
+		*depth_p = depth;
+	}
+	return from;
+}
+
 /* The walk of the conditions that collects the equalities of the references */
 typedef struct GpSelfjoinAtoms
 {
@@ -14424,6 +14476,9 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	GpSelfjoinAtoms atoms;
 	List	   *pairposs = NIL;
 	List	   *pairtypes = NIL;
+	FromExpr  *from;
+	List	   *rtable;
+	int			depth;
 	ListCell   *lc;
 	ListCell   *lq;
 
@@ -14455,31 +14510,33 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	/*
 	 * The FROM reads the CTEs of the list, one reference each or more, and
 	 * nothing else: the leaves of the tree of the FROM, inner or outer
-	 * joins between them
+	 * joins between them.  The join can live behind a plain wrapper, so
+	 * the references read the range table of the level it lives on
 	 */
-	foreach(lc, parse->jointree->fromlist)
+	from = gp_slice_selfjoin_from(parse, &rtable, &depth);
+	foreach(lc, from->fromlist)
 		gp_slice_selfjoin_leaves(lfirst(lc), &refs, &quals);
 	if (refs == NIL)
-	{
 		return false;
-	}
 
 	foreach(lc, refs)
 	{
-		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), parse->rtable);
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), rtable);
 
 		if (rte->rtekind != RTE_CTE && rte->rtekind != RTE_SUBQUERY)
-		{
-			{
 			return false;
-			}
-		}
+
+		/*
+		 * A CTE of the list sits the wrappers opened above the join: the
+		 * reference reads the list of the query itself, and no list of a
+		 * level between them
+		 */
 		if (rte->lateral || (rte->rtekind == RTE_CTE &&
-			(rte->self_reference || rte->ctelevelsup != 0)))
+			(rte->self_reference || rte->ctelevelsup != depth)))
 			return false;
 	}
-	if (parse->jointree->quals != NULL)
-		quals = lappend(quals, parse->jointree->quals);
+	if (from->quals != NULL)
+		quals = lappend(quals, from->quals);
 
 	/*
 	 * The columns the references pair by: every equality pairs the same
@@ -14591,7 +14648,7 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	 */
 	foreach_int(rti, refs)
 	{
-		RangeTblEntry *rte = rt_fetch(rti, parse->rtable);
+		RangeTblEntry *rte = rt_fetch(rti, rtable);
 		GpCtemultiCte *m;
 		GpUnionBranch *branch;
 		Query	   *body;
@@ -14742,8 +14799,8 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 
 		segment_fn = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
 										  CStringGetDatum("gp.segment_id()")));
-		if (parse->jointree->quals != NULL &&
-			gp_partial_mutable_walker(parse->jointree->quals, &segment_fn))
+		if (from->quals != NULL &&
+			gp_partial_mutable_walker(from->quals, &segment_fn))
 		{
 					return false;
 		}
@@ -14958,6 +15015,9 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		Query	   *dep = copyObject(original);
 		List	   *refs = NIL;
 		List	   *refquals = NIL;
+		FromExpr  *from;
+		List	   *rtable;
+		int			depth;
 		ListCell   *lt;
 
 		dep->cteList = NIL;
@@ -14965,7 +15025,13 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		dep->limitCount = NULL;
 		dep->limitOffset = NULL;
 
-		foreach(lt, dep->jointree->fromlist)
+		/*
+		 * The references read the level the join lives on, the way the
+		 * analysis read it: behind the wrappers it is the range table of
+		 * the last of them
+		 */
+		from = gp_slice_selfjoin_from(dep, &rtable, &depth);
+		foreach(lt, from->fromlist)
 			gp_slice_selfjoin_leaves(lfirst(lt), &refs, &refquals);
 
 		/*
@@ -14980,7 +15046,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		 */
 		foreach_int(rti, refs)
 		{
-			RangeTblEntry *ref = rt_fetch(rti, dep->rtable);
+			RangeTblEntry *ref = rt_fetch(rti, rtable);
 			RangeTblEntry *wrapper;
 			RangeTblEntry *cter;
 			RangeTblRef *refnode;
@@ -15031,7 +15097,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			wrapper->eref = ref->eref;
 			wrapper->lateral = ref->lateral;
 			wrapper->inFromCl = true;
-			lfirst(list_nth_cell(dep->rtable, rti - 1)) = wrapper;
+			lfirst(list_nth_cell(rtable, rti - 1)) = wrapper;
 		}
 			foreach(lt, dep->targetList)
 			lfirst_node(TargetEntry, lt)->resjunk = false;
