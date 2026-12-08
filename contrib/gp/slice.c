@@ -12514,6 +12514,7 @@ typedef struct GpInitplanPair
 {
 	Agg		   *agg;			/* the subplan aggregate of the init plan */
 	GpInitplanCand *cand;		/* the candidate over the same table */
+	int			global;			/* the number of the table in the statement's rtable */
 } GpInitplanPair;
 
 /* Every plan node with init plans: the tree, both branches, the subqueries */
@@ -12603,6 +12604,39 @@ gp_slice_initplan_pairs(GpInitplanCand *cand, Agg *agg, Plan *below)
  * own candidate: one left without a candidate, or paired with an aggregate
  * of another shape, leaves the whole query with the coordinator
  */
+/*
+ * The vars of the slice rename themselves to the numbers of the statement
+ * the init plan hangs on
+ */
+typedef struct GpInitplanRename
+{
+	Oid			relid;			/* the table the vars of the slice name */
+	int			global;			/* its number in the statement's rtable */
+	List	   *rtable;			/* the rtable of the candidate */
+} GpInitplanRename;
+
+static bool
+gp_slice_initplan_rename_walker(Node *node, GpInitplanRename *ctx)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+		RangeTblEntry *rte;
+
+		if (var->varlevelsup != 0 || var->varattno <= 0 ||
+			var->varno > list_length(ctx->rtable))
+			return true;
+		rte = rt_fetch(var->varno, ctx->rtable);
+		if (rte->rtekind != RTE_RELATION || rte->relid != ctx->relid)
+			return true;
+		var->varno = ctx->global;
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_initplan_rename_walker, ctx);
+}
+
 bool
 gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 {
@@ -12678,6 +12712,7 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 			pair = palloc(sizeof(GpInitplanPair));
 			pair->agg = agg;
 			pair->cand = cand;
+			pair->global = ((Scan *) below)->scanrelid;
 			pairs = lappend(pairs, pair);
 		}
 	}
@@ -12751,6 +12786,46 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 		if (!gp_slice_partial_finish(agg, &state, remote, false,
 									 list_make1(out), NIL, 0))
 			return false;
+
+		/*
+		 * The columns of the slice keep the vars of the remote query,
+		 * whose numbers name the rtable of the candidate, not the rtable
+		 * of the statement the init plan hangs on: the number one of the
+		 * outer rtable is a table of its own, and the deparse of the
+		 * statement named a column of store_sales a column of reason
+		 * (the explain of TPC-DS q09 failed on it).  The executor reads
+		 * the columns by their place alone, so the rewrite survives the
+		 * vars until now; the deparse walks them, and they name the
+		 * table by its number in the statement here.  A var of a table
+		 * the candidate does not answer declines the rewrite
+		 */
+		{
+			CustomScan *cscan = castNode(CustomScan, agg->plan.lefttree);
+			GpInitplanRename rename;
+			int			local = 0;
+			int			i = 0;
+			ListCell   *lv;
+
+			foreach(lv, cand->query->rtable)
+			{
+				RangeTblEntry *r = lfirst_node(RangeTblEntry, lv);
+
+				i++;
+				if (r->rtekind == RTE_RELATION && r->relid == cand->relid)
+				{
+					local = i;
+					break;
+				}
+			}
+			if (local == 0)
+				return false;
+			rename.relid = cand->relid;
+			rename.global = pair->global;
+			rename.rtable = cand->query->rtable;
+			if (gp_slice_initplan_rename_walker(
+					(Node *) cscan->custom_scan_tlist, &rename))
+				return false;
+		}
 	}
 	return true;
 }
