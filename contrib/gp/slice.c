@@ -716,6 +716,28 @@ gp_slice_scalarize(Query *parse)
 			continue;
 
 		/*
+		 * The init plan answers one column of its aggregate: an average
+		 * takes two partial columns of its own, a stddev three, and the
+		 * single final entry of the init plan holds no place for them
+		 */
+		{
+			HeapTuple	tup = SearchSysCache1(PROCOID,
+								ObjectIdGetDatum(
+									((Aggref *) tle->expr)->aggfnoid));
+			bool		is_stddev = false;
+
+			if (HeapTupleIsValid(tup))
+			{
+				is_stddev = strcmp(NameStr(((Form_pg_proc)
+								GETSTRUCT(tup))->proname),
+								   "stddev_samp") == 0;
+				ReleaseSysCache(tup);
+			}
+			if (is_stddev)
+				continue;
+		}
+
+		/*
 		 * The rewrite pays when the machinery of the init plans takes
 		 * the sublink: one hashed table of the cluster, joined with
 		 * copies every segment holds, the way the collection of the
@@ -10585,12 +10607,25 @@ typedef struct GpPartialAvg
 	int			pos_count;
 } GpPartialAvg;
 
+typedef struct GpPartialStdDev
+{
+	Aggref	   *aggref;			/* the stddev of the query */
+	Expr	   *sum;			/* partial sum over its argument */
+	Expr	   *count;			/* partial count over its argument */
+	Expr	   *sumsq;			/* partial sum of the squares, in numeric */
+	int			pos_sum;
+	int			pos_count;
+	int			pos_sumsq;
+} GpPartialStdDev;
+
 typedef struct GpPartialState
 {
 	List	   *aggs;			/* GpPartialAgg */
 	List	   *avgs;			/* GpPartialAvg */
+	List	   *stddevs;		/* GpPartialStdDev */
 	List	   *keys;			/* GpPartialKey */
 	bool		allow_avg;		/* the segments may answer an average */
+	bool		allow_stddev;		/* the segments may answer a stddev */
 	bool		allow_distinct;		/* the segments may move distinct values */
 	Index		npos;			/* columns of the answer so far */
 	int			nextaggno;		/* aggno for the next combining aggregate */
@@ -10651,7 +10686,7 @@ gp_partial_splittable(Aggref *aggref)
 		return strcmp(name, "count") == 0;
 	ok = (strcmp(name, "min") == 0 || strcmp(name, "max") == 0 ||
 		  strcmp(name, "sum") == 0 || strcmp(name, "avg") == 0 ||
-		  strcmp(name, "count") == 0);
+		  strcmp(name, "count") == 0 || strcmp(name, "stddev_samp") == 0);
 	if (!ok)
 		return false;
 
@@ -10659,10 +10694,11 @@ gp_partial_splittable(Aggref *aggref)
 	 * An average moves through a partial sum and a partial count, so its
 	 * result type may differ from the type of its argument.  So may the
 	 * result of a sum: sum of int4 answers in int8.  min, max and count
-	 * answer in the type of the result itself.
+	 * answer in the type of the result itself, and so does a stddev:
+	 * the squares of its argument answer in numeric.
 	 */
 	return strcmp(name, "avg") == 0 || strcmp(name, "sum") == 0 ||
-		strcmp(name, "count") == 0 ||
+		strcmp(name, "count") == 0 || strcmp(name, "stddev_samp") == 0 ||
 		linitial_oid(aggref->aggargtypes) == aggref->aggtype;
 }
 
@@ -10877,6 +10913,147 @@ gp_partial_avg_final(GpPartialAvg *avg, GpPartialState *state)
 	return (Expr *) divide;
 }
 
+/*
+ * The final answer of a stddev: the square root of the variance, the
+ * variance computed from the sums of the value, of its square and of the
+ * count, NULL when fewer than two rows carried a value.  The three
+ * combining aggregates take the numbers of the state the executor reads
+ * from the plan, as every aggregate of the final target does
+ */
+static Expr *
+gp_partial_stddev_final(GpPartialStdDev *sd, GpPartialState *state)
+{
+	Var		   *var;
+	Aggref	   *sumagg;
+	Aggref	   *cntagg;
+	Aggref	   *sqagg;
+	Expr	   *mul = NULL;
+	Expr	   *one;
+	Expr	   *two;
+	FuncExpr   *mulfn;
+	FuncExpr   *meanfn;
+	FuncExpr   *subfn;
+	FuncExpr   *nmfn;
+	FuncExpr   *vdfn;
+	FuncExpr   *sqrtfn;
+	FuncExpr   *ltfn;
+	CaseWhen   *when;
+	CaseExpr   *caseexpr;
+	Oid			opno;
+	Oid			sqrtoid;
+
+	/* Every column of the answer is a numeric column already */
+	var = makeVar(OUTER_VAR, sd->pos_sum, exprType((Node *) sd->sum),
+				  -1, 0, 0);
+	sumagg = makeNode(Aggref);
+	sumagg->aggfnoid = gp_partial_func("sum", exprType((Node *) var));
+	sumagg->aggtype = get_func_rettype(sumagg->aggfnoid);
+	sumagg->aggkind = AGGKIND_NORMAL;
+	sumagg->args = list_make1(makeTargetEntry((Expr *) var, 1, NULL, false));
+	sumagg->aggargtypes = list_make1_oid(exprType((Node *) var));
+	sumagg->aggsplit = AGGSPLIT_SIMPLE;
+	gp_partial_transtype(sumagg);
+	sumagg->aggno = state->nextaggno;
+	sumagg->aggtransno = state->nextaggno;
+	state->nextaggno++;
+
+	var = makeVar(OUTER_VAR, sd->pos_sumsq, exprType((Node *) sd->sumsq),
+				  -1, 0, 0);
+	sqagg = makeNode(Aggref);
+	sqagg->aggfnoid = gp_partial_func("sum", exprType((Node *) var));
+	sqagg->aggtype = get_func_rettype(sqagg->aggfnoid);
+	sqagg->aggkind = AGGKIND_NORMAL;
+	sqagg->args = list_make1(makeTargetEntry((Expr *) var, 1, NULL, false));
+	sqagg->aggargtypes = list_make1_oid(exprType((Node *) var));
+	sqagg->aggsplit = AGGSPLIT_SIMPLE;
+	gp_partial_transtype(sqagg);
+	sqagg->aggno = state->nextaggno;
+	sqagg->aggtransno = state->nextaggno;
+	state->nextaggno++;
+
+	var = makeVar(OUTER_VAR, sd->pos_count, exprType((Node *) sd->count),
+				  -1, 0, 0);
+	cntagg = makeNode(Aggref);
+	cntagg->aggfnoid = gp_partial_func("sum", exprType((Node *) var));
+	cntagg->aggtype = get_func_rettype(cntagg->aggfnoid);
+	cntagg->aggkind = AGGKIND_NORMAL;
+	cntagg->args = list_make1(makeTargetEntry((Expr *) var, 1, NULL, false));
+	cntagg->aggargtypes = list_make1_oid(exprType((Node *) var));
+	cntagg->aggsplit = AGGSPLIT_SIMPLE;
+	gp_partial_transtype(cntagg);
+	cntagg->aggno = state->nextaggno;
+	cntagg->aggtransno = state->nextaggno;
+	state->nextaggno++;
+
+	if (cntagg->aggtype != NUMERICOID)
+		return NULL;
+
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "*")),
+						  NUMERICOID, NUMERICOID, true, -1);
+	if (!OidIsValid(opno))
+		return NULL;
+	mulfn = makeNode(FuncExpr);
+	mulfn->funcid = get_opcode(opno);
+	mulfn->funcresulttype = NUMERICOID;
+	mulfn->args = list_make2((Expr *) sumagg, (Expr *) sumagg);
+	mul = (Expr *) mulfn;
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "/")),
+						  NUMERICOID, NUMERICOID, true, -1);
+	if (!OidIsValid(opno))
+		return NULL;
+	meanfn = makeNode(FuncExpr);
+	meanfn->funcid = get_opcode(opno);
+	meanfn->funcresulttype = NUMERICOID;
+	meanfn->args = list_make2(mul, (Expr *) cntagg);
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "-")),
+						  NUMERICOID, NUMERICOID, true, -1);
+	if (!OidIsValid(opno))
+		return NULL;
+	subfn = makeNode(FuncExpr);
+	subfn->funcid = get_opcode(opno);
+	subfn->funcresulttype = NUMERICOID;
+	subfn->args = list_make2((Expr *) sqagg, meanfn);
+	one = gp_partial_cast((Expr *) makeConst(INT8OID, -1, InvalidOid, 8,
+											Int64GetDatum(1), false, true),
+						  INT8OID, NUMERICOID);
+	if (one == NULL)
+		return NULL;
+	nmfn = makeNode(FuncExpr);
+	nmfn->funcid = get_opcode(opno);
+	nmfn->funcresulttype = NUMERICOID;
+	nmfn->args = list_make2((Expr *) cntagg, one);
+	vdfn = makeNode(FuncExpr);
+	vdfn->funcid = get_opcode(opno);
+	vdfn->funcresulttype = NUMERICOID;
+	vdfn->args = list_make2(subfn, (Expr *) nmfn);
+	sqrtoid = gp_partial_func("sqrt", NUMERICOID);
+	if (!OidIsValid(sqrtoid))
+		return NULL;
+	sqrtfn = makeNode(FuncExpr);
+	sqrtfn->funcid = sqrtoid;
+	sqrtfn->funcresulttype = NUMERICOID;
+	sqrtfn->args = list_make1((Expr *) vdfn);
+	two = (Expr *) makeConst(INT8OID, -1, InvalidOid, 8, Int64GetDatum(2),
+							 false, true);
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "<")),
+						  INT8OID, INT8OID, true, -1);
+	if (!OidIsValid(opno))
+		return NULL;
+	ltfn = makeNode(FuncExpr);
+	ltfn->funcid = get_opcode(opno);
+	ltfn->funcresulttype = BOOLOID;
+	ltfn->args = list_make2((Expr *) cntagg, two);
+	when = makeNode(CaseWhen);
+	when->expr = (Expr *) ltfn;
+	when->result = (Expr *) makeNullConst(NUMERICOID, -1, InvalidOid);
+	caseexpr = makeNode(CaseExpr);
+	caseexpr->casetype = NUMERICOID;
+	caseexpr->casecollid = InvalidOid;
+	caseexpr->args = list_make1(when);
+	caseexpr->defresult = (Expr *) sqrtfn;
+	return (Expr *) caseexpr;
+}
+
 static bool
 gp_partial_walker(Node *node, GpPartialState *state)
 {
@@ -10927,6 +11104,13 @@ gp_partial_walker(Node *node, GpPartialState *state)
 			if (equal(pa->aggref, aggref))
 				return false;
 		}
+		foreach(lc, state->stddevs)
+		{
+			GpPartialStdDev *sd = lfirst(lc);
+
+			if (equal(sd->aggref, aggref))
+				return false;
+		}
 		{
 			HeapTuple	tup = SearchSysCache1(PROCOID,
 											  ObjectIdGetDatum(aggref->aggfnoid));
@@ -10966,15 +11150,97 @@ gp_partial_walker(Node *node, GpPartialState *state)
 				state->avgs = lappend(state->avgs, pa);
 				return false;
 			}
-			partial = palloc0(sizeof(GpPartialAgg));
-			partial->aggref = aggref;
-			partial->iscount = strcmp(proname, "count") == 0;
-			partial->isdistinct = aggref->aggdistinct != NIL;
-			state->npos++;
-			partial->pos = state->npos;
-			state->aggs = lappend(state->aggs, partial);
+		if (strcmp(proname, "stddev_samp") == 0)
+		{
+			GpPartialStdDev *sd = palloc0(sizeof(GpPartialStdDev));
+			Oid			argtype = linitial_oid(aggref->aggargtypes);
+			Oid			sumoid;
+			Oid			cntoid;
+			Node	   *arg;
+			Expr	   *xnum;
+			Expr	   *mul;
+			Oid			opno;
+			FuncExpr   *mulfn;
+			Aggref	   *sumsq;
+
+			if (!state->allow_stddev)
+			{
+				state->ok = false;
+				return true;
+			}
+
+			/*
+			 * The squares of a float argument lose digits in their sum:
+			 * only the arguments whose squares the numeric arithmetic
+			 * answers exactly take the split
+			 */
+			if (argtype != NUMERICOID && argtype != INT2OID &&
+				argtype != INT4OID && argtype != INT8OID)
+			{
+				state->ok = false;
+				return true;
+			}
+			sumoid = gp_partial_func("sum", argtype);
+			cntoid = gp_partial_func("count", ANYOID);
+			if (!OidIsValid(sumoid) || !OidIsValid(cntoid))
+			{
+				state->ok = false;
+				return true;
+			}
+			opno = LookupOperName(NULL, list_make1(makeString((char *) "*")),
+								  NUMERICOID, NUMERICOID, true, -1);
+			if (!OidIsValid(opno))
+			{
+				state->ok = false;
+				return true;
+			}
+			arg = linitial(aggref->args);
+			if (IsA(arg, TargetEntry))
+				arg = (Node *) ((TargetEntry *) arg)->expr;
+			xnum = (Expr *) copyObject(arg);
+			if (argtype != NUMERICOID)
+			{
+				xnum = gp_partial_cast(xnum, argtype, NUMERICOID);
+				if (xnum == NULL)
+				{
+					state->ok = false;
+					return true;
+				}
+			}
+			mulfn = makeNode(FuncExpr);
+			mulfn->funcid = get_opcode(opno);
+			mulfn->funcresulttype = NUMERICOID;
+			mulfn->args = list_make2(xnum, xnum);
+			mul = (Expr *) mulfn;
+			sd->aggref = aggref;
+			sd->sum = gp_partial_avg_column(aggref, sumoid,
+											get_func_rettype(sumoid));
+			sd->count = gp_partial_avg_column(aggref, cntoid,
+											  get_func_rettype(cntoid));
+			sumsq = makeNode(Aggref);
+			sumsq->aggfnoid = gp_partial_func("sum", NUMERICOID);
+			sumsq->aggtype = get_func_rettype(sumsq->aggfnoid);
+			sumsq->aggkind = AGGKIND_NORMAL;
+			sumsq->args = list_make1(makeTargetEntry(mul, 1, NULL, false));
+			sumsq->aggargtypes = list_make1_oid(NUMERICOID);
+			sumsq->aggsplit = AGGSPLIT_SIMPLE;
+			gp_partial_transtype(sumsq);
+			sd->sumsq = (Expr *) sumsq;
+			sd->pos_sum = ++state->npos;
+			sd->pos_count = ++state->npos;
+			sd->pos_sumsq = ++state->npos;
+			state->stddevs = lappend(state->stddevs, sd);
 			return false;
 		}
+		partial = palloc0(sizeof(GpPartialAgg));
+		partial->aggref = aggref;
+		partial->iscount = strcmp(proname, "count") == 0;
+		partial->isdistinct = aggref->aggdistinct != NIL;
+		state->npos++;
+		partial->pos = state->npos;
+		state->aggs = lappend(state->aggs, partial);
+		return false;
+	}
 	}
 	return expression_tree_walker(node, gp_partial_walker, state);
 }
@@ -11135,6 +11401,22 @@ gp_partial_mutator(Node *node, GpPartialState *state)
 			if (equal(pa->aggref, aggref))
 			{
 				Expr	   *final = gp_partial_avg_final(pa, state);
+
+				if (final == NULL)
+				{
+					state->ok = false;
+					return (Node *) copyObject(aggref);
+				}
+				return (Node *) final;
+			}
+		}
+		foreach(lc, state->stddevs)
+		{
+			GpPartialStdDev *sd = lfirst(lc);
+
+			if (equal(sd->aggref, aggref))
+			{
+				Expr	   *final = gp_partial_stddev_final(sd, state);
 
 				if (final == NULL)
 				{
@@ -12966,8 +13248,10 @@ typedef struct GpRebindWalk
 	GpResnoCols *cols;			/* the numbers of the query */
 	int			naggs;			/* the aggregates the entries before created */
 	int			navgs;			/* the averages the entries before created */
+	int			nstddevs;		/* the stddevs the entries before created */
 	int			a_done;			/* the aggregates of this entry named so far */
 	int			v_done;			/* the averages of this entry named so far */
+	int			sd_done;		/* the stddevs of this entry named so far */
 	int			c;				/* the numbers given so far */
 	bool		oob;			/* an aggregate the query did not name */
 } GpRebindWalk;
@@ -13016,6 +13300,24 @@ gp_slice_join_rebind_walk(Node *node, GpRebindWalk *ctx)
 				return true;
 			}
 		}
+		for (i = ctx->nstddevs + ctx->sd_done; i < list_length(ctx->state->stddevs); i++)
+		{
+			GpPartialStdDev *sd = list_nth(ctx->state->stddevs, i);
+
+			if (equal(sd->aggref, node))
+			{
+				if (ctx->c + 2 >= list_length(ctx->cols->poss))
+				{
+					ctx->oob = true;
+					return true;
+				}
+				sd->pos_sum = list_nth_int(ctx->cols->poss, ctx->c++);
+				sd->pos_count = list_nth_int(ctx->cols->poss, ctx->c++);
+				sd->pos_sumsq = list_nth_int(ctx->cols->poss, ctx->c++);
+				ctx->sd_done++;
+				return true;
+			}
+		}
 		return true;
 	}
 	return expression_tree_walker(node, gp_slice_join_rebind_walk, ctx);
@@ -13053,6 +13355,20 @@ gp_slice_join_resno_walk(Node *node, GpResnoWalk *walk)
 				return true;
 			}
 		}
+		foreach(la, walk->state->stddevs)
+		{
+			GpPartialStdDev *sd = lfirst(la);
+
+			if (equal(sd->aggref, node))
+			{
+				walk->cols->poss = lappend_int(walk->cols->poss, sd->pos_sum);
+				walk->cols->poss = lappend_int(walk->cols->poss,
+											   sd->pos_count);
+				walk->cols->poss = lappend_int(walk->cols->poss,
+											   sd->pos_sumsq);
+				return true;
+			}
+		}
 		return true;
 	}
 	return expression_tree_walker(node, gp_slice_join_resno_walk, walk);
@@ -13081,6 +13397,7 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	memset(&state, 0, sizeof(state));
 	state.ok = true;
 	state.allow_avg = true;
+	state.allow_stddev = true;
 	foreach(lc, original->groupClause)
 	{
 		SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
@@ -13228,6 +13545,20 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 									 makeTargetEntry((Expr *) copyObject(pa->count),
 													 pa->pos_count, NULL, false));
 	}
+	foreach(lc, state.stddevs)
+	{
+		GpPartialStdDev *pa = lfirst(lc);
+
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->sum),
+													 pa->pos_sum, NULL, false));
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->count),
+													 pa->pos_count, NULL, false));
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->sumsq),
+													 pa->pos_sumsq, NULL, false));
+	}
 	remote->havingQual = NULL;
 	remote->sortClause = NIL;
 	remote->limitCount = NULL;
@@ -13236,8 +13567,8 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	/*
 	 * The columns of the answer stand in the order of their numbers: the
 	 * numbers the walk gave them run in the order of the target list, and
-	 * the loops above gather the plain aggregates before the averages of
-	 * the same list
+	 * the loops above gather the plain aggregates before the averages and
+	 * the stddevs of the same list
 	 */
 	list_sort(remote->targetList, gp_slice_targetentry_resno_cmp);
 
@@ -13281,8 +13612,10 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 				rebind.cols = cols;
 				rebind.naggs = naggs;
 				rebind.navgs = navgs;
+				rebind.nstddevs = list_length(finalstate.stddevs);
 				rebind.a_done = 0;
 				rebind.v_done = 0;
+				rebind.sd_done = 0;
 				rebind.c = 0;
 				rebind.oob = false;
 				gp_slice_join_rebind_walk((Node *) ptle->expr, &rebind);
