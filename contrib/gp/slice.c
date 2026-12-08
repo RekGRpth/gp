@@ -2973,13 +2973,17 @@ typedef struct GpCteSlice
  * order of the list of the CTEs: an aggregate or a join of a body is the
  * slice of the machinery of the aggregates and the joins, and a UNION
  * ALL of a body is the slices of its branches.  The outer query stays on
- * the coordinator above the scans of the CTEs.  NIL when no body is
- * answerable.
+ * the coordinator above the scans of the CTEs.  A CTE the query reads
+ * once the planner inlines, and the plan of an inlined body hides in the
+ * plan of its reader, where no slice replaces it, so a body taken here
+ * is marked to materialize, and its subplan stays its own.  NIL when no
+ * body is answerable.
  */
 List *
 gp_slice_cte_slices_query(Query *parse)
 {
 	List	   *slices = NIL;
+	ListCell   *lc;
 	bool		any = false;
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
@@ -3012,16 +3016,50 @@ gp_slice_cte_slices_query(Query *parse)
 
 				if (cand == NULL)
 					cand = gp_slice_join_query(body);
+				/*
+				 * A body over base tables alone takes the slice: a body
+				 * that reads a derived table or a CTE of its own plans
+				 * with index variables the replacement leaves unresolved,
+				 * and the explain of the query fails on them
+				 */
 				if (cand != NULL)
 				{
-					slice = palloc0(sizeof(GpCteSlice));
-					slice->cand = cand;
+					bool		plain = true;
+
+					foreach(lc, body->rtable)
+					{
+						RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+						if (rte->rtekind == RTE_SUBQUERY ||
+							rte->rtekind == RTE_CTE)
+						{
+							plain = false;
+							break;
+						}
+					}
+					if (plain)
+					{
+						slice = palloc0(sizeof(GpCteSlice));
+						slice->cand = cand;
+					}
 				}
 			}
 		}
 		slices = lappend(slices, slice);
 		any = any || slice != NULL;
 	}
+
+	/*
+	 * One sliceable body of the query makes every CTE of it materialize:
+	 * the planner inlines a CTE the query reads once, and the plan of an
+	 * inlined body hides in the plan of its reader, where no slice
+	 * replaces it and the scans of the CTEs miss one, which keeps every
+	 * body of the query on the coordinator
+	 */
+	if (any)
+		foreach_node(CommonTableExpr, cte, parse->cteList)
+			cte->ctematerialized = CTEMaterializeAlways;
+
 	return any ? slices : NIL;
 }
 
