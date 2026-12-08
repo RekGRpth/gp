@@ -1630,6 +1630,17 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 
 				tle->expr = (Expr *) var;
 			}
+
+			/*
+			 * The sort above the scan shares the columns of the scan, and
+			 * the columns of a scan name themselves by the place of their
+			 * index, which the deparse of the statement does not read: the
+			 * columns of the sort name themselves as the columns of the
+			 * CTE, the way the descriptor of the slice does
+			 */
+			if (IsA(sub.planTree, Sort))
+				sub.planTree->targetlist =
+					copyObject(cscan->custom_scan_tlist);
 		}
 		lfirst(list_nth_cell(stmt->subplans, cteplanid - 1)) = sub.planTree;
 		return true;
@@ -3031,7 +3042,7 @@ gp_slice_cte_slices_query(Query *parse)
 						RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
 						if (rte->rtekind == RTE_SUBQUERY ||
-							rte->rtekind == RTE_CTE)
+						rte->rtekind == RTE_CTE)
 						{
 							plain = false;
 							break;
