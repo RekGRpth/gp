@@ -66,7 +66,13 @@ foreach my $number (1 .. 99)
 	my $sql = slurp_file("$tpcds_dir/$name.sql");
 	# query14, query23, query24 and query39 run in two parts; explain each
 	# of its statements
-	my $plan = join('', map { run('EXPLAIN (COSTS OFF) ' . $_) }
+	# A slice must keep a statement the deparse survives: the columns of a
+	# slice name themselves by their place, and a var the deparse resolves
+	# by a table of another level fails the verbose explain (query09 named
+	# a column of store_sales a column of reason).  The verbose explain
+	# walks the columns of every node, so each statement of each query
+	# deparses here or the test fails
+	my $plan = join('', map { run('EXPLAIN (VERBOSE, COSTS OFF) ' . $_) }
 		grep { /\S/ } split(/;/, $sql));
 
 	if ($slice{$name})
