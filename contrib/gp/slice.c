@@ -8721,9 +8721,21 @@ gp_slice_join_union_cuts(Query *union_query)
 		return true;
 	foreach(lc, rtis)
 	{
-		RangeTblEntry *leaf_rte = rt_fetch(lfirst_int(lc), union_query->rtable);
-		Query	   *leaf = leaf_rte->subquery;
+		int			leaf_rti = lfirst_int(lc);
+		RangeTblEntry *leaf_rte;
+		Query	   *leaf;
 
+		/*
+		 * A leaf the rtable of the union does not name a subquery of its
+		 * own cuts the rows of the union in a way the leaves of the tree
+		 * did not promise
+		 */
+		if (leaf_rti <= 0 || leaf_rti > list_length(union_query->rtable))
+			return true;
+		leaf_rte = rt_fetch(leaf_rti, union_query->rtable);
+		if (leaf_rte->rtekind != RTE_SUBQUERY || leaf_rte->subquery == NULL)
+			return true;
+		leaf = leaf_rte->subquery;
 		if (leaf->limitCount != NULL || leaf->limitOffset != NULL ||
 			leaf->hasWindowFuncs || leaf->setOperations != NULL ||
 			leaf->hasAggs || leaf->distinctClause != NIL ||
@@ -12859,6 +12871,116 @@ gp_slice_join_resno_cols(List *map, AttrNumber resno)
 	return NULL;
 }
 
+/* The columns an aggregate of the expression took, in the walk order */
+typedef struct GpResnoWalk
+{
+	GpPartialState *state;		/* the partial columns of the query */
+	GpResnoCols *cols;			/* the columns of the entry */
+} GpResnoWalk;
+
+/*
+ * The planned twin of a named expression walks its own aggregates in the
+ * same order: the walk gives every aggregate it created the number the
+ * query gave its twin
+ */
+typedef struct GpRebindWalk
+{
+	GpPartialState *state;		/* the partial columns of the plan */
+	GpResnoCols *cols;			/* the numbers of the query */
+	int			naggs;			/* the aggregates the entries before created */
+	int			navgs;			/* the averages the entries before created */
+	int			a_done;			/* the aggregates of this entry named so far */
+	int			v_done;			/* the averages of this entry named so far */
+	int			c;				/* the numbers given so far */
+	bool		oob;			/* an aggregate the query did not name */
+} GpRebindWalk;
+
+static bool
+gp_slice_join_rebind_walk(Node *node, GpRebindWalk *ctx)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Aggref))
+	{
+		int			i;
+		int			na = list_length(ctx->state->aggs);
+		int			nv = list_length(ctx->state->avgs);
+
+		for (i = ctx->naggs + ctx->a_done; i < na; i++)
+		{
+			GpPartialAgg *partial = list_nth(ctx->state->aggs, i);
+
+			if (equal(partial->aggref, node))
+			{
+				if (ctx->c >= list_length(ctx->cols->poss))
+				{
+					ctx->oob = true;
+					return true;
+				}
+				partial->pos = list_nth_int(ctx->cols->poss, ctx->c++);
+				ctx->a_done++;
+				return true;
+			}
+		}
+		for (i = ctx->navgs + ctx->v_done; i < nv; i++)
+		{
+			GpPartialAvg *pa = list_nth(ctx->state->avgs, i);
+
+			if (equal(pa->aggref, node))
+			{
+				if (ctx->c + 1 >= list_length(ctx->cols->poss))
+				{
+					ctx->oob = true;
+					return true;
+				}
+				pa->pos_sum = list_nth_int(ctx->cols->poss, ctx->c++);
+				pa->pos_count = list_nth_int(ctx->cols->poss, ctx->c++);
+				ctx->v_done++;
+				return true;
+			}
+		}
+		return true;
+	}
+	return expression_tree_walker(node, gp_slice_join_rebind_walk, ctx);
+}
+
+static bool
+gp_slice_join_resno_walk(Node *node, GpResnoWalk *walk)
+{
+	ListCell   *la;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Aggref))
+	{
+		foreach(la, walk->state->aggs)
+		{
+			GpPartialAgg *partial = lfirst(la);
+
+			if (equal(partial->aggref, node))
+			{
+				walk->cols->poss = lappend_int(walk->cols->poss,
+											   partial->pos);
+				return true;
+			}
+		}
+		foreach(la, walk->state->avgs)
+		{
+			GpPartialAvg *pa = lfirst(la);
+
+			if (equal(pa->aggref, node))
+			{
+				walk->cols->poss = lappend_int(walk->cols->poss, pa->pos_sum);
+				walk->cols->poss = lappend_int(walk->cols->poss,
+											   pa->pos_count);
+				return true;
+			}
+		}
+		return true;
+	}
+	return expression_tree_walker(node, gp_slice_join_resno_walk, walk);
+}
+
 /* A partitioned join feeds the same partial aggregate as a single table */
 static bool
 gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
@@ -12947,27 +13069,31 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 		{
 			TargetEntry *tle = lfirst_node(TargetEntry, lt);
 			GpResnoCols *cols = palloc(sizeof(GpResnoCols));
-			ListCell   *la;
+			GpResnoWalk walk;
 
 			cols->resno = tle->resno;
 			cols->poss = NIL;
-			foreach(la, state.aggs)
-			{
-				GpPartialAgg *partial = lfirst(la);
+			walk.state = &state;
+			walk.cols = cols;
+			gp_slice_join_resno_walk((Node *) tle->expr, &walk);
+			if (cols->poss != NIL)
+				resnomap = lappend(resnomap, cols);
+		}
 
-				if (equal(partial->aggref, tle->expr))
-					cols->poss = lappend_int(cols->poss, partial->pos);
-			}
-			foreach(la, state.avgs)
-			{
-				GpPartialAvg *pa = lfirst(la);
+		/*
+		 * The aggregates of HAVING answer by the columns of the segments
+		 * too: their entry of the map carries no resno, for no entry of
+		 * the target list holds them
+		 */
+		{
+			GpResnoCols *cols = palloc(sizeof(GpResnoCols));
+			GpResnoWalk walk;
 
-				if (equal(pa->aggref, tle->expr))
-				{
-					cols->poss = lappend_int(cols->poss, pa->pos_sum);
-					cols->poss = lappend_int(cols->poss, pa->pos_count);
-				}
-			}
+			cols->resno = 0;
+			cols->poss = NIL;
+			walk.state = &state;
+			walk.cols = cols;
+			gp_slice_join_resno_walk((Node *) original->havingQual, &walk);
 			if (cols->poss != NIL)
 				resnomap = lappend(resnomap, cols);
 		}
@@ -13056,7 +13182,6 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 			int			naggs = list_length(finalstate.aggs);
 			GpResnoCols *cols = gp_slice_join_resno_cols(resnomap,
 														 ptle->resno);
-			int			i = 0;
 
 			gp_partial_walker((Node *) ptle->expr, &finalstate);
 			if (!finalstate.ok)
@@ -13066,25 +13191,49 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 				continue;
 			if (cols == NULL)
 				return false;
-			for (i = naggs; i < list_length(finalstate.aggs); i++)
 			{
-				GpPartialAgg *partial = list_nth(finalstate.aggs, i);
+				GpRebindWalk rebind;
 
-				partial->pos = list_nth_int(cols->poss, i - naggs);
+				rebind.state = &finalstate;
+				rebind.cols = cols;
+				rebind.naggs = naggs;
+				rebind.navgs = navgs;
+				rebind.a_done = 0;
+				rebind.v_done = 0;
+				rebind.c = 0;
+				rebind.oob = false;
+				gp_slice_join_rebind_walk((Node *) ptle->expr, &rebind);
+				if (rebind.oob)
+					return false;
 			}
-			for (i = navgs; i < list_length(finalstate.avgs); i++)
+		}
+
+		/*
+		 * The aggregates of HAVING take the numbers the query gave them
+		 * after the aggregates of the target list
+		 */
+		{
+			GpResnoCols *cols = gp_slice_join_resno_cols(resnomap, 0);
+
+			if (cols != NULL && agg->plan.qual != NULL)
 			{
-				GpPartialAvg *pa = list_nth(finalstate.avgs, i);
+				GpRebindWalk rebind;
 
-				pa->pos_sum = list_nth_int(cols->poss,
-										   (i - navgs) + (list_length(finalstate.aggs) - naggs));
-				pa->pos_count = list_nth_int(cols->poss,
-											 (i - navgs) + (list_length(finalstate.aggs) - naggs) + 1);
+				gp_partial_walker((Node *) agg->plan.qual, &finalstate);
+				if (!finalstate.ok)
+					return false;
+				rebind.state = &finalstate;
+				rebind.cols = cols;
+				rebind.naggs = list_length(finalstate.aggs);
+				rebind.navgs = list_length(finalstate.avgs);
+				rebind.a_done = 0;
+				rebind.v_done = 0;
+				rebind.c = 0;
+				rebind.oob = false;
+				gp_slice_join_rebind_walk((Node *) agg->plan.qual, &rebind);
+				if (rebind.oob)
+					return false;
 			}
-			if (list_length(cols->poss) <
-				(list_length(finalstate.aggs) - naggs) +
-				2 * (list_length(finalstate.avgs) - navgs))
-				return false;
 		}
 	}
 	if (!finalstate.ok ||
