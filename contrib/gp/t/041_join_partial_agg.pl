@@ -40,14 +40,14 @@ like(plan_for('SELECT t2.g, sum(t2.v) FROM t1 LEFT JOIN t2 ON t1.a + 0 = t2.a GR
 	qr/GpSlice/, 'final grouping merges null groups of an outer join');
 like(plan_for('SELECT count(*) FROM t1 JOIN t2 ON t1.a = t2.a'),
 	qr/GpSlice/, 'count combines by a sum of the partial counts');
-unlike(plan_for('SELECT avg(t2.v) FROM t1 JOIN t2 ON t1.a = t2.a'),
-	qr/GpSlice/, 'average does not combine by dividing partial sums');
+like(plan_for('SELECT avg(t2.v) FROM t1 JOIN t2 ON t1.a = t2.a'),
+	qr/GpSlice/, 'average combines by the sums and counts of the segments');
 like(plan_for('SELECT sum(t1.g) FROM t1 JOIN t2 ON t1.a = t2.a'),
 	qr/GpSlice/, 'sum with another result type combines in its result type');
 like(plan_for('SELECT t1.g, count(*) FROM t1 JOIN t2 ON t1.a = t2.a GROUP BY t1.g'),
 	qr/GpSlice/, 'a grouped count uses redistribution instead of a partial count');
-unlike(plan_for('SELECT t1.g, avg(t2.v) FROM t1 JOIN t2 ON t1.a = t2.a GROUP BY t1.g'), qr/GpSlice/,
-	'a grouped average keeps the coordinator plan: the redistribution rewrite is not built yet');
+like(plan_for('SELECT t1.g, avg(t2.v) FROM t1 JOIN t2 ON t1.a = t2.a GROUP BY t1.g'), qr/GpSlice/,
+	'a grouped average combines like the sums do');
 like(plan_for('SELECT t1.g, sum(t1.g) FROM t1 JOIN t2 ON t1.a = t2.a GROUP BY t1.g'),
 	qr/GpSlice/, 'a grouped sum can change result type after redistribution');
 like(plan_for('SELECT t1.g, count(*) FROM t1 JOIN t2 ON t1.a + 0 = t2.a GROUP BY t1.g'),
