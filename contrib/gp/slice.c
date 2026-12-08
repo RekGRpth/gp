@@ -12830,6 +12830,35 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 	return true;
 }
 
+/* The numbers of the partial columns of one entry of the target list */
+typedef struct GpResnoCols
+{
+	AttrNumber	resno;			/* the entry of the query's target list */
+	List	   *poss;			/* the columns of its answer, in order */
+} GpResnoCols;
+
+/*
+ * The numbers the query gave the partial columns of one aggregate: the
+ * walker of the query numbered them in the order of its walk, and the
+ * planner names the entries of the plan by the same resnos, so the map
+ * binds the columns of the plan to the columns of the answer by the
+ * entry they live in, not by the order of the walk
+ */
+static GpResnoCols *
+gp_slice_join_resno_cols(List *map, AttrNumber resno)
+{
+	ListCell   *lc;
+
+	foreach(lc, map)
+	{
+		GpResnoCols *cols = lfirst(lc);
+
+		if (cols->resno == resno)
+			return cols;
+	}
+	return NULL;
+}
+
 /* A partitioned join feeds the same partial aggregate as a single table */
 static bool
 gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
@@ -12837,6 +12866,7 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 {
 	GpPartialState state;
 	GpPartialState finalstate;
+	List	   *resnomap = NIL;
 	ListCell   *lc;
 	Agg		   *agg;
 	Query	   *remote;
@@ -12851,6 +12881,7 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	 * entry of their own, and the stack must not answer for them */
 	memset(&state, 0, sizeof(state));
 	state.ok = true;
+	state.allow_avg = true;
 	foreach(lc, original->groupClause)
 	{
 		SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
@@ -12909,6 +12940,63 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	if (!state.ok || (state.aggs == NIL && state.avgs == NIL))
 		return false;
 
+	{
+		ListCell   *lt;
+
+		foreach(lt, original->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lt);
+			GpResnoCols *cols = palloc(sizeof(GpResnoCols));
+			ListCell   *la;
+
+			cols->resno = tle->resno;
+			cols->poss = NIL;
+			foreach(la, state.aggs)
+			{
+				GpPartialAgg *partial = lfirst(la);
+
+				if (equal(partial->aggref, tle->expr))
+					cols->poss = lappend_int(cols->poss, partial->pos);
+			}
+			foreach(la, state.avgs)
+			{
+				GpPartialAvg *pa = lfirst(la);
+
+				if (equal(pa->aggref, tle->expr))
+				{
+					cols->poss = lappend_int(cols->poss, pa->pos_sum);
+					cols->poss = lappend_int(cols->poss, pa->pos_count);
+				}
+			}
+			if (cols->poss != NIL)
+				resnomap = lappend(resnomap, cols);
+		}
+	}
+
+	/*
+	 * An average whose query sorts its answer above the aggregate keeps
+	 * the aggregates of the planner in the entries of the sort, and those
+	 * entries name the columns of the join the aggregate read before the
+	 * rewrite: the explain of the statement walked them and named a
+	 * column of the answer a column of another average (q07 failed its
+	 * explain on it).  The averages of a sorted query stay on the
+	 * coordinator until the entries above the aggregate name the columns
+	 * of the answer by their place
+	 */
+	if (state.avgs != NIL && original->sortClause != NIL)
+		return false;
+
+	/*
+	 * An average over a join that must move its tables ships the sum and
+	 * the count of the average through a motion of its own, and the
+	 * motion names the columns of the rows it carries by their place
+	 * alone: the counts came back as numerics where the plan waited for
+	 * whole numbers (TPC-DS q13).  The averages of such a join stay on
+	 * the coordinator until the motion names the types.
+	 */
+	if (motion && state.avgs != NIL)
+		return false;
+
 	remote = copyObject(original);
 	remote->targetList = NIL;
 	foreach(lc, state.keys)
@@ -12928,6 +13016,17 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 
 		remote->targetList = lappend(remote->targetList, tle);
 	}
+	foreach(lc, state.avgs)
+	{
+		GpPartialAvg *pa = lfirst(lc);
+
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->sum),
+													 pa->pos_sum, NULL, false));
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->count),
+													 pa->pos_count, NULL, false));
+	}
 	remote->havingQual = NULL;
 	remote->sortClause = NIL;
 	remote->limitCount = NULL;
@@ -12940,10 +13039,56 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	finalstate.npos = list_length(state.keys);
 	finalstate.nextaggno = 0;
 	finalstate.ok = true;
-	gp_partial_walker((Node *) agg->plan.targetlist, &finalstate);
-	if (finalstate.ok)
-		gp_partial_walker((Node *) agg->plan.qual, &finalstate);
-	if (!finalstate.ok || finalstate.aggs == NIL)
+	{
+		ListCell   *lt;
+
+		/*
+		 * The walk of the plan goes entry by entry, and the columns each
+		 * entry creates take the numbers the query gave that entry: the
+		 * plan orders the aggregates of its entries otherwise than the
+		 * query does, and a number of the walk would name a column of
+		 * another average (the explain of q07 failed on it)
+		 */
+		foreach(lt, agg->plan.targetlist)
+		{
+			TargetEntry *ptle = lfirst_node(TargetEntry, lt);
+			int			navgs = list_length(finalstate.avgs);
+			int			naggs = list_length(finalstate.aggs);
+			GpResnoCols *cols = gp_slice_join_resno_cols(resnomap,
+														 ptle->resno);
+			int			i = 0;
+
+			gp_partial_walker((Node *) ptle->expr, &finalstate);
+			if (!finalstate.ok)
+				return false;
+			if (list_length(finalstate.avgs) == navgs &&
+				list_length(finalstate.aggs) == naggs)
+				continue;
+			if (cols == NULL)
+				return false;
+			for (i = naggs; i < list_length(finalstate.aggs); i++)
+			{
+				GpPartialAgg *partial = list_nth(finalstate.aggs, i);
+
+				partial->pos = list_nth_int(cols->poss, i - naggs);
+			}
+			for (i = navgs; i < list_length(finalstate.avgs); i++)
+			{
+				GpPartialAvg *pa = list_nth(finalstate.avgs, i);
+
+				pa->pos_sum = list_nth_int(cols->poss,
+										   (i - navgs) + (list_length(finalstate.aggs) - naggs));
+				pa->pos_count = list_nth_int(cols->poss,
+											 (i - navgs) + (list_length(finalstate.aggs) - naggs) + 1);
+			}
+			if (list_length(cols->poss) <
+				(list_length(finalstate.aggs) - naggs) +
+				2 * (list_length(finalstate.avgs) - navgs))
+				return false;
+		}
+	}
+	if (!finalstate.ok ||
+		(finalstate.aggs == NIL && finalstate.avgs == NIL))
 		return false;
 
 	if (!gp_slice_partial_finish(agg, &finalstate, remote, motion,
