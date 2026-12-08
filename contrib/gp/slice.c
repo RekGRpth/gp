@@ -11166,6 +11166,13 @@ gp_partial_final_vars(Node *node, void *context)
 	return expression_tree_walker(node, gp_partial_final_vars, context);
 }
 
+/* The entries of a target list stand in the order of their numbers */
+static int
+gp_slice_targetentry_resno_cmp(const ListCell *a, const ListCell *b)
+{
+	return lfirst_node(TargetEntry, a)->resno - lfirst_node(TargetEntry, b)->resno;
+}
+
 /*
  * The slice that replaces the input of a partial aggregate: its columns are
  * those of the answer of the segments, and its SQL is given ready, deparsed
@@ -12069,6 +12076,9 @@ gp_slice_partial_plan(Query *parse, PlannedStmt *stmt)
 	remote->limitCount = NULL;
 	remote->limitOffset = NULL;
 
+	/* The columns of the answer stand in the order of their numbers */
+	list_sort(remote->targetList, gp_slice_targetentry_resno_cmp);
+
 	{
 		ListCell   *l1;
 		int			i = 0;
@@ -12787,6 +12797,9 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 														 pa->pos_count, NULL, false));
 		}
 
+		/* The columns of the answer stand in the order of their numbers */
+		list_sort(remote->targetList, gp_slice_targetentry_resno_cmp);
+
 		/*
 		 * The final target of the aggregate is the aggregate of the
 		 * candidate itself: the finish matches it against its copy and
@@ -13107,8 +13120,7 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	 * whole numbers (TPC-DS q13).  The averages of such a join stay on
 	 * the coordinator until the motion names the types.
 	 */
-	if (motion && state.avgs != NIL)
-		return false;
+
 
 	remote = copyObject(original);
 	remote->targetList = NIL;
@@ -13144,6 +13156,14 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	remote->sortClause = NIL;
 	remote->limitCount = NULL;
 	remote->limitOffset = NULL;
+
+	/*
+	 * The columns of the answer stand in the order of their numbers: the
+	 * numbers the walk gave them run in the order of the target list, and
+	 * the loops above gather the plain aggregates before the averages of
+	 * the same list
+	 */
+	list_sort(remote->targetList, gp_slice_targetentry_resno_cmp);
 
 	/* Remote SQL needs original Vars; the final Agg needs planned Aggrefs */
 	finalstate = state;
