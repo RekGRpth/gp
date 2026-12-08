@@ -13100,19 +13100,6 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	}
 
 	/*
-	 * An average whose query sorts its answer above the aggregate keeps
-	 * the aggregates of the planner in the entries of the sort, and those
-	 * entries name the columns of the join the aggregate read before the
-	 * rewrite: the explain of the statement walked them and named a
-	 * column of the answer a column of another average (q07 failed its
-	 * explain on it).  The averages of a sorted query stay on the
-	 * coordinator until the entries above the aggregate name the columns
-	 * of the answer by their place
-	 */
-	if (state.avgs != NIL && original->sortClause != NIL)
-		return false;
-
-	/*
 	 * An average over a join that must move its tables ships the sum and
 	 * the count of the average through a motion of its own, and the
 	 * motion names the columns of the rows it carries by their place
@@ -13245,10 +13232,89 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 		return false;
 	/* Partial groups from different segments are not sorted by group key */
 	agg->aggstrategy = AGG_HASHED;
+	if (sort_above)
+	{
+		/*
+		 * The entries above the aggregate keep the aggregates the planner
+		 * planned, whose arguments name the columns of the join the
+		 * aggregate read before the rewrite: the aggregate answers the
+		 * columns of its segments now, and the explain of the statement
+		 * named a column of the answer a column of another average.  Every
+		 * node above the aggregate names its columns by the place of the
+		 * column of the answer
+		 */
+		Plan	   *above = stmt->planTree;
+
+		while (above != NULL && above != (Plan *) agg &&
+			   (IsA(above, Sort) || IsA(above, Limit)))
+		{
+			List	   *tlist = NIL;
+			ListCell   *lo;
+
+			foreach(lo, above->targetlist)
+			{
+				TargetEntry *otle = lfirst_node(TargetEntry, lo);
+				TargetEntry *atle = get_tle_by_resno(agg->plan.targetlist,
+													 otle->resno);
+				TargetEntry *ntle;
+
+				if (atle == NULL)
+				{
+					/*
+					 * A junk column of the planner's list answers nothing:
+					 * the segments keep no column for it
+					 */
+					if (!otle->resjunk)
+						return false;
+					ntle = makeTargetEntry((Expr *) makeConst(INT4OID, -1,
+										   InvalidOid, 4,
+										   Int32GetDatum(0), true, true),
+										   otle->resno, otle->resname, true);
+				}
+				else
+				{
+					ntle = makeTargetEntry((Expr *) makeVar(OUTER_VAR,
+											otle->resno,
+											exprType((Node *) atle->expr),
+											exprTypmod((Node *) atle->expr),
+											exprCollation((Node *) atle->expr), 0),
+											otle->resno, otle->resname,
+											otle->resjunk);
+				}
+				ntle->ressortgroupref = otle->ressortgroupref;
+				tlist = lappend(tlist, ntle);
+			}
+			above->targetlist = tlist;
+			above = above->lefttree;
+		}
+	}
 	if (original->sortClause != NIL && !sort_above)
 	{
 		Sort	   *sort = make_sort_from_sortclauses(original->sortClause,
 												  &agg->plan);
+		List	   *tlist = NIL;
+		ListCell   *lo;
+
+		/*
+		 * The entries of the sort name the columns of the answer by their
+		 * place: the entries the sort takes over name the columns by the
+		 * arguments of the combine, and the explain of the statement read
+		 * a column of the combine a column of the aggregate (q07 failed
+		 * its explain on the sums and the counts of its averages)
+		 */
+		foreach(lo, agg->plan.targetlist)
+		{
+			TargetEntry *atle = lfirst_node(TargetEntry, lo);
+			TargetEntry *ntle = makeTargetEntry((Expr *) makeVar(OUTER_VAR,
+									atle->resno, exprType((Node *) atle->expr),
+									exprTypmod((Node *) atle->expr),
+									exprCollation((Node *) atle->expr), 0),
+									atle->resno, atle->resname, false);
+
+			ntle->ressortgroupref = atle->ressortgroupref;
+			tlist = lappend(tlist, ntle);
+		}
+		sort->plan.targetlist = tlist;
 
 		gp_slice_sort_target(original, sort);
 
