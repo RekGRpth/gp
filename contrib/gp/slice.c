@@ -10119,6 +10119,238 @@ gp_slice_rollup_chain_plan(Query *cand, PlannedStmt *stmt)
 	return true;
 }
 
+/*
+ * The candidate of one arm: its alias in the query and its aggregate */
+typedef struct GpSublinkCand
+{
+	char	   *alias;
+	Query	   *query;
+} GpSublinkCand;
+
+static bool gp_slice_has_sublink(Node *node);
+static bool
+gp_slice_sublink_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		*(bool *) context = true;
+		return true;
+	}
+	return expression_tree_walker(node, gp_slice_sublink_walker, context);
+}
+
+/*
+ * The candidate of an arm of the FROM clause: one aggregate over one
+ * hashed table, grouped by the keys of it, whose condition reads the
+ * aggregates and a sublink of its own.  The segments answer the partial
+ * columns of the groups whole, and the condition of the aggregate, whose
+ * sublink the planner has turned into a parameter, stays on the
+ * coordinator above the combine
+ */
+static Query *
+gp_slice_sublink_candidate(Query *sq)
+{
+	RangeTblEntry *rte;
+	GpPolicy	policy;
+
+	if (sq->commandType != CMD_SELECT || !sq->hasAggs ||
+		sq->hasWindowFuncs || !sq->hasSubLinks ||
+		sq->setOperations != NULL || sq->cteList != NIL ||
+		sq->groupingSets != NIL || sq->distinctClause != NIL ||
+		sq->rowMarks != NIL || sq->limitCount != NULL ||
+		sq->limitOffset != NULL || sq->sortClause != NIL ||
+		sq->havingQual == NULL)
+		return NULL;
+	if (!IsA(sq->jointree, FromExpr) ||
+		list_length(sq->jointree->fromlist) != 1 ||
+		!IsA(linitial(sq->jointree->fromlist), RangeTblRef))
+		return NULL;
+	rte = rt_fetch(linitial_node(RangeTblRef,
+								 sq->jointree->fromlist)->rtindex,
+				   sq->rtable);
+	if (rte->rtekind != RTE_RELATION || !gp_policy_get(rte->relid, &policy) ||
+		policy.replicated || policy.nbuckets <= 0 ||
+		gp_policy_has_coordinator(&policy))
+		return NULL;
+
+	/*
+	 * The sublinks ride the condition alone: the answer of the segments
+	 * carries the groups of the table whole, and a sublink among the
+	 * columns would read a share of the table for a whole
+	 */
+	if (gp_slice_has_sublink((Node *) sq->targetList) ||
+		!gp_slice_has_sublink((Node *) sq->havingQual))
+		return NULL;
+
+	/* A correlated sublink would read the rows of one segment for a whole */
+	if (contain_vars_of_level((Node *) sq->havingQual, 1))
+		return NULL;
+	return sq;
+}
+
+/* Whether the expression carries a sublink anywhere */
+static bool
+gp_slice_has_sublink(Node *node)
+{
+	bool		found = false;
+
+	(void) expression_tree_walker(node, gp_slice_sublink_walker, &found);
+	return found;
+}
+
+/*
+ * The arms of the FROM clause read, somewhere under their wrappers, the
+ * aggregate of one table whose condition carries a sublink: the wrappers
+ * read the one subquery of their FROM clause each, and the aggregate
+ * keeps the groups of the table whole on the segments.  The arms stand in
+ * the entries of the range table of the query
+ */
+static void
+gp_slice_sublink_walk(Query *query, const char *refalias, List **cands)
+{
+	RangeTblEntry *rte;
+	Query	   *cand;
+
+	cand = gp_slice_sublink_candidate(query);
+	if (cand != NULL)
+	{
+		GpSublinkCand *c = palloc(sizeof(GpSublinkCand));
+
+		c->alias = pstrdup(refalias);
+		c->query = gp_slice_query_copy(cand);
+		*cands = lappend(*cands, c);
+		return;
+	}
+	if (query->commandType != CMD_SELECT ||
+		query->setOperations != NULL || query->cteList != NIL ||
+		!IsA(query->jointree, FromExpr) ||
+		list_length(query->jointree->fromlist) != 1 ||
+		!IsA(linitial(query->jointree->fromlist), RangeTblRef))
+		return;
+	rte = rt_fetch(linitial_node(RangeTblRef,
+								 query->jointree->fromlist)->rtindex,
+				   query->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+		rte->lateral || rte->self_reference)
+		return;
+	gp_slice_sublink_walk(rte->subquery, rte->eref->aliasname, cands);
+}
+
+/*
+ * The scan of the candidate of one arm: the scan names its entry by the
+ * alias the query gave the arm, and the aggregate stands past the sorts
+ * of the plan
+ */
+static Plan **
+gp_slice_sublink_slot(Plan *plan, PlannedStmt *stmt, const char *alias)
+{
+	Plan	  **left;
+
+	if (plan == NULL)
+		return NULL;
+	if (IsA(plan, SubqueryScan))
+	{
+		SubqueryScan *scan = (SubqueryScan *) plan;
+		RangeTblEntry *rte;
+		Plan	   *node;
+
+		if (scan->scan.scanrelid <= 0 ||
+			scan->scan.scanrelid > list_length(stmt->rtable))
+			return NULL;
+		rte = rt_fetch(scan->scan.scanrelid, stmt->rtable);
+		if (rte->eref != NULL && rte->eref->aliasname != NULL &&
+			strcmp(rte->eref->aliasname, alias) == 0)
+		{
+			node = scan->subplan;
+			while (node != NULL && (IsA(node, Sort) || IsA(node, Limit) ||
+									IsA(node, IncrementalSort) ||
+									IsA(node, Result)))
+				node = node->lefttree;
+			if (node != NULL && IsA(node, Agg) &&
+				((Agg *) node)->groupingSets == NIL)
+				return &scan->subplan;
+			return NULL;
+		}
+		return gp_slice_sublink_slot(scan->subplan, stmt, alias);
+	}
+	left = gp_slice_sublink_slot(plan->lefttree, stmt, alias);
+	if (left != NULL || plan->righttree == NULL)
+		return left;
+	return gp_slice_sublink_slot(plan->righttree, stmt, alias);
+}
+
+List *
+gp_slice_sublink_query(Query *parse)
+{
+	List	   *cands = NIL;
+	ListCell   *lc;
+
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		parse->hasSubLinks || parse->setOperations != NULL ||
+		parse->cteList != NIL || parse->groupingSets != NIL)
+		return NIL;
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->lateral || rte->self_reference)
+			continue;
+		gp_slice_sublink_walk(rte->subquery, rte->eref->aliasname, &cands);
+	}
+	return cands;
+}
+
+/*
+ * Run the aggregate of every arm on the segments: the segments answer the
+ * partial columns of the groups whole, and the condition of the
+ * aggregate, whose sublink the planner turned into a parameter, stays on
+ * the coordinator above the combine.  An arm whose slice the machinery
+ * refuses keeps its plan, and the join reads its rows whole either way
+ */
+bool
+gp_slice_sublink_plan(Query *parse, List *cands, PlannedStmt *stmt)
+{
+	ListCell   *lc;
+	bool		replaced = false;
+
+	foreach(lc, cands)
+	{
+		GpSublinkCand *c = lfirst(lc);
+		Plan	  **slot;
+		Index		rti = 0;
+		PlannedStmt sub;
+		Plan	   *plan;
+		Plan	   *parent = NULL;
+		bool		sort_above = false;
+		bool		done;
+
+		slot = gp_slice_sublink_slot(stmt->planTree, stmt, c->alias);
+		if (slot == NULL)
+			continue;
+		rti = ((SubqueryScan *) *slot)->scan.scanrelid;
+		plan = *slot;
+		while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit)))
+		{
+			if (IsA(plan, Sort))
+				sort_above = true;
+			parent = plan;
+			plan = plan->lefttree;
+		}
+		memcpy(&sub, stmt, sizeof(PlannedStmt));
+		sub.planTree = *slot;
+		done = gp_slice_join_partial(c->query, &sub, plan, parent,
+									 sort_above, false);
+		if (!done)
+			continue;
+		gp_slice_arm_slice_rename(sub.planTree, rti, stmt);
+		*slot = sub.planTree;
+		replaced = true;
+	}
+	return replaced;
+}
 
 /* The outer references of an expression tree of one body of an EXISTS */
 static bool
