@@ -1501,6 +1501,180 @@ gp_slice_plan_has_gather(Plan *plan)
 }
 
 /*
+ * The context of the pull-up of a wrapper body: the aggregate query under
+ * the wrapper and the place of the wrapper's derived table.  Every variable
+ * of the wrapper names a column of that table, and the pull-up answers with
+ * the expression of the column the aggregate carries
+ */
+typedef struct GpCtePullupContext
+{
+	Query	   *sub;
+	Index		rti;
+	bool		ok;
+} GpCtePullupContext;
+
+static Node *
+gp_slice_cte_pullup_mutator(Node *node, GpCtePullupContext *context)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+		TargetEntry *tle;
+
+		if (var->varno != context->rti || var->varlevelsup != 0 ||
+			var->varattno <= 0 ||
+			var->varattno > list_length(context->sub->targetList))
+		{
+			context->ok = false;
+			return node;
+		}
+		tle = list_nth(context->sub->targetList, var->varattno - 1);
+		return (Node *) copyObject(tle->expr);
+	}
+	return expression_tree_mutator(node, gp_slice_cte_pullup_mutator,
+								   (void *) context);
+}
+
+/*
+ * The body of a CTE that stands over the aggregate of one derived table of
+ * its FROM list: a projection over the columns of the aggregate in their
+ * order and a condition over them.  The projection and the condition fold
+ * into the query of the aggregate: the columns of the answer past the
+ * columns of the aggregate append to it as expressions over them, and the
+ * condition rides into the HAVING, whose expressions may read the results
+ * of the aggregates.  TPC-DS q39 reads its inv so.  The flattened query
+ * answers NULL when the wrapper carries anything else
+ */
+static Query *
+gp_slice_cte_body_pullup(Query *body)
+{
+	GpCtePullupContext context;
+	RangeTblRef *ref;
+	RangeTblEntry *rte;
+	Query	   *sub;
+	Query	   *raw;
+	ListCell   *lc;
+	Index		rti;
+	int			arity;
+
+	if (!IsA(body->jointree, FromExpr) ||
+		list_length(body->jointree->fromlist) != 1 ||
+		!IsA(linitial(body->jointree->fromlist), RangeTblRef))
+		return NULL;
+	ref = linitial_node(RangeTblRef, body->jointree->fromlist);
+	rti = ref->rtindex;
+	rte = rt_fetch(rti, body->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+		rte->lateral || rte->self_reference)
+		return NULL;
+	sub = rte->subquery;
+
+	/* The aggregate under the wrapper: a grouped aggregate query */
+	if (sub->commandType != CMD_SELECT || !sub->hasAggs ||
+		sub->groupClause == NIL || sub->setOperations != NULL ||
+		sub->distinctClause != NIL || sub->groupingSets != NIL ||
+		sub->hasWindowFuncs || sub->hasSubLinks || sub->cteList != NIL ||
+		sub->limitCount != NULL || sub->limitOffset != NULL ||
+		sub->sortClause != NIL || sub->havingQual != NULL)
+		return NULL;
+
+	/* The wrapper itself carries no machinery of its own */
+	if (body->setOperations != NULL || body->distinctClause != NIL ||
+		body->groupingSets != NIL || body->hasWindowFuncs ||
+		body->hasSubLinks || body->cteList != NIL || body->hasAggs ||
+		body->groupClause != NIL || body->sortClause != NIL ||
+		body->limitCount != NULL || body->limitOffset != NULL)
+		return NULL;
+
+	/*
+	 * The columns of the answer stand in the order of the columns of the
+	 * aggregate: the first columns pass through, one column of the
+	 * aggregate each, and the columns past them are expressions over the
+	 * columns of the aggregate (the cov of TPC-DS q39 reads its stdev and
+	 * its mean so)
+	 */
+	arity = 0;
+	foreach(lc, sub->targetList)
+		if (!lfirst_node(TargetEntry, lc)->resjunk)
+			arity++;
+	foreach(lc, body->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Var		   *var;
+
+		if (tle->resjunk || tle->resno > arity)
+			continue;
+		if (!IsA(tle->expr, Var))
+			return NULL;
+		var = (Var *) tle->expr;
+		if (var->varno != rti || var->varlevelsup != 0 ||
+			var->varattno != tle->resno)
+			return NULL;
+	}
+
+	context.sub = sub;
+	context.rti = rti;
+	context.ok = true;
+	raw = copyObject(sub);
+	foreach(lc, body->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		TargetEntry *newtle;
+		Node	   *expr;
+
+		if (tle->resjunk || tle->resno <= arity)
+			continue;
+		expr = gp_slice_cte_pullup_mutator((Node *) tle->expr, &context);
+		if (!context.ok || expr == NULL)
+			return NULL;
+		newtle = copyObject(tle);
+		newtle->expr = (Expr *) expr;
+		raw->targetList = lappend(raw->targetList, newtle);
+	}
+
+	/* The condition of the wrapper reads the results of the aggregates */
+	if (body->jointree->quals != NULL)
+	{
+		Node	   *qual = gp_slice_cte_pullup_mutator(body->jointree->quals,
+													   &context);
+
+		if (!context.ok || qual == NULL)
+			return NULL;
+		raw->havingQual = qual;
+	}
+	return raw;
+}
+
+/*
+ * The final expressions of the combine of a slice read the columns of the
+ * answer of the segments by the place of the outer tuple.  A sort above the
+ * combine keeps the columns of the combine, and a place past them fails the
+ * explain of the statement: the sort projects nothing (a sort hands the
+ * tuples of its input up whole), so its columns exist for the explain
+ * alone, and every column of the segments they read names itself as the
+ * column of the CTE that carries it
+ */
+static Node *
+gp_slice_cte_sort_vars(Node *node, CustomScan **cscan_p)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var) && ((Var *) node)->varno == OUTER_VAR &&
+		((Var *) node)->varattno > 0 &&
+		((Var *) node)->varattno <= list_length((*cscan_p)->custom_scan_tlist))
+	{
+		TargetEntry *tle = list_nth((*cscan_p)->custom_scan_tlist,
+									((Var *) node)->varattno - 1);
+
+		return (Node *) copyObject(tle->expr);
+	}
+	return expression_tree_mutator(node, gp_slice_cte_sort_vars,
+								   (void *) cscan_p);
+}
+
+/*
  * Replace the aggregate of a CTE with a scan that runs it on the segments,
  * in the subplan with the given number.  The outer query keeps its plan:
  * it sees the same rows of the CTE as before.  A CTE whose grouping covers
@@ -1511,13 +1685,14 @@ gp_slice_plan_has_gather(Plan *plan)
 static bool
 gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 {
-	Plan	   *subplan;
+	Plan	   *subplan = NULL;
 	Plan	   *parent = NULL;
 	Plan	   *plan;
 	Plan	   *below;
 	Agg		   *agg;
 	bool		replicated = false;
 	bool		motion = false;
+	bool		replanned = false;
 	GpLocus		locus;
 
 	/*
@@ -1529,8 +1704,33 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 	if (original->sortClause != NIL)
 		return false;
 
+	/*
+	 * A wrapper over the aggregate of one derived table folds into the
+	 * query of the aggregate: the plan replans without the wrapper, and the
+	 * machinery of the segments reads a body it knows (TPC-DS q39 reads its
+	 * inv so).  The statement takes the fresh plan at the replacement below.
+	 * The answer of the body keeps the columns of the CTE, and the answer
+	 * of the segments carries the partial entries of the split aggregates
+	 * past them: the columns of the answer of the CTE name those entries
+	 * too, at the replacement below
+	 */
+	{
+		Query	   *flat = gp_slice_cte_body_pullup(original);
+
+		if (flat != NULL)
+		{
+			PlannedStmt *psub;
+
+			psub = standard_planner(copyObject(flat), NULL, 0, NULL, NULL);
+			original = flat;
+			subplan = psub->planTree;
+			replanned = true;
+		}
+	}
+
 	/* Find the aggregate of the subplan, below its sorts and limits */
-	subplan = list_nth(stmt->subplans, cteplanid - 1);
+	if (subplan == NULL)
+		subplan = list_nth(stmt->subplans, cteplanid - 1);
 	plan = subplan;
 	while (plan != NULL && !IsA(plan, Agg))
 	{
@@ -1599,6 +1799,13 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 		}
 		memcpy(&sub, stmt, sizeof(PlannedStmt));
 		sub.planTree = subplan;
+
+		/*
+		 * The fresh plan of a flattened wrapper reads the range table of the
+		 * flattened query, not the one of the statement
+		 */
+		if (replanned)
+			sub.rtable = original->rtable;
 		if (!gp_slice_join_plan(original, &sub, 0, 0))
 			return false;
 		if (sorted)
@@ -1614,6 +1821,7 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 		{
 			Plan	   *walk = sub.planTree;
 			CustomScan *cscan;
+			RangeTblEntry *cter = NULL;
 			Index		varno = 0;
 			bool		found = false;
 			ListCell   *lt;
@@ -1636,12 +1844,34 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 				varno++;
 				if (rte->rtekind == RTE_CTE)
 				{
+					cter = rte;
 					found = true;
 					break;
 				}
 			}
 			if (!found)
 				return false;
+
+			/*
+			 * The answer of the segments stands wider than the columns of
+			 * the CTE when its aggregates split into the partial columns of
+			 * the sums, the counts and the squares: the descriptor names a
+			 * column of the CTE that the query has none of, and the explain
+			 * of the statement fails on the name.  The columns of the answer
+			 * of a CTE are what the CTE carries and the partial entries of
+			 * its split aggregates: name the entries past the columns of the
+			 * CTE after their places
+			 */
+			foreach(lt, cscan->custom_scan_tlist)
+			{
+				TargetEntry *tle = lfirst_node(TargetEntry, lt);
+
+				while (tle->resno > list_length(cter->eref->colnames))
+					cter->eref->colnames =
+						lappend(cter->eref->colnames,
+								makeString(psprintf("partial%d",
+													list_length(cter->eref->colnames) + 1)));
+			}
 			foreach(lt, cscan->custom_scan_tlist)
 			{
 				TargetEntry *tle = lfirst_node(TargetEntry, lt);
@@ -1654,15 +1884,25 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 			}
 
 			/*
-			 * The sort above the scan shares the columns of the scan, and
-			 * the columns of a scan name themselves by the place of their
+			 * A sort that reads the scan shares its columns, and the
+			 * columns of a scan name themselves by the place of their
 			 * index, which the deparse of the statement does not read: the
 			 * columns of the sort name themselves as the columns of the
-			 * CTE, the way the descriptor of the slice does
+			 * CTE, the way the descriptor of the slice does.  A sort above
+			 * the combine of the split aggregates keeps the columns of the
+			 * combine, and the places of the segments past them name
+			 * themselves by the columns of the CTE
 			 */
 			if (IsA(sub.planTree, Sort))
-				sub.planTree->targetlist =
-					copyObject(cscan->custom_scan_tlist);
+			{
+				if (outerPlan(sub.planTree) == (Plan *) cscan)
+					sub.planTree->targetlist =
+						copyObject(cscan->custom_scan_tlist);
+				else
+					sub.planTree->targetlist = (List *)
+						gp_slice_cte_sort_vars((Node *) sub.planTree->targetlist,
+											   &cscan);
+			}
 		}
 		lfirst(list_nth_cell(stmt->subplans, cteplanid - 1)) = sub.planTree;
 		return true;
@@ -1677,6 +1917,15 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 	 * single-table path alone
 	 */
 	if (agg->aggstrategy == AGG_SORTED || agg->aggstrategy == AGG_MIXED)
+		return false;
+
+	/*
+	 * The fresh plan of a flattened wrapper reads the range table of the
+	 * flattened query, and the machinery of the single table reads the
+	 * policies of its tables by the range table of the statement: such a
+	 * body stays behind until that machinery names the range table it reads
+	 */
+	if (replanned)
 		return false;
 
 	locus = gp_locus_plan(&agg->plan, stmt->rtable, stmt->subplans);
@@ -10927,19 +11176,23 @@ gp_partial_stddev_final(GpPartialStdDev *sd, GpPartialState *state)
 	Aggref	   *sumagg;
 	Aggref	   *cntagg;
 	Aggref	   *sqagg;
-	Expr	   *mul = NULL;
+	Expr	   *num;
 	Expr	   *one;
+	Expr	   *zero;
 	Expr	   *two;
 	FuncExpr   *mulfn;
-	FuncExpr   *meanfn;
 	FuncExpr   *subfn;
 	FuncExpr   *nmfn;
 	FuncExpr   *vdfn;
+	FuncExpr   *ratiofn;
 	FuncExpr   *sqrtfn;
 	FuncExpr   *ltfn;
+	FuncExpr   *lefn;
 	CaseWhen   *when;
 	CaseExpr   *caseexpr;
+	CaseExpr   *inner;
 	Oid			opno;
+	Oid			mulopno;
 	Oid			sqrtoid;
 
 	/* Every column of the answer is a numeric column already */
@@ -10988,31 +11241,38 @@ gp_partial_stddev_final(GpPartialStdDev *sd, GpPartialState *state)
 	if (cntagg->aggtype != NUMERICOID)
 		return NULL;
 
+	/*
+	 * The variance of the sample is the ratio of N * sumX2 - sumX * sumX
+	 * and N * (N - 1).  The products ride into the numerator first, the
+	 * way the stddev of the coordinator builds it: the arithmetic of
+	 * numeric answers a product of whole numbers exactly, and the
+	 * numerator of a group whose values agree never comes back negative.
+	 * A numerator that rounds to zero answers a zero, and a square root of
+	 * a negative number fails the query
+	 */
 	opno = LookupOperName(NULL, list_make1(makeString((char *) "*")),
 						  NUMERICOID, NUMERICOID, true, -1);
 	if (!OidIsValid(opno))
 		return NULL;
+	mulopno = opno;
+	mulfn = makeNode(FuncExpr);
+	mulfn->funcid = get_opcode(opno);
+	mulfn->funcresulttype = NUMERICOID;
+	mulfn->args = list_make2((Expr *) cntagg, (Expr *) sqagg);
+	num = (Expr *) mulfn;
 	mulfn = makeNode(FuncExpr);
 	mulfn->funcid = get_opcode(opno);
 	mulfn->funcresulttype = NUMERICOID;
 	mulfn->args = list_make2((Expr *) sumagg, (Expr *) sumagg);
-	mul = (Expr *) mulfn;
-	opno = LookupOperName(NULL, list_make1(makeString((char *) "/")),
-						  NUMERICOID, NUMERICOID, true, -1);
-	if (!OidIsValid(opno))
-		return NULL;
-	meanfn = makeNode(FuncExpr);
-	meanfn->funcid = get_opcode(opno);
-	meanfn->funcresulttype = NUMERICOID;
-	meanfn->args = list_make2(mul, (Expr *) cntagg);
+	subfn = makeNode(FuncExpr);
 	opno = LookupOperName(NULL, list_make1(makeString((char *) "-")),
 						  NUMERICOID, NUMERICOID, true, -1);
 	if (!OidIsValid(opno))
 		return NULL;
-	subfn = makeNode(FuncExpr);
 	subfn->funcid = get_opcode(opno);
 	subfn->funcresulttype = NUMERICOID;
-	subfn->args = list_make2((Expr *) sqagg, meanfn);
+	subfn->args = list_make2(num, (Expr *) mulfn);
+	num = (Expr *) subfn;
 	one = gp_partial_cast((Expr *) makeConst(INT8OID, -1, InvalidOid, 8,
 											Int64GetDatum(1), false, true),
 						  INT8OID, NUMERICOID);
@@ -11023,20 +11283,52 @@ gp_partial_stddev_final(GpPartialStdDev *sd, GpPartialState *state)
 	nmfn->funcresulttype = NUMERICOID;
 	nmfn->args = list_make2((Expr *) cntagg, one);
 	vdfn = makeNode(FuncExpr);
-	vdfn->funcid = get_opcode(opno);
+	vdfn->funcid = get_opcode(mulopno);
 	vdfn->funcresulttype = NUMERICOID;
-	vdfn->args = list_make2(subfn, (Expr *) nmfn);
+	vdfn->args = list_make2((Expr *) cntagg, (Expr *) nmfn);
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "/")),
+						  NUMERICOID, NUMERICOID, true, -1);
+	if (!OidIsValid(opno))
+		return NULL;
+	ratiofn = makeNode(FuncExpr);
+	ratiofn->funcid = get_opcode(opno);
+	ratiofn->funcresulttype = NUMERICOID;
+	ratiofn->args = list_make2(num, (Expr *) vdfn);
 	sqrtoid = gp_partial_func("sqrt", NUMERICOID);
 	if (!OidIsValid(sqrtoid))
 		return NULL;
 	sqrtfn = makeNode(FuncExpr);
 	sqrtfn->funcid = sqrtoid;
 	sqrtfn->funcresulttype = NUMERICOID;
-	sqrtfn->args = list_make1((Expr *) vdfn);
-	two = (Expr *) makeConst(INT8OID, -1, InvalidOid, 8, Int64GetDatum(2),
-							 false, true);
+	sqrtfn->args = list_make1((Expr *) ratiofn);
+	zero = gp_partial_cast((Expr *) makeConst(INT8OID, -1, InvalidOid, 8,
+											 Int64GetDatum(0), false, true),
+						   INT8OID, NUMERICOID);
+	if (zero == NULL)
+		return NULL;
+	two = gp_partial_cast((Expr *) makeConst(INT8OID, -1, InvalidOid, 8,
+											Int64GetDatum(2), false, true),
+						  INT8OID, NUMERICOID);
+	if (two == NULL)
+		return NULL;
+	opno = LookupOperName(NULL, list_make1(makeString((char *) "<=")),
+						  NUMERICOID, NUMERICOID, true, -1);
+	if (!OidIsValid(opno))
+		return NULL;
+	lefn = makeNode(FuncExpr);
+	lefn->funcid = get_opcode(opno);
+	lefn->funcresulttype = BOOLOID;
+	lefn->args = list_make2(num, zero);
+	when = makeNode(CaseWhen);
+	when->expr = (Expr *) lefn;
+	when->result = (Expr *) zero;
+	inner = makeNode(CaseExpr);
+	inner->casetype = NUMERICOID;
+	inner->casecollid = InvalidOid;
+	inner->args = list_make1(when);
+	inner->defresult = (Expr *) sqrtfn;
 	opno = LookupOperName(NULL, list_make1(makeString((char *) "<")),
-						  INT8OID, INT8OID, true, -1);
+						  NUMERICOID, NUMERICOID, true, -1);
 	if (!OidIsValid(opno))
 		return NULL;
 	ltfn = makeNode(FuncExpr);
@@ -11050,7 +11342,7 @@ gp_partial_stddev_final(GpPartialStdDev *sd, GpPartialState *state)
 	caseexpr->casetype = NUMERICOID;
 	caseexpr->casecollid = InvalidOid;
 	caseexpr->args = list_make1(when);
-	caseexpr->defresult = (Expr *) sqrtfn;
+	caseexpr->defresult = (Expr *) inner;
 	return (Expr *) caseexpr;
 }
 
