@@ -10062,6 +10062,29 @@ gp_slice_rollup_chain_plan(Query *cand, PlannedStmt *stmt)
 	bool		sort_above = false;
 	bool		done;
 
+	/*
+	 * The aggregate of the query itself, under the sorts and the limit of
+	 * it: the columns of its slice name themselves by the entries of the
+	 * query, which are the entries of the statement, and no rename reads
+	 * them
+	 */
+	plan = stmt->planTree;
+	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit)))
+	{
+		if (IsA(plan, Sort))
+			sort_above = true;
+		parent = plan;
+		plan = plan->lefttree;
+	}
+	if (plan != NULL && IsA(plan, Agg) &&
+		((Agg *) plan)->groupingSets != NIL &&
+		((Agg *) plan)->aggstrategy == AGG_SORTED)
+	{
+		done = gp_slice_join_partial(cand, stmt, plan, parent, sort_above,
+									 false);
+		return done;
+	}
+
 	slot = gp_slice_rollup_slot(stmt->planTree);
 	if (slot == NULL)
 		return false;
