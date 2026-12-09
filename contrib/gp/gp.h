@@ -183,6 +183,8 @@ extern bool gp_slice_union_branches_plan(Query *parse, List *branches,
 extern List *gp_slice_union_arms_query(Query *parse);
 extern bool gp_slice_union_arms_plan(Query *parse, List *rtis,
 				PlannedStmt *stmt);
+extern Query *gp_slice_rollup_chain_query(Query *parse);
+extern bool gp_slice_rollup_chain_plan(Query *cand, PlannedStmt *stmt);
 extern bool gp_slice_insert_motion(Query *parse, bool *motion);
 
 /* stats.c */

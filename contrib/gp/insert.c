@@ -976,6 +976,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	Query	   *union_original = NULL;
 	List	   *union_branches = NIL;
 	List	   *union_arms = NIL;
+	Query	   *rollup_cand = NULL;
 	List	   *cte_slices = NIL;
 	Query	   *cte_selfjoin = NULL;
 	Query	   *cte_ctemulti = NULL;
@@ -1034,6 +1035,9 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 			union_branches = gp_slice_union_branches_query(parse);
 		if (union_original == NULL && union_branches == NIL)
 			union_arms = gp_slice_union_arms_query(parse);
+		if (union_original == NULL && union_branches == NIL &&
+			union_arms == NIL)
+			rollup_cand = gp_slice_rollup_chain_query(parse);
 		if (union_original == NULL)
 			window_original = gp_slice_window_query(parse);
 		if (window_original == NULL)
@@ -1059,7 +1063,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 
 	/* A GpSlice is distributed itself, not a branch of a parallel Gather */
 	if (union_original != NULL || union_branches != NIL ||
-		union_arms != NIL ||
+		union_arms != NIL || rollup_cand != NULL ||
 		cte_slices != NIL || cte_selfjoin != NULL || cte_ctemulti != NULL ||
 		window_original != NULL || cte_original != NULL ||
 		distinct_original != NULL || grouping_original != NULL ||
@@ -1110,6 +1114,8 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		replaced = gp_slice_union_branches_plan(parse, union_branches, stmt);
 	if (!replaced && union_arms != NIL)
 		replaced = gp_slice_union_arms_plan(parse, union_arms, stmt);
+	if (!replaced && rollup_cand != NULL)
+		replaced = gp_slice_rollup_chain_plan(rollup_cand, stmt);
 	if (!replaced && cte_selfjoin != NULL)
 		replaced = gp_slice_cte_selfjoin_plan(cte_selfjoin, stmt);
 	if (!replaced && cte_ctemulti != NULL)
