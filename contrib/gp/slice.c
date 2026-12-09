@@ -1675,6 +1675,41 @@ gp_slice_cte_sort_vars(Node *node, CustomScan **cscan_p)
 }
 
 /*
+ * The columns of the answer of a slice name themselves by the columns of
+ * the entry of the statement the query reads it by, and the explain of the
+ * statement deparses them against that entry: the places past the columns
+ * of the query (the partial entries of the split aggregates) carry names
+ * of their own, after their numbers.  The types of the columns are the
+ * types of the expressions the segments answer
+ */
+static void
+gp_slice_descriptor_rename(CustomScan *cscan, Index rti, RangeTblEntry *rte)
+{
+	ListCell   *lc;
+
+	foreach(lc, cscan->custom_scan_tlist)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		while (tle->resno > list_length(rte->eref->colnames))
+			rte->eref->colnames =
+				lappend(rte->eref->colnames,
+						makeString(psprintf("partial%d",
+											list_length(rte->eref->colnames) + 1)));
+	}
+	foreach(lc, cscan->custom_scan_tlist)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Var		   *var = makeVar(rti, tle->resno,
+									 exprType((Node *) tle->expr),
+									 exprTypmod((Node *) tle->expr),
+									 exprCollation((Node *) tle->expr), 0);
+
+		tle->expr = (Expr *) var;
+	}
+}
+
+/*
  * Replace the aggregate of a CTE with a scan that runs it on the segments,
  * in the subplan with the given number.  The outer query keeps its plan:
  * it sees the same rows of the CTE as before.  A CTE whose grouping covers
@@ -1824,7 +1859,6 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 			RangeTblEntry *cter = NULL;
 			Index		varno = 0;
 			bool		found = false;
-			ListCell   *lt;
 
 			while (walk != NULL && !IsA(walk, CustomScan))
 			{
@@ -1851,37 +1885,7 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 			}
 			if (!found)
 				return false;
-
-			/*
-			 * The answer of the segments stands wider than the columns of
-			 * the CTE when its aggregates split into the partial columns of
-			 * the sums, the counts and the squares: the descriptor names a
-			 * column of the CTE that the query has none of, and the explain
-			 * of the statement fails on the name.  The columns of the answer
-			 * of a CTE are what the CTE carries and the partial entries of
-			 * its split aggregates: name the entries past the columns of the
-			 * CTE after their places
-			 */
-			foreach(lt, cscan->custom_scan_tlist)
-			{
-				TargetEntry *tle = lfirst_node(TargetEntry, lt);
-
-				while (tle->resno > list_length(cter->eref->colnames))
-					cter->eref->colnames =
-						lappend(cter->eref->colnames,
-								makeString(psprintf("partial%d",
-													list_length(cter->eref->colnames) + 1)));
-			}
-			foreach(lt, cscan->custom_scan_tlist)
-			{
-				TargetEntry *tle = lfirst_node(TargetEntry, lt);
-				Var		   *var = makeVar(varno, tle->resno,
-											 exprType((Node *) tle->expr),
-											 exprTypmod((Node *) tle->expr),
-											 exprCollation((Node *) tle->expr), 0);
-
-				tle->expr = (Expr *) var;
-			}
+			gp_slice_descriptor_rename(cscan, varno, cter);
 
 			/*
 			 * A sort that reads the scan shares its columns, and the
@@ -2524,6 +2528,91 @@ gp_slice_union_branches_query(Query *parse)
 		return NIL;
 	return gp_slice_union_branches_of(rte->subquery, true,
 									  parse->cteList, 2);
+}
+
+/*
+ * The query of the aggregate of one join under the wrappers of an arm of
+ * a union: every wrapper reads the one subquery of its FROM clause, and
+ * the aggregate reads the join the machinery answers.  A wrapper that
+ * keeps a limit, a set operation, a CTE or a sublink of its own answers
+ * for the arm whole, and the arm keeps the plan of the coordinator
+ */
+static Query *
+gp_slice_union_arm_candidate(Query *query)
+{
+	while (query != NULL)
+	{
+		RangeTblEntry *rte;
+
+		if (gp_slice_join_query(query) != NULL)
+			return query;
+		if (query->commandType != CMD_SELECT ||
+			query->setOperations != NULL || query->cteList != NIL ||
+			query->hasSubLinks || query->hasRowSecurity ||
+			query->limitCount != NULL || query->limitOffset != NULL ||
+			!IsA(query->jointree, FromExpr) ||
+			list_length(query->jointree->fromlist) != 1 ||
+			!IsA(linitial(query->jointree->fromlist), RangeTblRef))
+			return NULL;
+		rte = rt_fetch(linitial_node(RangeTblRef,
+									 query->jointree->fromlist)->rtindex,
+					   query->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->lateral || rte->self_reference)
+			return NULL;
+		query = rte->subquery;
+	}
+	return NULL;
+}
+
+/*
+ * The arms of a union that reads as the one subquery of the FROM clause,
+ * or that is the set operation of the query itself, when every arm reads
+ * the aggregate of one join under its wrappers: the windows, the filters
+ * and the union keep the coordinator above the slices of the arms.  The
+ * arms stand in the order of the tree of the set operation.  NIL when an
+ * arm carries no sliceable inner
+ */
+List *
+gp_slice_union_arms_query(Query *parse)
+{
+	Query	   *union_query;
+	RangeTblEntry *rte;
+	List	   *rtis = NIL;
+	ListCell   *lc;
+
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		parse->hasAggs || parse->hasSubLinks || parse->hasTargetSRFs ||
+		parse->hasRowSecurity || parse->groupingSets != NIL ||
+		parse->rowMarks != NIL)
+		return NIL;
+	if (parse->setOperations != NULL)
+		union_query = parse;
+	else
+	{
+		if (!IsA(parse->jointree, FromExpr) ||
+			list_length(parse->jointree->fromlist) != 1 ||
+			!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+			return NIL;
+		rte = rt_fetch(linitial_node(RangeTblRef,
+									 parse->jointree->fromlist)->rtindex,
+					   parse->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->lateral || rte->self_reference ||
+			rte->subquery->setOperations == NULL)
+			return NIL;
+		union_query = rte->subquery;
+	}
+	if (!gp_slice_setop_tree(union_query, union_query->setOperations, &rtis))
+		return NIL;
+	foreach(lc, rtis)
+	{
+		RangeTblEntry *arm = rt_fetch(lfirst_int(lc), union_query->rtable);
+
+		if (gp_slice_union_arm_candidate(arm->subquery) == NULL)
+			return NIL;
+	}
+	return rtis;
 }
 
 /* Whether the FROM clause reads the appendrel of a flattened UNION ALL */
@@ -3240,6 +3329,162 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 	/* The planner flattens the union into an appendrel of the branches */
 	return gp_slice_union_branches_apply(branches, stmt, stmt->planTree, 0,
 										 list_length(parse->rtable));
+}
+
+/*
+ * The scan of the query the machinery answers, under the wrappers of an
+ * arm of the union: every scan names the entry of the statement it reads,
+ * and the query of a candidate names the join the machinery answers.  The
+ * wrappers between keep their plans: the windows, the filters and the
+ * projections read the answer the segments bring
+ */
+static Plan **
+gp_slice_union_arm_slot(Plan *plan, Query *level, PlannedStmt *stmt,
+						Query **cand_p, Index *rti_p)
+{
+	while (plan != NULL)
+	{
+		if (IsA(plan, SubqueryScan))
+		{
+			SubqueryScan *scan = (SubqueryScan *) plan;
+			RangeTblEntry *rte;
+
+			if (!IsA(level->jointree, FromExpr) ||
+				list_length(level->jointree->fromlist) != 1 ||
+				!IsA(linitial(level->jointree->fromlist), RangeTblRef))
+				return NULL;
+			rte = rt_fetch(linitial_node(RangeTblRef,
+										 level->jointree->fromlist)->rtindex,
+						   level->rtable);
+			if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL)
+				return NULL;
+			level = rte->subquery;
+			if (rt_fetch(scan->scan.scanrelid, stmt->rtable)->rtekind !=
+				RTE_SUBQUERY)
+				return NULL;
+			{
+				Query	   *cand = gp_slice_join_query(level);
+
+				if (cand != NULL)
+				{
+					*cand_p = cand;
+					*rti_p = scan->scan.scanrelid;
+					return &scan->subplan;
+				}
+			}
+			plan = scan->subplan;
+			continue;
+		}
+		if (plan->righttree != NULL || plan->lefttree == NULL ||
+			!(IsA(plan, Sort) || IsA(plan, IncrementalSort) ||
+			  IsA(plan, Limit) || IsA(plan, Result) || IsA(plan, WindowAgg)))
+			return NULL;
+		plan = plan->lefttree;
+	}
+	return NULL;
+}
+
+/*
+ * Run the aggregate of every arm of the union on the segments.  The
+ * wrappers of every arm, the windows among them, keep the plan of the
+ * coordinator above the slice, and the union keeps the append of the
+ * answers.  An arm whose slice the machinery refuses keeps its plan, and
+ * the union reads its rows whole either way
+ */
+static Query *gp_slice_union_arms_ranked(Query *parse);
+
+bool
+gp_slice_union_arms_plan(Query *parse, List *rtis, PlannedStmt *stmt)
+{
+	Plan	   *plan = stmt->planTree;
+	Query	   *ranked;
+	Append	   *append;
+	ListCell   *lc;
+	int			i;
+	bool		replaced = false;
+
+	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+							IsA(plan, IncrementalSort) || IsA(plan, Result) ||
+							IsA(plan, Unique)))
+		plan = plan->lefttree;
+	if (plan == NULL || !IsA(plan, Append))
+		return false;
+	append = (Append *) plan;
+	if (list_length(append->appendplans) != list_length(rtis))
+		return false;
+	ranked = gp_slice_union_arms_ranked(parse);
+	if (ranked == NULL)
+		return false;
+
+	i = 0;
+	foreach(lc, append->appendplans)
+	{
+		Plan	  **slot;
+		Query	   *arm;
+		Query	   *cand = NULL;
+		Index		rti = 0;
+		PlannedStmt sub;
+		bool		done;
+
+		if (i >= list_length(rtis))
+			break;
+		arm = rt_fetch(list_nth_int(rtis, i), ranked->rtable)->subquery;
+		i++;
+		if (arm == NULL)
+			continue;
+		slot = gp_slice_union_arm_slot(lfirst(lc), arm, stmt, &cand, &rti);
+		if (slot == NULL)
+			continue;
+		memcpy(&sub, stmt, sizeof(PlannedStmt));
+		sub.planTree = *slot;
+		done = gp_slice_join_plan(cand, &sub, 0, 0);
+		if (done)
+		{
+			Plan	   *walk = sub.planTree;
+			CustomScan *cscan = NULL;
+
+			while (walk != NULL && !IsA(walk, CustomScan))
+			{
+				if (walk->righttree != NULL)
+					break;
+				walk = walk->lefttree;
+			}
+			if (walk != NULL)
+				cscan = (CustomScan *) walk;
+			if (cscan != NULL && cscan->methods == &gp_slice_plan_methods)
+				gp_slice_descriptor_rename(cscan, rti,
+										   rt_fetch(rti, stmt->rtable));
+			*slot = sub.planTree;
+			replaced = true;
+		}
+	}
+	return replaced;
+}
+
+/*
+ * The query whose set operation is the union the machinery answers: the
+ * set operation of the query itself, or of the one subquery of its FROM
+ * clause
+ */
+static Query *
+gp_slice_union_arms_ranked(Query *parse)
+{
+	RangeTblEntry *rte;
+
+	if (parse->setOperations != NULL)
+		return parse;
+	if (!IsA(parse->jointree, FromExpr) ||
+		list_length(parse->jointree->fromlist) != 1 ||
+		!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		return NULL;
+	rte = rt_fetch(linitial_node(RangeTblRef,
+								 parse->jointree->fromlist)->rtindex,
+				   parse->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+		rte->lateral || rte->self_reference ||
+		rte->subquery->setOperations == NULL)
+		return NULL;
+	return rte->subquery;
 }
 
 /* The slices of the body of one CTE of the query */
@@ -13934,8 +14179,10 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 				rebind.cols = cols;
 				rebind.naggs = list_length(finalstate.aggs);
 				rebind.navgs = list_length(finalstate.avgs);
+				rebind.nstddevs = list_length(finalstate.stddevs);
 				rebind.a_done = 0;
 				rebind.v_done = 0;
+				rebind.sd_done = 0;
 				rebind.c = 0;
 				rebind.oob = false;
 				gp_slice_join_rebind_walk((Node *) agg->plan.qual, &rebind);

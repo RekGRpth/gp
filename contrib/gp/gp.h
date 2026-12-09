@@ -180,6 +180,9 @@ extern Query *gp_slice_union_query(Query *parse);
 extern List *gp_slice_union_branches_query(Query *parse);
 extern bool gp_slice_union_branches_plan(Query *parse, List *branches,
 				PlannedStmt *stmt);
+extern List *gp_slice_union_arms_query(Query *parse);
+extern bool gp_slice_union_arms_plan(Query *parse, List *rtis,
+				PlannedStmt *stmt);
 extern bool gp_slice_insert_motion(Query *parse, bool *motion);
 
 /* stats.c */
