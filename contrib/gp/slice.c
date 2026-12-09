@@ -3340,7 +3340,8 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
  */
 static Plan **
 gp_slice_union_arm_slot(Plan *plan, Query *level, PlannedStmt *stmt,
-						Query **cand_p, Index *rti_p)
+						Query *(*candidate_of)(Query *), Query **cand_p,
+						Index *rti_p)
 {
 	while (plan != NULL)
 	{
@@ -3363,7 +3364,7 @@ gp_slice_union_arm_slot(Plan *plan, Query *level, PlannedStmt *stmt,
 				RTE_SUBQUERY)
 				return NULL;
 			{
-				Query	   *cand = gp_slice_join_query(level);
+				Query	   *cand = candidate_of(level);
 
 				if (cand != NULL)
 				{
@@ -3392,6 +3393,7 @@ gp_slice_union_arm_slot(Plan *plan, Query *level, PlannedStmt *stmt,
  * the union reads its rows whole either way
  */
 static Query *gp_slice_union_arms_ranked(Query *parse);
+static void gp_slice_arm_slice_rename(Plan *tree, Index rti, PlannedStmt *stmt);
 
 bool
 gp_slice_union_arms_plan(Query *parse, List *rtis, PlannedStmt *stmt)
@@ -3432,7 +3434,8 @@ gp_slice_union_arms_plan(Query *parse, List *rtis, PlannedStmt *stmt)
 		i++;
 		if (arm == NULL)
 			continue;
-		slot = gp_slice_union_arm_slot(lfirst(lc), arm, stmt, &cand, &rti);
+		slot = gp_slice_union_arm_slot(lfirst(lc), arm, stmt,
+									   gp_slice_join_query, &cand, &rti);
 		if (slot == NULL)
 			continue;
 		memcpy(&sub, stmt, sizeof(PlannedStmt));
@@ -3440,25 +3443,36 @@ gp_slice_union_arms_plan(Query *parse, List *rtis, PlannedStmt *stmt)
 		done = gp_slice_join_plan(cand, &sub, 0, 0);
 		if (done)
 		{
-			Plan	   *walk = sub.planTree;
-			CustomScan *cscan = NULL;
-
-			while (walk != NULL && !IsA(walk, CustomScan))
-			{
-				if (walk->righttree != NULL)
-					break;
-				walk = walk->lefttree;
-			}
-			if (walk != NULL)
-				cscan = (CustomScan *) walk;
-			if (cscan != NULL && cscan->methods == &gp_slice_plan_methods)
-				gp_slice_descriptor_rename(cscan, rti,
-										   rt_fetch(rti, stmt->rtable));
+			gp_slice_arm_slice_rename(sub.planTree, rti, stmt);
 			*slot = sub.planTree;
 			replaced = true;
 		}
 	}
 	return replaced;
+}
+
+/*
+ * The descriptor of the slice that replaced the query names its columns by
+ * the entry the scan reads, the way every slice of an arm does
+ */
+static void
+gp_slice_arm_slice_rename(Plan *tree, Index rti, PlannedStmt *stmt)
+{
+	Plan	   *walk = tree;
+	CustomScan *cscan = NULL;
+
+	while (walk != NULL && !IsA(walk, CustomScan))
+	{
+		if (walk->righttree != NULL)
+			return;
+		walk = walk->lefttree;
+	}
+	if (walk == NULL)
+		return;
+	cscan = (CustomScan *) walk;
+	if (cscan->methods != &gp_slice_plan_methods)
+		return;
+	gp_slice_descriptor_rename(cscan, rti, rt_fetch(rti, stmt->rtable));
 }
 
 /*
@@ -9907,6 +9921,181 @@ return NULL;
 
 	return gp_slice_query_copy(parse);
 }
+/*
+ * The aggregate of one join grouped by grouping sets: the sets group the
+ * rows of the join everywhere, and the groups of a set that misses a key
+ * of the distribution stand on every segment, so the aggregate moves
+ * through the partial columns of the sums, the counts and the squares,
+ * whose combine the coordinator sums up per set.  The join reads the way
+ * the machinery of the join answers it: colocated, of tables the segments
+ * hold
+ */
+static Query *
+gp_slice_rollup_query(Query *query)
+{
+	List	   *tables = NIL;
+	List	   *conds = NIL;
+	ListCell   *lc;
+
+	if (!IsUnderPostmaster || query->commandType != CMD_SELECT ||
+		query->setOperations != NULL || query->cteList != NIL ||
+		query->hasWindowFuncs || query->hasSubLinks ||
+		query->hasTargetSRFs || query->hasRowSecurity ||
+		query->distinctClause != NIL || query->rowMarks != NIL ||
+		query->groupingSets == NIL || query->groupClause == NIL)
+		return NULL;
+	if (!IsA(query->jointree, FromExpr) || query->jointree->fromlist == NIL)
+		return NULL;
+	if (!gp_slice_join_from(query, &tables, &conds))
+		return NULL;
+	if (!gp_slice_join_sublinks(query, &tables, &conds))
+		return NULL;
+	if (!gp_slice_join_load_policies(query, tables))
+		return NULL;
+	if (list_length(tables) < 2)
+		return NULL;
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (!table->policy.replicated &&
+			(table->policy.nbuckets <= 0 ||
+			 gp_policy_has_coordinator(&table->policy)))
+			return NULL;
+	}
+	if (!gp_slice_join_colocated(query, tables, conds))
+		return NULL;
+	return gp_slice_query_copy(query);
+}
+
+/*
+ * The wrappers of the query read, somewhere under them, the aggregate of
+ * one join grouped by grouping sets: every wrapper reads the one subquery
+ * of its FROM clause, and the windows and the filters among them keep the
+ * coordinator above the slice.  A wrapper that keeps a set operation, a
+ * CTE or a sublink of its own answers for the query whole
+ */
+Query *
+gp_slice_rollup_chain_query(Query *parse)
+{
+	Query	   *query = parse;
+
+	while (query != NULL)
+	{
+		RangeTblEntry *rte;
+
+		/*
+		 * The first candidate of the chain answers: the plan reads its
+		 * wrappers outermost first, and the scan of the aggregate the
+		 * plan holds is the scan of the first candidate the chain holds
+		 */
+		if (gp_slice_rollup_query(query) != NULL)
+			return gp_slice_query_copy(query);
+		if (query->commandType != CMD_SELECT ||
+			query->setOperations != NULL || query->cteList != NIL ||
+			query->hasSubLinks || query->hasRowSecurity ||
+			!IsA(query->jointree, FromExpr) ||
+			list_length(query->jointree->fromlist) != 1 ||
+			!IsA(linitial(query->jointree->fromlist), RangeTblRef))
+			return NULL;
+		rte = rt_fetch(linitial_node(RangeTblRef,
+									 query->jointree->fromlist)->rtindex,
+					   query->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->lateral || rte->self_reference)
+			return NULL;
+		query = rte->subquery;
+	}
+	return NULL;
+}
+
+/*
+ * Run the grouped-set aggregate on the segments.  The wrappers of the
+ * query keep the plan of the coordinator above the slice, and the combine
+ * of the aggregate keeps the sets of the query, whose groups the partials
+ * of every segment feed
+ */
+/*
+ * The scan of the query the machinery answers: the one whose subplan is
+ * the grouped-set aggregate, past its sorts.  The wrappers between keep
+ * their plans: the windows, the filters and the projections read the
+ * answer the segments bring
+ */
+static Plan **
+gp_slice_rollup_slot(Plan *plan)
+{
+	while (plan != NULL)
+	{
+		if (IsA(plan, SubqueryScan))
+		{
+			SubqueryScan *scan = (SubqueryScan *) plan;
+			Plan	   *node = scan->subplan;
+
+			while (node != NULL && (IsA(node, Sort) || IsA(node, Limit) ||
+									IsA(node, IncrementalSort) ||
+									IsA(node, Result)))
+				node = node->lefttree;
+			if (node != NULL && IsA(node, Agg) &&
+				((Agg *) node)->groupingSets != NIL &&
+				((Agg *) node)->aggstrategy == AGG_SORTED)
+				return &scan->subplan;
+			plan = scan->subplan;
+			continue;
+		}
+		if (plan->righttree != NULL || plan->lefttree == NULL ||
+			!(IsA(plan, Sort) || IsA(plan, IncrementalSort) ||
+			  IsA(plan, Limit) || IsA(plan, Result) || IsA(plan, WindowAgg)))
+			return NULL;
+		plan = plan->lefttree;
+	}
+	return NULL;
+}
+
+bool
+gp_slice_rollup_chain_plan(Query *cand, PlannedStmt *stmt)
+{
+	Plan	  **slot;
+	Index		rti = 0;
+	PlannedStmt sub;
+	Plan	   *plan;
+	Plan	   *parent = NULL;
+	bool		sort_above = false;
+	bool		done;
+
+	slot = gp_slice_rollup_slot(stmt->planTree);
+	if (slot == NULL)
+		return false;
+	rti = ((SubqueryScan *) *slot)->scan.scanrelid;
+	plan = *slot;
+	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit)))
+	{
+		if (IsA(plan, Sort))
+			sort_above = true;
+		parent = plan;
+		plan = plan->lefttree;
+	}
+	memcpy(&sub, stmt, sizeof(PlannedStmt));
+	sub.planTree = *slot;
+	done = gp_slice_join_partial(cand, &sub, plan, parent, sort_above, false);
+	if (!done)
+		return false;
+	gp_slice_arm_slice_rename(sub.planTree, rti, stmt);
+
+	/*
+	 * The columns of a scan name themselves by the place of their index,
+	 * which the deparse of the statement does not read: the columns of the
+	 * sort that reads the scan name themselves as the renamed columns of
+	 * the answer, the way the columns of a CTE do.  A sort keeps no plan
+	 * of its own (a sort hands the tuples of its input up whole), so the
+	 * columns exist for the explain alone
+	 */
+	if (plan->lefttree != NULL && IsA(plan->lefttree, Sort))
+		((Sort *) plan->lefttree)->plan.targetlist =
+			copyObject(((CustomScan *) plan->lefttree->lefttree)->custom_scan_tlist);
+	*slot = sub.planTree;
+	return true;
+}
+
 
 /* The outer references of an expression tree of one body of an EXISTS */
 static bool
@@ -12083,6 +12272,7 @@ gp_slice_partial_cscan(Agg *agg, GpPartialState *state, const char *remote_sql,
 					  exprTypmod((Node *) tle->expr),
 					  exprCollation((Node *) tle->expr), 0);
 		out = makeTargetEntry((Expr *) var, tle->resno, NULL, false);
+		out->ressortgroupref = tle->ressortgroupref;
 		tlist = lappend(tlist, out);
 	}
 	cscan->scan.plan.targetlist = tlist;
@@ -13987,6 +14177,18 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 		key->ressortgroupref = tle->ressortgroupref;
 		state.keys = lappend(state.keys, key);
 	}
+	if (original->groupingSets != NIL)
+	{
+		/*
+		 * The grouping column of the sets rides a place of its own in the
+		 * answer: the number of the set names the groups the partials of
+		 * the segments belong to, and the combine of the coordinator sums
+		 * the partials of one set alone.  Without the number the partials
+		 * of the deeper sets would reach the groups of the shallower ones,
+		 * whose keys the NULL patterns of the grouping columns carry
+		 */
+		state.npos++;
+	}
 	gp_partial_walker((Node *) original->targetList, &state);
 	if (state.ok)
 		gp_partial_walker((Node *) original->havingQual, &state);
@@ -14054,14 +14256,45 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 
 	remote = copyObject(original);
 	remote->targetList = NIL;
-	foreach(lc, state.keys)
 	{
-		GpPartialKey *key = lfirst(lc);
-		TargetEntry *tle = makeTargetEntry(copyObject(key->expr),
-									   key->pos, NULL, false);
+		/*
+		 * The grouping column of the sets names the set of the query every
+		 * group of the segments belongs to: the combine of the coordinator
+		 * groups by the number and the keys, so the partials of the deeper
+		 * sets never reach the groups of the shallower ones
+		 */
+		bool		have_sets = original->groupingSets != NIL;
 
-		tle->ressortgroupref = key->ressortgroupref;
-		remote->targetList = lappend(remote->targetList, tle);
+		foreach(lc, state.keys)
+		{
+			GpPartialKey *key = lfirst(lc);
+			TargetEntry *tle = makeTargetEntry(copyObject(key->expr),
+										   key->pos, NULL, false);
+
+			tle->ressortgroupref = key->ressortgroupref;
+			remote->targetList = lappend(remote->targetList, tle);
+		}
+		if (have_sets)
+		{
+			GroupingFunc *gid = makeNode(GroupingFunc);
+			ListCell   *lk;
+
+			gid->args = NIL;
+			gid->refs = NIL;
+			foreach(lk, state.keys)
+			{
+				GpPartialKey *key = lfirst(lk);
+
+				gid->args = lappend(gid->args, copyObject(key->expr));
+				gid->refs = lappend_int(gid->refs, key->ressortgroupref);
+			}
+			gid->agglevelsup = 0;
+			gid->location = -1;
+			remote->targetList = lappend(remote->targetList,
+										 makeTargetEntry((Expr *) gid,
+														 list_length(state.keys) + 1,
+														 NULL, false));
+		}
 	}
 	foreach(lc, state.aggs)
 	{
@@ -14198,6 +14431,42 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	if (!gp_slice_partial_finish(agg, &finalstate, remote, motion,
 								 agg->plan.targetlist, agg->plan.qual, 0))
 		return false;
+	if (original->groupingSets != NIL)
+	{
+		/*
+		 * The combine of the sets groups by the number of the set and the
+		 * keys: the partials of the deeper sets never reach the groups of
+		 * the shallower ones, and a set that is no grouping of its own is
+		 * no grouping of the combine either.  The groups of the segments
+		 * arrive in no order, and the hashed aggregate needs no order at
+		 * all
+		 */
+		int			numCols = agg->numCols;
+		int			gpos = numCols + 1;
+		AttrNumber *cols;
+		Oid		   *ops;
+		Oid		   *colls;
+		Oid			opno;
+
+		agg->groupingSets = NIL;
+		agg->numCols = gpos;
+		cols = palloc_array(AttrNumber, gpos);
+		ops = palloc_array(Oid, gpos);
+		colls = palloc_array(Oid, gpos);
+		memcpy(cols, agg->grpColIdx, sizeof(AttrNumber) * numCols);
+		memcpy(ops, agg->grpOperators, sizeof(Oid) * numCols);
+		memcpy(colls, agg->grpCollations, sizeof(Oid) * numCols);
+		opno = LookupOperName(NULL, list_make1(makeString((char *) "=")),
+							  INT4OID, INT4OID, true, -1);
+		if (!OidIsValid(opno))
+			return false;
+		cols[gpos - 1] = gpos;
+		ops[gpos - 1] = opno;
+		colls[gpos - 1] = 0;
+		agg->grpColIdx = cols;
+		agg->grpOperators = ops;
+		agg->grpCollations = colls;
+	}
 	/* Partial groups from different segments are not sorted by group key */
 	agg->aggstrategy = AGG_HASHED;
 	if (sort_above)
