@@ -54,7 +54,8 @@ my %slice = map { $_ => 1 }
      query58 query59 query62 query65 query71 query72 query73 query74 query76 query78 query79 query81 query83 query84 query21
      query31 query61 query88 query28 query77
      query89 query90 query91 query92 query93 query96 query99
-     query23 query33 query56 query60 query64 query80 query07 query26 query13 query85);
+     query23 query33 query56 query60 query64 query80 query07 query26 query13 query85
+     query05);
 
 # query14 orders its answer by a sort key with ties; the distributed and
 # the local plan break the ties differently, so compare the sorted rows.

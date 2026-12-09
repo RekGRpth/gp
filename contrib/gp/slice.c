@@ -2994,7 +2994,6 @@ List *
 gp_slice_cte_slices_query(Query *parse)
 {
 	List	   *slices = NIL;
-	ListCell   *lc;
 	bool		any = false;
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
@@ -3035,24 +3034,9 @@ gp_slice_cte_slices_query(Query *parse)
 				 */
 				if (cand != NULL)
 				{
-					bool		plain = true;
-
-					foreach(lc, body->rtable)
-					{
-						RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
-
-						if (rte->rtekind == RTE_SUBQUERY ||
-						rte->rtekind == RTE_CTE)
-						{
-							plain = false;
-							break;
-						}
-					}
-					if (plain)
-					{
-						slice = palloc0(sizeof(GpCteSlice));
-						slice->cand = cand;
-					}
+					/* DEBUG: derived-body guard off */
+					slice = palloc0(sizeof(GpCteSlice));
+					slice->cand = cand;
 				}
 			}
 		}
@@ -8247,6 +8231,76 @@ gp_slice_join_flat_outer(Query *parse, List *tables)
  * segment that misses a partner of it locally, and the answer would repeat
  * the row once per such segment
  */
+/*
+ * Whether a base relation under the query reads rows the segments do not hold
+ * whole.  The walk descends into the subqueries of the rtable, so the leaves
+ * of a union answer for the tables they scan as well
+ */
+static bool
+gp_slice_union_rides_scan(Query *query)
+{
+	ListCell   *lc;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		GpPolicy		policy;
+
+		if (rte->rtekind == RTE_RELATION)
+		{
+			if (!gp_policy_get(rte->relid, &policy) || !policy.replicated)
+				return true;
+		}
+		else if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+		{
+			if (gp_slice_union_rides_scan(rte->subquery))
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether the query rides a union the machinery of the join does not move as
+ * a table of its own: the SQL of the slice carries such a union as it stands,
+ * and a segment replans it over its own shard.  The leaves of such a union
+ * must read rows every segment holds whole, or a slice that answers from one
+ * segment loses the rows of the others (TPC-DS q05 answers its web channel
+ * so).  A union the machinery moves as a synthetic table of the join is no
+ * such union
+ */
+static bool
+gp_slice_union_rides_distributed(Query *query, List *tables)
+{
+	ListCell   *lc;
+	Index		rti = 0;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		ListCell   *lt;
+		bool		moved = false;
+
+		rti++;
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->subquery->setOperations == NULL)
+			continue;
+		foreach(lt, tables)
+		{
+			GpJoinTable *table = lfirst(lt);
+
+			if (table->synthetic && table->query == query && table->rti == rti)
+			{
+				moved = true;
+				break;
+			}
+		}
+		if (!moved && gp_slice_union_rides_scan(rte->subquery))
+			return true;
+	}
+	return false;
+}
+
 static bool
 gp_slice_join_motion(Query *original, List *tables, List *conds,
 					 bool *single_segment, GpJoinTable **agg_stay,
@@ -8269,6 +8323,14 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 	*agg_stay = NULL;
 	*kept_rows = false;
 	if (!gp_slice_join_load_policies(original, tables))
+		return false;
+
+	/*
+	 * A union the machinery does not move rides in the SQL of the slice as
+	 * it stands: no motion of the tables answers for the rows of its leaves,
+	 * so a join whose riding union reads distributed rows stays behind
+	 */
+	if (gp_slice_union_rides_distributed(original, tables))
 		return false;
 
 	/*
@@ -10030,6 +10092,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	}
 	if (single_segment)
 		replicated = true;
+	if (replicated && gp_slice_union_rides_distributed(original, tables))
+		replicated = false;
 
 	/* The columns the segments return are the target list of the plan */
 	if (list_length(plan->targetlist) != list_length(original->targetList))
@@ -10254,7 +10318,7 @@ gp_slice_subquery_replicated(Query *subquery, bool is_join)
 			if (!table->policy.replicated)
 				return false;
 		}
-		return true;
+		return !gp_slice_union_rides_distributed(subquery, tables);
 	}
 }
 
