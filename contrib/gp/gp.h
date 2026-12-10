@@ -186,6 +186,8 @@ extern bool gp_slice_union_arms_plan(Query *parse, List *rtis,
 extern Query *gp_slice_rollup_chain_query(Query *parse);
 extern bool gp_slice_rollup_chain_plan(Query *cand, PlannedStmt *stmt);
 extern List *gp_slice_sublink_query(Query *parse);
+extern void gp_slice_cte_broadcast(Query *parse);
+extern bool gp_bcast_busy;
 extern bool gp_slice_sublink_plan(Query *parse, List *cands,
 				PlannedStmt *stmt);
 extern bool gp_slice_insert_motion(Query *parse, bool *motion);

@@ -53,6 +53,8 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_proc.h"
 #include "executor/executor.h"
+#include "executor/spi.h"
+#include "storage/lmgr.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
@@ -900,6 +902,9 @@ static bool gp_slice_base_column(Plan *plan, TargetEntry *tle, Index *rti,
 								 AttrNumber *attno);
 static bool gp_slice_join_motion_affordable(Query *parse, List *tables,
 											List *conds);
+static bool gp_slice_initplan_outer_vars(Node *node, void *context);
+static bool gp_slice_cte_subagg_apply(Query *original, PlannedStmt *stmt,
+						  int cteplanid, const char *ctename);
 /* Whether the expression carries a grouping function anywhere */
 static bool
 gp_slice_grouping_walker(Node *node, void *context)
@@ -3530,7 +3535,425 @@ typedef struct GpCteSlice
 	Query	   *cand;			/* the body: an aggregate or a join */
 	List	   *branches;		/* the body: a set operation */
 	bool		union_all;		/* the body is a UNION ALL */
+	bool		subagg;			/* the body: a scalar aggregate over an append */
 } GpCteSlice;
+
+/*
+ * The body of a CTE that answers one splittable aggregate over the union
+ * all of the plain arms of one table each: the segments replay the body
+ * over their shares and answer the partial pair of every aggregate, and
+ * the combine of the coordinator finishes the aggregate over the pairs
+ * of the segments
+ */
+static Query *
+gp_slice_cte_subagg_candidate(Query *body)
+{
+	RangeTblEntry *rte;
+	Query	   *append;
+	List	   *rtis = NIL;
+	ListCell   *lc;
+	ListCell   *lc2;
+	int			nagg = 0;
+	int			nhash = 0;
+
+	if (body->commandType != CMD_SELECT || !body->hasAggs ||
+		body->hasWindowFuncs || body->hasSubLinks ||
+		body->setOperations != NULL || body->cteList != NIL ||
+		body->groupingSets != NIL || body->groupClause != NIL ||
+		body->havingQual != NULL || body->distinctClause != NIL ||
+		body->rowMarks != NIL || body->sortClause != NIL ||
+		body->limitCount != NULL || body->limitOffset != NULL)
+		return NULL;
+	if (!IsA(body->jointree, FromExpr) ||
+		list_length(body->jointree->fromlist) != 1 ||
+		!IsA(linitial(body->jointree->fromlist), RangeTblRef))
+		return NULL;
+	rte = rt_fetch(linitial_node(RangeTblRef,
+								 body->jointree->fromlist)->rtindex,
+				   body->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+		rte->lateral || rte->self_reference)
+		return NULL;
+	append = rte->subquery;
+
+	/*
+	 * The append of the body is a union all whose every arm reads one
+	 * hashed table with the copies of the tables every segment holds:
+	 * the share of a segment joins the copies whole, and answers the
+	 * partial of the whole arm
+	 */
+	if (append->hasWindowFuncs || append->hasSubLinks ||
+		append->cteList != NIL || append->groupingSets != NIL ||
+		append->groupClause != NIL || append->distinctClause != NIL ||
+		append->limitCount != NULL || append->limitOffset != NULL)
+		return NULL;
+	if (!gp_slice_union_all_tree(append, append->setOperations, &rtis))
+		return NULL;
+	foreach_int(rti, rtis)
+	{
+		RangeTblEntry *arm = rt_fetch(rti, append->rtable);
+
+		nhash = 0;
+		if (arm->rtekind != RTE_SUBQUERY || arm->subquery == NULL ||
+			arm->lateral || arm->self_reference)
+			return NULL;
+		if (arm->subquery->hasWindowFuncs || arm->subquery->hasSubLinks ||
+			arm->subquery->setOperations != NULL ||
+			arm->subquery->cteList != NIL ||
+			arm->subquery->groupingSets != NIL ||
+			arm->subquery->groupClause != NIL ||
+			arm->subquery->havingQual != NULL ||
+			arm->subquery->distinctClause != NIL ||
+			arm->subquery->limitCount != NULL ||
+			arm->subquery->limitOffset != NULL)
+			return NULL;
+		if (!IsA(arm->subquery->jointree, FromExpr))
+			return NULL;
+		foreach(lc2, arm->subquery->rtable)
+		{
+			RangeTblEntry *r = lfirst_node(RangeTblEntry, lc2);
+			GpPolicy	policy;
+
+			if (r->rtekind != RTE_RELATION || r->relid == 0)
+				return NULL;
+			if (!gp_policy_get(r->relid, &policy))
+				return NULL;
+			if (policy.replicated)
+				continue;
+			if (policy.nbuckets <= 0 || gp_policy_has_coordinator(&policy))
+				return NULL;
+			nhash++;
+		}
+		if (nhash != 1)
+			return NULL;
+	}
+	foreach(lc, body->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (tle->resjunk)
+			continue;
+		if (!IsA(tle->expr, Aggref) ||
+			!gp_partial_splittable((Aggref *) tle->expr))
+			return NULL;
+		if (++nagg > 1)
+			return NULL;
+	}
+	if (nagg != 1)
+		return NULL;
+	if (gp_slice_initplan_outer_vars((Node *) body, NULL))
+		return NULL;
+	return body;
+}
+
+/* The guard of the recursion of the broadcast materialization */
+void gp_slice_cte_broadcast(Query *parse);
+bool		gp_bcast_busy = false;
+
+/* The broadcast table of the previous statement, to drop */
+static char *gp_bcast_stale = NULL;
+
+/* Whether the expression tree holds a sublink that reads the CTE named */
+static bool
+gp_bcast_sublink_of(Node *node, void *ctename_void)
+{
+	const char *ctename = (const char *) ctename_void;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		SubLink   *sub = (SubLink *) node;
+
+		if (IsA(sub->subselect, Query))
+		{
+			Query	   *sq = (Query *) sub->subselect;
+
+			if (IsA(sq->jointree, FromExpr))
+			{
+				ListCell   *lc;
+
+				foreach(lc, sq->jointree->fromlist)
+				{
+					if (IsA(lfirst(lc), RangeTblRef))
+					{
+						RangeTblEntry *rte = rt_fetch(
+							((RangeTblRef *) lfirst(lc))->rtindex, sq->rtable);
+
+						if (rte->rtekind == RTE_CTE &&
+							rte->ctename != NULL &&
+							strcmp(rte->ctename, ctename) == 0)
+							return true;
+					}
+				}
+			}
+		}
+	}
+	return expression_tree_walker(node, gp_bcast_sublink_of,
+								  (void *) ctename);
+}
+
+/* Whether the query holds a sublink whose subselect reads the CTE named */
+static bool
+gp_bcast_query_sublink_of(Query *query, const char *ctename)
+{
+	if (gp_bcast_sublink_of((Node *) query->jointree->quals,
+							(void *) ctename) ||
+		gp_bcast_sublink_of((Node *) query->targetList,
+							(void *) ctename))
+		return true;
+	if (query->setOperations != NULL &&
+		gp_bcast_sublink_of(query->setOperations, (void *) ctename))
+		return true;
+	return false;
+}
+
+/*
+ * The sublink that reads the CTE named, at one level of the query: the
+ * walk rebuilds the condition of the level without it, and returns the
+ * sublink's own comparison for the join against the materialization
+ */
+static Node *
+gp_bcast_qual_rewrite(Node *node, Query *query, const char *ctename,
+					  Index set_rti, AttrNumber set_attno, bool *rewritten)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, SubLink))
+	{
+		SubLink   *sub = (SubLink *) node;
+		Var		   *outer;
+		Var		   *setvar;
+		OpExpr	   *join;
+
+		if (!IsA(sub->subselect, Query))
+			return node;
+		{
+			Query	   *sq = (Query *) sub->subselect;
+			RangeTblEntry *rte = NULL;
+
+			if (!IsA(sq->jointree, FromExpr) ||
+				list_length(sq->jointree->fromlist) != 1 ||
+				!IsA(linitial(sq->jointree->fromlist), RangeTblRef))
+				return node;
+			rte = rt_fetch(linitial_node(RangeTblRef,
+										 sq->jointree->fromlist)->rtindex,
+						   sq->rtable);
+			if (rte->rtekind != RTE_CTE || rte->ctename == NULL ||
+				strcmp(rte->ctename, ctename) != 0)
+				return node;
+			if (list_length(sq->targetList) != 1 ||
+				!IsA(linitial_node(TargetEntry, sq->targetList)->expr, Var))
+				return node;
+			setvar = (Var *) linitial_node(TargetEntry,
+										   sq->targetList)->expr;
+			outer = (Var *) copyObject(sub->testexpr);
+			if (!IsA(outer, Var))
+				return node;
+			join = makeNode(OpExpr);
+			join->opno = LookupOperName(NULL, list_make1(makeString((char *) "=")),
+										outer->vartype, setvar->vartype,
+										true, -1);
+			if (!OidIsValid(join->opno))
+				return node;
+			join->opfuncid = get_opcode(join->opno);
+			join->opresulttype = BOOLOID;
+			join->opcollid = InvalidOid;
+			join->inputcollid = InvalidOid;
+			join->location = -1;
+			setvar = (Var *) copyObject(setvar);
+			setvar->varno = set_rti;
+			setvar->varnosyn = set_rti;
+			join->args = list_make2(outer, setvar);
+			*rewritten = true;
+			return (Node *) join;
+		}
+	}
+	if (IsA(node, BoolExpr))
+	{
+		BoolExpr   *and = (BoolExpr *) node;
+		List	   *kept = NIL;
+		ListCell   *lc;
+		bool		any = false;
+
+		if (and->boolop != AND_EXPR)
+			return node;
+		foreach(lc, and->args)
+		{
+			Node	   *arg = gp_bcast_qual_rewrite(lfirst(lc), query, ctename,
+													set_rti, set_attno,
+													rewritten);
+
+			if (arg != NULL)
+				kept = lappend(kept, arg);
+			any = any || arg != lfirst(lc);
+		}
+		if (*rewritten)
+		{
+			if (kept == NIL)
+				return NULL;
+			if (list_length(kept) == 1)
+				return linitial(kept);
+			{
+				BoolExpr   *newand = makeNode(BoolExpr);
+
+				newand->boolop = AND_EXPR;
+				newand->args = kept;
+				newand->location = and->location;
+				return (Node *) newand;
+			}
+		}
+		return node;
+	}
+	return node;
+}
+
+/*
+ * The mutation of one level of the query: the sublinks that read the CTE
+ * named become the conditions of a join against the replicated table,
+ * whose entry the level's range table takes at the index of the CTE
+ */
+static void
+gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid)
+{
+	ListCell   *lc;
+
+	/* the range table entry of the CTE becomes the replicated table */
+	if (IsA(query->jointree, FromExpr))
+	{
+		foreach(lc, query->jointree->fromlist)
+		{
+			RangeTblEntry *rte;
+
+			if (!IsA(lfirst(lc), RangeTblRef))
+				continue;
+			rte = rt_fetch(((RangeTblRef *) lfirst(lc))->rtindex,
+						   query->rtable);
+			if (rte->rtekind != RTE_CTE || rte->ctename == NULL ||
+				strcmp(rte->ctename, ctename) != 0)
+				continue;
+			rte->rtekind = RTE_RELATION;
+			rte->relid = relid;
+			rte->relkind = RELKIND_RELATION;
+			rte->rellockmode = AccessShareLock;
+			rte->ctename = NULL;
+			rte->ctelevelsup = 0;
+			rte->self_reference = false;
+			LockRelationOid(relid, AccessShareLock);
+		}
+	}
+
+	/* the condition of the level: the sublinks become the join conditions */
+	if (IsA(query->jointree, FromExpr) && query->jointree->quals != NULL)
+	{
+		bool		rewritten = false;
+		AttrNumber	set_attno = 1;
+		Node	   *newquals = gp_bcast_qual_rewrite(query->jointree->quals,
+													 query, ctename, 0,
+													 set_attno, &rewritten);
+
+		query->jointree->quals = newquals;
+	}
+
+	/* the subqueries of the level carry the deeper levels */
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+			gp_bcast_query_rewrite(rte->subquery, ctename, relid);
+	}
+}
+
+/*
+ * The CTEs of the query whose bodies are set operations, read by the
+ * sublinks of other subqueries: the sets are small, and the arms of the
+ * query join them whole.  The set is materialized into a replicated
+ * table, and the sublinks become the conditions of the join against it,
+ * so every arm answers on the segment it reads
+ */
+void
+gp_slice_cte_broadcast(Query *parse)
+{
+	bool		saved;
+	char	   *name;
+	char	   *sql;
+	ListCell   *lc;
+	CommonTableExpr *the_cte = NULL;
+	Query	   *body = NULL;
+
+	if (gp_bcast_busy)
+		return;
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		parse->cteList == NIL)
+		return;
+
+	/* the table of the previous statement goes */
+	if (gp_bcast_stale != NULL)
+	{
+		saved = gp_bcast_busy;
+		gp_bcast_busy = true;
+		SPI_connect();
+		sql = psprintf("DROP TABLE IF EXISTS %s", gp_bcast_stale);
+		SPI_execute(sql, false, 0);
+		SPI_finish();
+		gp_bcast_busy = saved;
+		pfree(gp_bcast_stale);
+		gp_bcast_stale = NULL;
+	}
+
+	foreach(lc, parse->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+		Query	   *q;
+
+		if (cte->cterecursive || cte->ctequery == NULL ||
+			!IsA(cte->ctequery, Query))
+			continue;
+		q = (Query *) cte->ctequery;
+		if (q->setOperations == NULL || q->hasWindowFuncs ||
+			q->hasSubLinks || q->limitCount != NULL ||
+			q->limitOffset != NULL || q->sortClause != NIL)
+			continue;
+		/* the references: the sublinks of the query read the set */
+		if (!gp_bcast_query_sublink_of(parse, cte->ctename))
+			continue;
+		the_cte = cte;
+		body = q;
+		break;
+	}
+	if (the_cte == NULL)
+		return;
+
+	saved = gp_bcast_busy;
+	gp_bcast_busy = true;
+	name = psprintf("gp_bcast_%d_%d", MyProcPid,
+					list_length(parse->cteList));
+	SPI_connect();
+	sql = psprintf("CREATE TABLE %s AS %s WHERE false", name,
+				   pg_get_querydef(gp_slice_time_copy(body), false));
+	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
+		goto bail;
+	sql = psprintf("SELECT gp.distribute(%s, NULL)",
+				   quote_identifier(name));
+	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
+		goto bail;
+	sql = psprintf("INSERT INTO %s %s", name, pg_get_querydef(gp_slice_time_copy(body), false));
+	if (SPI_execute(sql, false, 0) != SPI_OK_INSERT)
+		goto bail;
+	SPI_finish();
+	gp_bcast_busy = false;
+	gp_bcast_stale = pstrdup(name);
+
+	gp_bcast_query_rewrite(parse, the_cte->ctename,
+						   DatumGetObjectId(DirectFunctionCall1(
+							   to_regclass, CStringGetDatum(name))));
+	return;
+
+bail:
+	SPI_finish();
+	gp_bcast_busy = false;
+}
 
 /*
  * The bodies of the CTEs of the query the segments can answer, in the
@@ -3590,6 +4013,17 @@ gp_slice_cte_slices_query(Query *parse)
 					/* DEBUG: derived-body guard off */
 					slice = palloc0(sizeof(GpCteSlice));
 					slice->cand = cand;
+				}
+				else
+				{
+					Query	   *sub = gp_slice_cte_subagg_candidate(body);
+
+					if (sub != NULL)
+					{
+						slice = palloc0(sizeof(GpCteSlice));
+						slice->cand = gp_slice_query_copy(sub);
+						slice->subagg = true;
+					}
 				}
 			}
 		}
@@ -3677,7 +4111,14 @@ gp_slice_cte_slices_plan(Query *parse, List *slices, PlannedStmt *stmt)
 			continue;
 		if (cteplanid <= 0 || cteplanid > list_length(stmt->subplans))
 			return false;
-		if (slice->cand != NULL)
+		if (slice->cand != NULL && slice->subagg)
+		{
+			CommonTableExpr *cte = list_nth(parse->cteList, i - 1);
+
+			replaced |= gp_slice_cte_subagg_apply(slice->cand, stmt,
+												  cteplanid, cte->ctename);
+		}
+		else if (slice->cand != NULL)
 			replaced |= gp_slice_cte_agg_apply(slice->cand, stmt, cteplanid);
 		else
 		{
@@ -14393,6 +14834,119 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 				return false;
 		}
 	}
+	return true;
+}
+
+/*
+ * The slice of the body of a CTE that answers one splittable aggregate
+ * over the append: the segments replay the body over their shares and
+ * answer the partial pair of the aggregate, and the aggregate of the
+ * CTE finishes the pair into the answer of the whole
+ */
+static bool
+gp_slice_cte_subagg_apply(Query *original, PlannedStmt *stmt,
+						  int cteplanid, const char *ctename)
+{
+	Plan	   *plan;
+	Agg		   *agg;
+	GpPartialState state;
+	Query	   *remote;
+	Index		varno = 0;
+	bool		found = false;
+	ListCell   *lc;
+	ListCell   *lr;
+
+	if (original->sortClause != NIL)
+		return false;
+	plan = list_nth(stmt->subplans, cteplanid - 1);
+	while (plan != NULL && !IsA(plan, Agg))
+	{
+		if (plan->righttree != NULL)
+			return false;
+		plan = plan->lefttree;
+	}
+	if (plan == NULL || !IsA(plan, Agg))
+		return false;
+	agg = (Agg *) plan;
+	if (agg->numCols != 0 || agg->plan.qual != NIL ||
+		agg->plan.lefttree == NULL)
+		return false;
+
+	memset(&state, 0, sizeof(state));
+	state.allow_avg = true;
+	state.ok = true;
+	gp_partial_walker((Node *) original->targetList, &state);
+	if (!state.ok || (state.avgs == NIL && state.aggs == NIL))
+		return false;
+
+	remote = copyObject(original);
+	remote->targetList = NIL;
+	foreach(lc, state.aggs)
+	{
+		GpPartialAgg *partial = lfirst(lc);
+
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(partial->aggref),
+													 partial->pos, NULL,
+													 false));
+	}
+	foreach(lc, state.avgs)
+	{
+		GpPartialAvg *pa = lfirst(lc);
+
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->sum),
+													 pa->pos_sum, NULL, false));
+		remote->targetList = lappend(remote->targetList,
+									 makeTargetEntry((Expr *) copyObject(pa->count),
+													 pa->pos_count, NULL, false));
+	}
+
+	/*
+	 * The final target of the aggregate is the aggregate of the copy: the
+	 * finish matches it against the aggregates of the copy, and the
+	 * planner has rewritten the original in place since the collection.
+	 * A sum or a count names its own partial, an average names the sum of
+	 * its pair
+	 */
+	{
+		TargetEntry *ptle = linitial_node(TargetEntry, agg->plan.targetlist);
+		Expr	   *final;
+		TargetEntry *out;
+
+		if (state.avgs != NIL)
+			final = (Expr *) ((GpPartialAvg *) linitial(state.avgs))->aggref;
+		else
+			final = (Expr *) ((GpPartialAgg *) linitial(state.aggs))->aggref;
+
+		out = makeTargetEntry(final, ptle->resno,
+							  ptle->resname, ptle->resjunk);
+
+		if (!gp_slice_partial_finish(agg, &state, remote, false,
+									 list_make1(out), NIL, 0))
+			return false;
+	}
+
+	/*
+	 * The columns of the slice name themselves by the entry of the CTE
+	 * the body belongs to, and the places past the columns of the CTE
+	 * carry names of their own, after their numbers
+	 */
+	foreach(lr, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lr);
+
+		varno++;
+		if (rte->rtekind == RTE_CTE && rte->ctename != NULL &&
+			strcmp(rte->ctename, ctename) == 0)
+		{
+			found = true;
+			break;
+		}
+	}
+	if (!found)
+		return false;
+	gp_slice_arm_slice_rename((Plan *) agg, varno, stmt);
 	return true;
 }
 
