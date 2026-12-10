@@ -31,6 +31,7 @@
 #include <math.h>
 
 #include "commands/explain_format.h"
+#include "commands/extension.h"
 #include "commands/explain_state.h"
 #include "commands/defrem.h"
 #include "access/hash.h"
@@ -4448,8 +4449,15 @@ gp_slice_cte_broadcast(Query *parse)
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
 		parse->cteList == NIL)
 		return;
-	{
-	}
+
+	/*
+	 * The functions of the extension live in one database: a database
+	 * they do not live in takes no materialization, and the tests of
+	 * PostgreSQL keep their answers (the tables of a broadcast would
+	 * move the numbers of the relations of their own)
+	 */
+	if (get_extension_oid("gp", true) == InvalidOid)
+		return;
 
 	/* the table of the previous statement goes */
 	if (gp_bcast_stale != NULL)
