@@ -45,6 +45,7 @@
 #include "catalog/pg_class.h"
 #include "parser/parse_func.h"
 #include "parser/parse_agg.h"
+#include "parser/parse_clause.h"
 #include "parser/parse_oper.h"
 #include "parser/analyze.h"
 #include "parser/parser.h"
@@ -3029,6 +3030,16 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 }
 
 /*
+ * The lift of the gate of the DISTINCT: an arm of a set operation
+ * carries the DISTINCT of its own target list, and answers the distinct
+ * rows of its share, while the set operation above the slice pairs the
+ * distinct rows whole.  No other query may push a DISTINCT past its
+ * slice: the concatenation of the distinct shares of the segments keeps
+ * the rows two segments answer alike
+ */
+static bool gp_slice_arm_distinct_ok = false;
+
+/*
  * Replace the plan of one branch of a set operation with its slice.  The
  * branch plan stands below the sort of the set operation and below the
  * scan of the subquery the planner did not pull up; both stay
@@ -3055,7 +3066,6 @@ gp_slice_setop_branch_apply(Query *raw, PlannedStmt *stmt, Plan **slot,
 		inner = &((SubqueryScan *) node)->subplan;
 		node = ((SubqueryScan *) node)->subplan;
 	}
-
 	memcpy(&sub, stmt, sizeof(PlannedStmt));
 	sub.planTree = node;
 	cand = gp_slice_agg_query(raw);
@@ -3063,7 +3073,9 @@ gp_slice_setop_branch_apply(Query *raw, PlannedStmt *stmt, Plan **slot,
 		done = gp_slice_agg_plan(cand, raw, &sub);
 	if (!done)
 	{
+		gp_slice_arm_distinct_ok = raw->distinctClause != NIL;
 		cand = gp_slice_join_query(raw);
+		gp_slice_arm_distinct_ok = false;
 		if (cand != NULL)
 			done = gp_slice_join_plan(cand, &sub, 0, 0);
 	}
@@ -3101,10 +3113,12 @@ gp_slice_setop_append_apply(List *branches, PlannedStmt *stmt, Append *append,
 /*
  * The SetOp tree of an INTERSECT or an EXCEPT mirrors the tree of the
  * set operations of the query: the branches are the inputs of the SetOp
- * nodes, below their sorts
+ * nodes, below their sorts.  A hashed SetOp keeps no sorts under its
+ * inputs, so the slot of every branch is written through the parent
+ * chain of the plan, never through a copy of a pointer
  */
 static bool
-gp_slice_setop_tree_apply(Query *parse, Node *node, Plan *plan,
+gp_slice_setop_tree_apply(Query *parse, Node *node, Plan **slot,
 						  PlannedStmt *stmt, List *branches, int *pos,
 						  int base)
 {
@@ -3115,17 +3129,20 @@ gp_slice_setop_tree_apply(Query *parse, Node *node, Plan *plan,
 		(*pos)++;
 		if (branch->raw == NULL)
 			return true;
-		return gp_slice_setop_branch_apply(branch->raw, stmt, &plan,
+		return gp_slice_setop_branch_apply(branch->raw, stmt, slot,
 										   base + branch->leaf_rti);
 	}
-	if (!IsA(node, SetOperationStmt) || plan == NULL || !IsA(plan, SetOp))
+	if (!IsA(node, SetOperationStmt) || slot == NULL || *slot == NULL ||
+		!IsA(*slot, SetOp))
 		return false;
-	return gp_slice_setop_tree_apply(parse, ((SetOperationStmt *) node)->larg,
-									 plan->lefttree, stmt, branches, pos,
-									 base) &&
-		gp_slice_setop_tree_apply(parse, ((SetOperationStmt *) node)->rarg,
-								  plan->righttree, stmt, branches, pos,
-								  base);
+	return gp_slice_setop_tree_apply(parse,
+									 ((SetOperationStmt *) node)->larg,
+									 &((SetOp *) *slot)->plan.lefttree, stmt,
+									 branches, pos, base) &&
+		gp_slice_setop_tree_apply(parse,
+								  ((SetOperationStmt *) node)->rarg,
+								  &((SetOp *) *slot)->plan.righttree, stmt,
+								  branches, pos, base);
 }
 
 /*
@@ -3325,7 +3342,7 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 											   (Append *) plan, 0);
 		if (IsA(plan, SetOp))
 			return gp_slice_setop_tree_apply(parse, parse->setOperations,
-											 plan, stmt, branches, &pos, 0);
+											 &plan, stmt, branches, &pos, 0);
 		return false;
 	}
 
@@ -3529,6 +3546,234 @@ gp_slice_union_arms_ranked(Query *parse)
 	return rte->subquery;
 }
 
+/* Whether any operation of the tree of the set operations is UNION ALL */
+static bool
+gp_slice_setop_any_union_all(Node *node)
+{
+	if (node == NULL || !IsA(node, SetOperationStmt))
+		return false;
+	if (((SetOperationStmt *) node)->op == SETOP_UNION &&
+		((SetOperationStmt *) node)->all)
+		return true;
+	return gp_slice_setop_any_union_all(((SetOperationStmt *) node)->larg) ||
+		gp_slice_setop_any_union_all(((SetOperationStmt *) node)->rarg);
+}
+
+/*
+ * Give a query the DISTINCT over its whole target list: the set
+ * operations of a query compare their inputs by every column, so an arm
+ * that answers the distinct rows of its own share keeps the answer of
+ * the set operation whole, and the operation above pairs small sets
+ */
+static bool
+gp_slice_arm_distinct(Query *query)
+{
+	ListCell   *lc;
+
+	if (query->distinctClause != NIL || query->targetList == NIL)
+		return false;
+	foreach(lc, query->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Oid			eqop;
+		bool		hashable;
+
+		if (tle->resjunk)
+			continue;
+		get_sort_group_operators(exprType((Node *) tle->expr),
+								 false, true, false,
+								 NULL, &eqop, NULL, &hashable);
+		if (!OidIsValid(eqop))
+			return false;
+	}
+	query->distinctClause = NIL;
+	foreach(lc, query->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		SortGroupClause *clause;
+		Oid			eqop;
+		bool		hashable;
+
+		if (tle->resjunk)
+			continue;
+		get_sort_group_operators(exprType((Node *) tle->expr),
+								 false, true, false,
+								 NULL, &eqop, NULL, &hashable);
+		clause = makeNode(SortGroupClause);
+		clause->tleSortGroupRef = assignSortGroupRef(tle, query->targetList);
+		clause->eqop = eqop;
+		clause->sortop = InvalidOid;
+		clause->nulls_first = false;
+		clause->hashable = hashable;
+		query->distinctClause = lappend(query->distinctClause, clause);
+	}
+	return query->distinctClause != NIL;
+}
+
+/*
+ * Give the arms of a set operation their DISTINCT: every operation but
+ * the UNION ALL answers distinct rows, so the arms of a tree without a
+ * UNION ALL answer the distinct rows of their shares
+ */
+static void
+gp_slice_arm_distinct_pushdown(List *branches)
+{
+	ListCell   *lc;
+
+	foreach(lc, branches)
+	{
+		GpUnionBranch *branch = lfirst(lc);
+
+		if (branch->raw == NULL || branch->raw->hasAggs ||
+			branch->raw->groupClause != NIL)
+			continue;
+		gp_slice_arm_distinct(branch->raw);
+	}
+}
+
+/*
+ * The set operation inside the one derived table of the body of a CTE:
+ * cross_items of TPC-DS q14 joins the item table with the intersection
+ * of the three joins of the facts, and the body of the CTE is a join
+ * whose one derived table carries the set operation.  The query of the
+ * set operation when the shape matches, NULL when it does not
+ */
+static Query *
+gp_slice_cte_body_setop(Query *body)
+{
+	RangeTblEntry *setop_rte = NULL;
+	ListCell   *lc;
+
+	if (body->setOperations != NULL || body->hasAggs || body->hasSubLinks ||
+		body->hasWindowFuncs || body->hasTargetSRFs || body->hasRowSecurity ||
+		body->groupClause != NIL || body->groupingSets != NIL ||
+		body->distinctClause != NIL || body->limitCount != NULL ||
+		body->limitOffset != NULL || body->sortClause != NIL ||
+		!IsA(body->jointree, FromExpr))
+		return NULL;
+	foreach(lc, body->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			rte->subquery->setOperations != NULL)
+		{
+			if (setop_rte != NULL)
+				return NULL;
+			setop_rte = rte;
+		}
+	}
+	if (setop_rte == NULL)
+		return NULL;
+	return setop_rte->subquery;
+}
+
+/*
+ * The place of the leaves of the set operation in the flat range table
+ * of the statement: the planner copies the entries of the query into
+ * the flat table, and the tables of the arms stand behind the leaves in
+ * the order of the leaves, so the blocks of the tables prove the place
+ * of the leaves, which stands before the first block
+ */
+static int
+gp_slice_flat_setop_base(PlannedStmt *stmt, Query *setop_query,
+						 List *branches)
+{
+	int			n = list_length(setop_query->rtable);
+	int			total = list_length(stmt->rtable);
+	int			arm_len = 0;
+	ListCell   *lc;
+
+	foreach(lc, branches)
+	{
+		GpUnionBranch *branch = lfirst(lc);
+
+		if (branch->raw == NULL || branch->raw->rtable == NIL)
+			return -1;
+		arm_len += list_length(branch->raw->rtable);
+	}
+	for (int f = 1; f + n + arm_len - 1 <= total; f++)
+	{
+		int			at = f + n;
+		bool		ok = true;
+
+		foreach(lc, branches)
+		{
+			GpUnionBranch *branch = lfirst(lc);
+			int			nrtes = list_length(branch->raw->rtable);
+
+			if (at + nrtes - 1 > total)
+			{
+				ok = false;
+				break;
+			}
+			for (int m = 1; m <= nrtes; m++)
+			{
+				RangeTblEntry *flat = rt_fetch(at + m - 1, stmt->rtable);
+				RangeTblEntry *want = rt_fetch(m, branch->raw->rtable);
+
+				if (flat->rtekind != want->rtekind ||
+					(flat->rtekind == RTE_RELATION &&
+					 flat->relid != want->relid))
+				{
+					ok = false;
+					break;
+				}
+			}
+			if (!ok)
+				break;
+			at += nrtes;
+		}
+		if (ok)
+			return f - 1;
+	}
+	return -1;
+}
+
+/*
+ * The one SetOp node of a plan, found below the unary nodes and the
+ * joins the body of the CTE reads above it: the set operation inside a
+ * derived table plans as the one SetOp of the subplan of the CTE
+ */
+static Plan *
+gp_slice_plan_setop_find(Plan *plan, int *count)
+{
+	Plan	   *found;
+
+	if (plan == NULL)
+		return NULL;
+	if (IsA(plan, SetOp))
+	{
+		(*count)++;
+		return plan;
+	}
+	found = gp_slice_plan_setop_find(plan->lefttree, count);
+	if (found != NULL)
+		return found;
+	found = gp_slice_plan_setop_find(plan->righttree, count);
+	if (found != NULL)
+		return found;
+	if (IsA(plan, Append))
+	{
+		foreach_ptr(Plan, child, ((Append *) plan)->appendplans)
+		{
+			found = gp_slice_plan_setop_find(child, count);
+			if (found != NULL)
+				return found;
+		}
+	}
+	if (IsA(plan, MergeAppend))
+	{
+		foreach_ptr(Plan, child, ((MergeAppend *) plan)->mergeplans)
+		{
+			found = gp_slice_plan_setop_find(child, count);
+			if (found != NULL)
+				return found;
+		}
+	}
+	return NULL;
+}
+
 /* The slices of the body of one CTE of the query */
 typedef struct GpCteSlice
 {
@@ -3536,6 +3781,8 @@ typedef struct GpCteSlice
 	List	   *branches;		/* the body: a set operation */
 	bool		union_all;		/* the body is a UNION ALL */
 	bool		subagg;			/* the body: a scalar aggregate over an append */
+	Query	   *setop_query;	/* the query whose set operations the plan mirrors */
+	bool		body_setop;		/* the set operation rides a derived table of the body */
 } GpCteSlice;
 
 /*
@@ -3994,9 +4241,39 @@ gp_slice_cte_slices_query(Query *parse)
 					slice = palloc0(sizeof(GpCteSlice));
 					slice->branches = branches;
 					slice->union_all = union_all;
+					slice->setop_query = body;
+
+					/*
+					 * The arms of a tree without a UNION ALL answer the
+					 * distinct rows of their shares: every operation of
+					 * such a tree pairs distinct rows
+					 */
+					if (!union_all &&
+						!gp_slice_setop_any_union_all(body->setOperations))
+						gp_slice_arm_distinct_pushdown(branches);
 				}
 			}
 			else
+			{
+				Query	   *inner = gp_slice_cte_body_setop(body);
+
+				if (inner != NULL &&
+					!gp_slice_setop_any_union_all(inner->setOperations))
+				{
+					List	   *branches = gp_slice_union_branches_of(inner,
+															   false, NIL, 0);
+
+					if (branches != NIL)
+					{
+						gp_slice_arm_distinct_pushdown(branches);
+						slice = palloc0(sizeof(GpCteSlice));
+						slice->branches = branches;
+						slice->setop_query = inner;
+						slice->body_setop = true;
+					}
+				}
+			}
+			if (slice == NULL && body->setOperations == NULL)
 			{
 				Query	   *cand = gp_slice_agg_query(body);
 
@@ -4133,18 +4410,65 @@ gp_slice_cte_slices_plan(Query *parse, List *slices, PlannedStmt *stmt)
 														  list_length(body->rtable) + 1);
 			else
 			{
-				Plan	   *plan = subplan;
-				int			pos = 0;
+				Query	   *setops_query = slice->setop_query != NULL ?
+					slice->setop_query : body;
 
-				while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
-										IsA(plan, Result)))
-					plan = plan->lefttree;
-				if (plan != NULL && IsA(plan, SetOp))
-					replaced |= gp_slice_setop_tree_apply(body,
-														  body->setOperations,
-														  plan, stmt,
-														  slice->branches, &pos,
-														  list_length(parse->rtable));
+				if (slice->body_setop)
+				{
+					Plan	   *plan = subplan;
+					Plan	   *found;
+					int			nfound = 0;
+					int			pos = 0;
+					int			base;
+
+					while (plan != NULL && (IsA(plan, Sort) ||
+											IsA(plan, Limit) ||
+											IsA(plan, Result)))
+						plan = plan->lefttree;
+					found = gp_slice_plan_setop_find(plan, &nfound);
+
+					/*
+					 * The name of the columns of the arms: the place of
+					 * the leaves of the set operation in the flat range
+					 * table of the statement, proved by the blocks of
+					 * the tables of the arms that stand behind them
+					 */
+					base = gp_slice_flat_setop_base(stmt, slice->setop_query,
+													slice->branches);
+					if (base < 0)
+						base = list_length(parse->rtable) +
+							list_length(body->rtable);
+
+					/*
+					 * The set operation of the derived table plans as the
+					 * one SetOp of the subplan of the CTE: the arms stand
+					 * in its inputs, and the join of the body reads the
+					 * small answer the arms slice
+					 */
+					if (found != NULL && nfound == 1)
+						replaced |= gp_slice_setop_tree_apply(body,
+															  setops_query->setOperations,
+															  &found, stmt,
+															  slice->branches,
+															  &pos,
+															  base);
+				}
+				else
+				{
+					Plan	   *plan = subplan;
+					int			pos = 0;
+
+					while (plan != NULL && (IsA(plan, Sort) ||
+											IsA(plan, Limit) ||
+											IsA(plan, Result)))
+						plan = plan->lefttree;
+					if (plan != NULL && IsA(plan, SetOp))
+						replaced |= gp_slice_setop_tree_apply(body,
+															  setops_query->setOperations,
+															  &plan, stmt,
+															  slice->branches, &pos,
+															  list_length(parse->rtable));
+				}
 			}
 		}
 	}
@@ -10297,6 +10621,15 @@ gp_slice_unnest(Query *parse)
  * grouping covers the key of a hashed table, which is checked on the plan.
  * A copy of the query is returned, or NULL when it is not such a join.
  */
+
+/*
+ * Whether the query is a join the segments can compute: distributed tables
+ * joined so that every row of the join is on one segment — hashed tables
+ * of one colocation group connected by the whole key, with replicated
+ * tables anywhere.  An aggregate over the join is allowed when its
+ * grouping covers the key of a hashed table, which is checked on the plan.
+ * A copy of the query is returned, or NULL when it is not such a join.
+ */
 Query *
 gp_slice_join_query(Query *parse)
 {
@@ -10310,7 +10643,7 @@ gp_slice_join_query(Query *parse)
 	if (parse->hasWindowFuncs ||
 		parse->setOperations != NULL || parse->cteList != NIL ||
 		parse->groupingSets != NIL || parse->rowMarks != NIL ||
-		parse->distinctClause != NIL)
+		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok))
 return NULL;
 	if (!IsA(parse->jointree, FromExpr) || parse->jointree->fromlist == NIL)
 		return NULL;
