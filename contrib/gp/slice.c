@@ -46,6 +46,7 @@
 #include "parser/parse_func.h"
 #include "parser/parse_agg.h"
 #include "parser/parse_clause.h"
+#include "parser/parse_relation.h"
 #include "parser/parse_oper.h"
 #include "parser/analyze.h"
 #include "parser/parser.h"
@@ -2378,6 +2379,38 @@ typedef struct GpUnionBranch
 	bool		ctemulti;		/* the branch is a join of the answers */
 } GpUnionBranch;
 
+/* Whether an expression tree holds a sublink */
+static bool
+gp_slice_tree_has_sublink_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+		return true;
+	return expression_tree_walker(node, gp_slice_tree_has_sublink_walker,
+								  context);
+}
+
+/*
+ * Whether the sublinks of the query live in its HAVING alone, and read
+ * nothing of the levels above: the copy of such a query without its
+ * HAVING proves the join of it, and the machinery of the partial
+ * aggregates answers the arm, whose combine keeps the HAVING whole
+ */
+static bool
+gp_slice_having_sublinks_only(Query *query)
+{
+	if (!query->hasSubLinks)
+		return true;
+	if (gp_slice_tree_has_sublink_walker((Node *) query->jointree->quals,
+										 NULL) ||
+		gp_slice_tree_has_sublink_walker((Node *) query->targetList, NULL))
+		return false;
+	if (query->havingQual == NULL)
+		return false;
+	return !contain_vars_of_level(query->havingQual, 1);
+}
+
 /* Whether every operation of the tree is UNION ALL */
 static bool
 gp_slice_setop_all_union(Node *node)
@@ -2525,6 +2558,27 @@ gp_slice_union_branches_of(Query *query, bool union_all,
 		{
 			branch->raw = gp_slice_query_copy(rte->subquery);
 			sliceable = sliceable || branch->raw != NULL;
+		}
+
+		/*
+		 * An arm whose sublinks live in the HAVING alone: the copy of
+		 * the arm without its HAVING proves the join of it, for the
+		 * conditions of the HAVING ride the pairs of the aggregates the
+		 * machinery of the partials answers, and the combine of the
+		 * coordinator keeps the HAVING whole
+		 */
+		if (branch->raw == NULL && rte->subquery->hasSubLinks &&
+			gp_slice_having_sublinks_only(rte->subquery))
+		{
+			Query	   *probe = copyObject(rte->subquery);
+
+			probe->hasSubLinks = false;
+			probe->havingQual = NULL;
+			if (gp_slice_join_query(probe) != NULL)
+			{
+				branch->raw = gp_slice_query_copy(rte->subquery);
+				sliceable = sliceable || branch->raw != NULL;
+			}
 		}
 		branches = lappend(branches, branch);
 	}
@@ -3040,6 +3094,47 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 static bool gp_slice_arm_distinct_ok = false;
 
 /*
+ * The plan of one arm whose sublinks live in its HAVING: the machinery
+ * of the partial aggregates answers the join of the arm by the pairs of
+ * its aggregates, and the combine of the coordinator keeps the HAVING
+ * of the query whole, whose threshold the init plans name
+ */
+static bool
+gp_slice_arm_partial_plan(Query *original, PlannedStmt *stmt)
+{
+	Plan	   *parent = NULL;
+	Plan	   *plan = stmt->planTree;
+	bool		sort_above = false;
+
+	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit)))
+	{
+		if (IsA(plan, Sort))
+			sort_above = true;
+		parent = plan;
+		plan = plan->lefttree;
+	}
+	if (plan == NULL || !IsA(plan, Agg))
+		return false;
+	if (list_length(plan->targetlist) != list_length(original->targetList))
+		return false;
+	{
+		ListCell   *lt;
+		ListCell   *lo;
+
+		forboth(lt, plan->targetlist, lo, original->targetList)
+		{
+			TargetEntry *ptle = lfirst_node(TargetEntry, lt);
+			TargetEntry *otle = lfirst_node(TargetEntry, lo);
+
+			if (exprType((Node *) ptle->expr) != exprType((Node *) otle->expr))
+				return false;
+		}
+	}
+	return gp_slice_join_partial(original, stmt, plan, parent, sort_above,
+								 false);
+}
+
+/*
  * Replace the plan of one branch of a set operation with its slice.  The
  * branch plan stands below the sort of the set operation and below the
  * scan of the subquery the planner did not pull up; both stay
@@ -3078,6 +3173,15 @@ gp_slice_setop_branch_apply(Query *raw, PlannedStmt *stmt, Plan **slot,
 		gp_slice_arm_distinct_ok = false;
 		if (cand != NULL)
 			done = gp_slice_join_plan(cand, &sub, 0, 0);
+	}
+	if (!done && raw->hasSubLinks && gp_slice_having_sublinks_only(raw))
+	{
+		Query	   *probe = copyObject(raw);
+
+		probe->hasSubLinks = false;
+		probe->havingQual = NULL;
+		if (gp_slice_join_query(probe) != NULL)
+			done = gp_slice_arm_partial_plan(raw, &sub);
 	}
 	if (done)
 	{
@@ -3944,6 +4048,8 @@ gp_bcast_sublink_of(Node *node, void *ctename_void)
 static bool
 gp_bcast_query_sublink_of(Query *query, const char *ctename)
 {
+	ListCell   *lc;
+
 	if (gp_bcast_sublink_of((Node *) query->jointree->quals,
 							(void *) ctename) ||
 		gp_bcast_sublink_of((Node *) query->targetList,
@@ -3951,6 +4057,70 @@ gp_bcast_query_sublink_of(Query *query, const char *ctename)
 		return true;
 	if (query->setOperations != NULL &&
 		gp_bcast_sublink_of(query->setOperations, (void *) ctename))
+		return true;
+
+	/*
+	 * The readers of the CTE live in the subqueries of the query too: the
+	 * arms of a union of the one derived table of the FROM clause read it
+	 * by the conditions of their own levels (query14)
+	 */
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_bcast_query_sublink_of(rte->subquery, ctename))
+			return true;
+	}
+	return false;
+}
+
+static bool gp_bcast_cte_read_query(Query *query, const char *ctename);
+
+/* Whether an expression tree holds a sublink whose query reads the CTE named */
+static bool
+gp_bcast_sublink_cte_read(Node *node, const char *ctename)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink) && IsA(((SubLink *) node)->subselect, Query) &&
+		gp_bcast_cte_read_query((Query *) ((SubLink *) node)->subselect,
+								ctename))
+		return true;
+	return expression_tree_walker(node, gp_bcast_sublink_cte_read,
+								  (void *) ctename);
+}
+
+/*
+ * Whether any entry of the range tables of the query, at any level and
+ * inside any sublink, reads the CTE named
+ */
+static bool
+gp_bcast_cte_read_query(Query *query, const char *ctename)
+{
+	ListCell   *lc;
+
+	if (query == NULL)
+		return false;
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_CTE && rte->ctename != NULL &&
+			strcmp(rte->ctename, ctename) == 0)
+			return true;
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_bcast_cte_read_query(rte->subquery, ctename))
+			return true;
+	}
+	if (IsA(query->jointree, FromExpr) &&
+		(gp_bcast_sublink_cte_read((Node *) query->jointree->quals, ctename) ||
+		 gp_bcast_sublink_cte_read((Node *) query->targetList, ctename)))
+		return true;
+	if ((query->havingQual != NULL &&
+		 gp_bcast_sublink_cte_read(query->havingQual, ctename)) ||
+		(query->setOperations != NULL &&
+		 gp_bcast_sublink_cte_read(query->setOperations, ctename)))
 		return true;
 	return false;
 }
@@ -3962,14 +4132,15 @@ gp_bcast_query_sublink_of(Query *query, const char *ctename)
  */
 static Node *
 gp_bcast_qual_rewrite(Node *node, Query *query, const char *ctename,
-					  Index set_rti, AttrNumber set_attno, bool *rewritten)
+					  Index set_rti, AttrNumber set_attno, bool *rewritten,
+					  Oid relid, const char *relname)
 {
 	if (node == NULL)
 		return NULL;
 	if (IsA(node, SubLink))
 	{
 		SubLink   *sub = (SubLink *) node;
-		Var		   *outer;
+		Var		   *outer = NULL;
 		Var		   *setvar;
 		OpExpr	   *join;
 
@@ -3994,7 +4165,32 @@ gp_bcast_qual_rewrite(Node *node, Query *query, const char *ctename,
 				return node;
 			setvar = (Var *) linitial_node(TargetEntry,
 										   sq->targetList)->expr;
-			outer = (Var *) copyObject(sub->testexpr);
+
+			/*
+			 * The parse of the IN holds the comparison of the query's
+			 * column with the parameter of the sublink, and the column
+			 * rides the arguments of that comparison
+			 */
+			if (IsA(sub->testexpr, OpExpr))
+			{
+				OpExpr	   *op = (OpExpr *) sub->testexpr;
+				Node	   *a;
+				Node	   *b;
+
+				if (list_length(op->args) == 2)
+				{
+					a = linitial(op->args);
+					b = lsecond(op->args);
+					if (IsA(a, Var) && IsA(b, Param) &&
+						((Param *) b)->paramkind == PARAM_SUBLINK)
+						outer = (Var *) copyObject(a);
+					else if (IsA(b, Var) && IsA(a, Param) &&
+							 ((Param *) a)->paramkind == PARAM_SUBLINK)
+						outer = (Var *) copyObject(b);
+				}
+			}
+			else
+				outer = (Var *) copyObject(sub->testexpr);
 			if (!IsA(outer, Var))
 				return node;
 			join = makeNode(OpExpr);
@@ -4008,6 +4204,44 @@ gp_bcast_qual_rewrite(Node *node, Query *query, const char *ctename,
 			join->opcollid = InvalidOid;
 			join->inputcollid = InvalidOid;
 			join->location = -1;
+			if (set_rti == 0)
+			{
+				RangeTblEntry *rep = makeNode(RangeTblEntry);
+				RangeTblRef *ref;
+				Relation	rel;
+				TupleDesc	tupdesc;
+				List	   *cols = NIL;
+				int			k;
+
+				rel = table_open(relid, AccessShareLock);
+				tupdesc = RelationGetDescr(rel);
+				for (k = 0; k < tupdesc->natts; k++)
+				{
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, k);
+
+					if (attr->attisdropped)
+						continue;
+					cols = lappend(cols,
+								   makeString(pstrdup(NameStr(attr->attname))));
+				}
+				table_close(rel, NoLock);
+				rep->rtekind = RTE_RELATION;
+				rep->relid = relid;
+				rep->relkind = RELKIND_RELATION;
+				rep->rellockmode = AccessShareLock;
+				rep->eref = makeAlias(relname, cols);
+				rep->inh = false;
+				rep->inFromCl = true;
+				query->rtable = lappend(query->rtable, rep);
+				addRTEPermissionInfo(&query->rteperminfos, rep)->requiredPerms =
+					ACL_SELECT;
+				set_rti = (Index) list_length(query->rtable);
+				ref = makeNode(RangeTblRef);
+				ref->rtindex = set_rti;
+				query->jointree->fromlist = lappend(query->jointree->fromlist,
+													ref);
+				LockRelationOid(relid, AccessShareLock);
+			}
 			setvar = (Var *) copyObject(setvar);
 			setvar->varno = set_rti;
 			setvar->varnosyn = set_rti;
@@ -4029,7 +4263,8 @@ gp_bcast_qual_rewrite(Node *node, Query *query, const char *ctename,
 		{
 			Node	   *arg = gp_bcast_qual_rewrite(lfirst(lc), query, ctename,
 													set_rti, set_attno,
-													rewritten);
+													rewritten, relid,
+												relname);
 
 			if (arg != NULL)
 				kept = lappend(kept, arg);
@@ -4061,9 +4296,11 @@ gp_bcast_qual_rewrite(Node *node, Query *query, const char *ctename,
  * whose entry the level's range table takes at the index of the CTE
  */
 static void
-gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid)
+gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid,
+					   const char *relname)
 {
 	ListCell   *lc;
+	Index		cte_rti = 0;
 
 	/* the range table entry of the CTE becomes the replicated table */
 	if (IsA(query->jointree, FromExpr))
@@ -4086,18 +4323,27 @@ gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid)
 			rte->ctename = NULL;
 			rte->ctelevelsup = 0;
 			rte->self_reference = false;
+			addRTEPermissionInfo(&query->rteperminfos, rte)->requiredPerms =
+				ACL_SELECT;
+			cte_rti = ((RangeTblRef *) lfirst(lc))->rtindex;
 			LockRelationOid(relid, AccessShareLock);
 		}
 	}
 
-	/* the condition of the level: the sublinks become the join conditions */
+	/*
+	 * The condition of the level: the sublinks become the join conditions.
+	 * The column of the materialization names the entry the CTE of this
+	 * level took: the Var of the sublink names that entry, not a place of
+	 * its own subselect
+	 */
 	if (IsA(query->jointree, FromExpr) && query->jointree->quals != NULL)
 	{
 		bool		rewritten = false;
 		AttrNumber	set_attno = 1;
 		Node	   *newquals = gp_bcast_qual_rewrite(query->jointree->quals,
-													 query, ctename, 0,
-													 set_attno, &rewritten);
+													 query, ctename, cte_rti,
+													 set_attno, &rewritten,
+													 relid, relname);
 
 		query->jointree->quals = newquals;
 	}
@@ -4108,7 +4354,7 @@ gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid)
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
 		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
-			gp_bcast_query_rewrite(rte->subquery, ctename, relid);
+			gp_bcast_query_rewrite(rte->subquery, ctename, relid, relname);
 	}
 }
 
@@ -4134,6 +4380,8 @@ gp_slice_cte_broadcast(Query *parse)
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
 		parse->cteList == NIL)
 		return;
+	{
+	}
 
 	/* the table of the previous statement goes */
 	if (gp_bcast_stale != NULL)
@@ -4158,9 +4406,17 @@ gp_slice_cte_broadcast(Query *parse)
 			!IsA(cte->ctequery, Query))
 			continue;
 		q = (Query *) cte->ctequery;
-		if (q->setOperations == NULL || q->hasWindowFuncs ||
-			q->hasSubLinks || q->limitCount != NULL ||
-			q->limitOffset != NULL || q->sortClause != NIL)
+
+		/*
+		 * The body answers a small set: a set operation, or a join whose
+		 * one derived table carries the set operation (the cross_items of
+		 * query14 joins the item table with the intersection of the three
+		 * joins of the facts)
+		 */
+		if ((!gp_slice_cte_body_setop(q) && q->setOperations == NULL) ||
+			q->hasWindowFuncs || q->hasSubLinks ||
+			q->limitCount != NULL || q->limitOffset != NULL ||
+			q->sortClause != NIL)
 			continue;
 		/* the references: the sublinks of the query read the set */
 		if (!gp_bcast_query_sublink_of(parse, cte->ctename))
@@ -4177,24 +4433,83 @@ gp_slice_cte_broadcast(Query *parse)
 	name = psprintf("gp_bcast_%d_%d", MyProcPid,
 					list_length(parse->cteList));
 	SPI_connect();
-	sql = psprintf("CREATE TABLE %s AS %s WHERE false", name,
-				   pg_get_querydef(gp_slice_time_copy(body), false));
+
+	/*
+	 * The empty table takes the policy of the replication first, and the
+	 * insert fills it then: the rows of the answer reach the segments by
+	 * the insert of the replication.  The body rides the parentheses of a
+	 * subquery, for the WHERE of the emptiness would land behind the last
+	 * arm of a set operation alone
+	 */
+	sql = psprintf("CREATE TABLE %s AS SELECT * FROM (%s) q WHERE false",
+				   name, pg_get_querydef(gp_slice_time_copy(body), false));
 	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
 		goto bail;
-	sql = psprintf("SELECT gp.distribute(%s, NULL)",
-				   quote_identifier(name));
+	sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
 	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
 		goto bail;
-	sql = psprintf("INSERT INTO %s %s", name, pg_get_querydef(gp_slice_time_copy(body), false));
+	sql = psprintf("INSERT INTO %s %s", name,
+				   pg_get_querydef(gp_slice_time_copy(body), false));
 	if (SPI_execute(sql, false, 0) != SPI_OK_INSERT)
 		goto bail;
+	sql = psprintf("SELECT count(*) FROM %s", quote_identifier(name));
+	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT ||
+		SPI_processed != 1)
+		goto bail;
+
+	{
+		/*
+		 * The join against the materialization runs on every segment: a
+		 * set past this size costs the replication more than the
+		 * semi-join it spares, and the query keeps the plans of the
+		 * coordinator
+		 */
+		bool		isnull;
+		int64		rows;
+
+		rows = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+										   SPI_tuptable->tupdesc, 1,
+										   &isnull));
+		if (isnull || rows > 10000000)
+			goto bail;
+	}
 	SPI_finish();
 	gp_bcast_busy = false;
-	gp_bcast_stale = pstrdup(name);
+
+	/*
+	 * The name outlives the statement: the memory context of the query
+	 * dies with it, and the next statement of the session drops the
+	 * table by the name
+	 */
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+
+		gp_bcast_stale = pstrdup(name);
+		MemoryContextSwitchTo(oldcontext);
+	}
 
 	gp_bcast_query_rewrite(parse, the_cte->ctename,
 						   DatumGetObjectId(DirectFunctionCall1(
-							   to_regclass, CStringGetDatum(name))));
+							   regclassin, CStringGetDatum(name))), name);
+
+	/*
+	 * No reader of the CTE is left: the entry goes off the list, for a
+	 * CTE no query reads plans no scan, and the machinery of the slices
+	 * of the CTEs pairs the list of the CTEs with the scans of the plan
+	 */
+	if (!gp_bcast_cte_read_query(parse, the_cte->ctename))
+	{
+		foreach(lc, parse->cteList)
+		{
+			CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+			if (cte == the_cte)
+			{
+				parse->cteList = list_delete_cell(parse->cteList, lc);
+				break;
+			}
+		}
+	}
 	return;
 
 bail:
