@@ -900,6 +900,29 @@ static bool gp_slice_base_column(Plan *plan, TargetEntry *tle, Index *rti,
 								 AttrNumber *attno);
 static bool gp_slice_join_motion_affordable(Query *parse, List *tables,
 											List *conds);
+/* Whether the expression carries a grouping function anywhere */
+static bool
+gp_slice_grouping_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, GroupingFunc))
+	{
+		*(bool *) context = true;
+		return true;
+	}
+	return expression_tree_walker(node, gp_slice_grouping_walker, context);
+}
+
+static bool
+contain_grouping_funcs_checker(Node *node)
+{
+	bool		found = false;
+
+	(void) expression_tree_walker(node, gp_slice_grouping_walker, &found);
+	return found;
+}
+
 static bool gp_slice_join_partial(Query *original, PlannedStmt *stmt,
 								  Plan *plan, Plan *parent, bool sort_above,
 								  bool motion);
@@ -10037,7 +10060,8 @@ gp_slice_rollup_slot(Plan *plan)
 				node = node->lefttree;
 			if (node != NULL && IsA(node, Agg) &&
 				((Agg *) node)->groupingSets != NIL &&
-				((Agg *) node)->aggstrategy == AGG_SORTED)
+				(((Agg *) node)->aggstrategy == AGG_SORTED ||
+				 ((Agg *) node)->aggstrategy == AGG_MIXED))
 				return &scan->subplan;
 			plan = scan->subplan;
 			continue;
@@ -10078,7 +10102,8 @@ gp_slice_rollup_chain_plan(Query *cand, PlannedStmt *stmt)
 	}
 	if (plan != NULL && IsA(plan, Agg) &&
 		((Agg *) plan)->groupingSets != NIL &&
-		((Agg *) plan)->aggstrategy == AGG_SORTED)
+		(((Agg *) plan)->aggstrategy == AGG_SORTED ||
+		 ((Agg *) plan)->aggstrategy == AGG_MIXED))
 	{
 		done = gp_slice_join_partial(cand, stmt, plan, parent, sort_above,
 									 false);
@@ -12592,8 +12617,11 @@ gp_slice_partial_combine(Agg *agg, GpPartialState *state, Plan *below,
 			}
 		}
 		state->below_seen = NIL;
-		if (expr == NULL)
+		if (expr == NULL && !(IsA(tle->expr, Var) &&
+							  ((Var *) tle->expr)->varno == OUTER_VAR))
 			expr = gp_partial_mutator((Node *) tle->expr, state);
+		if (expr == NULL)
+			expr = (Node *) tle->expr;
 		(void) lk;
 
 		if (!state->ok)
@@ -14868,6 +14896,27 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 		(finalstate.aggs == NIL && finalstate.avgs == NIL))
 		return false;
 
+	if (original->groupingSets != NIL)
+	{
+		/*
+		 * A grouping column of the query stands in the answer of its own:
+		 * the combine of the sets groups by the number of the set and the
+		 * keys, and the column reads that number from the answer of the
+		 * segments, whose grouping column names the set of every group
+		 */
+		ListCell   *lg;
+		int			gpos = agg->numCols + 1;
+
+		foreach(lg, agg->plan.targetlist)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lg);
+
+			if (IsA(tle->expr, GroupingFunc) ||
+				contain_grouping_funcs_checker((Node *) tle->expr))
+				tle->expr = (Expr *) makeVar(OUTER_VAR, gpos, INT4OID, -1,
+											 InvalidOid, 0);
+		}
+	}
 	if (!gp_slice_partial_finish(agg, &finalstate, remote, motion,
 								 agg->plan.targetlist, agg->plan.qual, 0))
 		return false;
@@ -14889,6 +14938,7 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 		Oid			opno;
 
 		agg->groupingSets = NIL;
+		agg->chain = NIL;
 		agg->numCols = gpos;
 		cols = palloc_array(AttrNumber, gpos);
 		ops = palloc_array(Oid, gpos);
