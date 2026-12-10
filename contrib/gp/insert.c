@@ -1125,7 +1125,20 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (!replaced && cte_join_original != NULL)
 		replaced = gp_slice_cte_join_plan(cte_join_original, stmt);
 	if (!replaced && union_branches != NIL)
-		replaced = gp_slice_union_branches_plan(parse, union_branches, stmt);
+	{
+		bool		arms = gp_slice_union_branches_plan(parse, union_branches,
+													   stmt);
+
+		replaced = arms;
+
+		/*
+		 * The slices of the arms and the slices of the bodies of the
+		 * CTEs stand in different subtrees of the plan: the arms read
+		 * the bodies the CTEs answer, and both replacements compose
+		 */
+		if (arms && cte_slices != NIL)
+			replaced |= gp_slice_cte_slices_plan(parse, cte_slices, stmt);
+	}
 	if (!replaced && union_arms != NIL)
 		replaced = gp_slice_union_arms_plan(parse, union_arms, stmt);
 	if (!replaced && rollup_cand != NULL)
