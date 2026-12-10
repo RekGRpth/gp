@@ -13525,6 +13525,7 @@ typedef struct GpInitplanCand
 	Aggref	   *aggref;			/* its aggregate, for pairing with the plan */
 	Query	   *query;			/* copy of the subselect for the segments */
 	bool		taken;			/* an init plan already pairs with it */
+	Var		   *gkey;			/* its grouping column, when the subselect groups */
 } GpInitplanCand;
 
 /*
@@ -13690,13 +13691,15 @@ gp_slice_initplan_query_walker(Node *node, void *context)
 		/*
 		 * The candidate is one aggregate over one hashed table, joined
 		 * with tables of which every segment holds a copy: the segments
-		 * answer a partial column pair of it.  No grouping: the partial
-		 * columns aggregate all rows together
+		 * answer a partial column pair of it.  The subselect may group by
+		 * one column of the hashed table: the partial columns of a group
+		 * combine into the group of the whole, and the scalar of the
+		 * sublink reads the same rows it read before
 		 */
 		if (sq->commandType != CMD_SELECT || sq->hasWindowFuncs ||
 			sq->hasSubLinks || sq->setOperations != NULL ||
 			sq->cteList != NIL || sq->groupingSets != NIL ||
-			sq->groupClause != NIL || sq->havingQual != NULL ||
+			sq->havingQual != NULL ||
 			sq->rowMarks != NIL || sq->distinctClause != NIL ||
 			sq->limitCount != NULL || sq->limitOffset != NULL)
 			return false;
@@ -13732,10 +13735,18 @@ gp_slice_initplan_query_walker(Node *node, void *context)
 		}
 		if (rte == NULL)
 			return false;
-		if (list_length(sq->targetList) != 1)
-			return false;
-		tle = linitial_node(TargetEntry, sq->targetList);
-		if (!IsA(tle->expr, Aggref) ||
+		tle = NULL;
+		foreach(lc, sq->targetList)
+		{
+			TargetEntry *other = lfirst_node(TargetEntry, lc);
+
+			if (other->resjunk)
+				continue;
+			if (tle != NULL)
+				return false;
+			tle = other;
+		}
+		if (tle == NULL || !IsA(tle->expr, Aggref) ||
 			!gp_partial_splittable((Aggref *) tle->expr))
 			return false;
 		if (gp_slice_initplan_outer_vars((Node *) sq, NULL))
@@ -13745,6 +13756,46 @@ gp_slice_initplan_query_walker(Node *node, void *context)
 		cand->aggref = (Aggref *) tle->expr;
 		cand->query = copyObject(sq);
 		cand->mark = list_length(ctx->cands);
+
+		/*
+		 * The grouping rides one column of the hashed table, and the
+		 * column stands alone: the groups of the segments combine into
+		 * the groups of the whole.  The column the query hides from its
+		 * answer rides a junk entry of its own
+		 */
+		if (sq->groupClause != NIL)
+		{
+			SortGroupClause *gsc = linitial_node(SortGroupClause,
+												 sq->groupClause);
+			TargetEntry *gtle = get_sortgroupclause_tle(gsc,
+														sq->targetList);
+			Var		   *gvar;
+
+			if (list_length(sq->groupClause) != 1 || gtle == NULL ||
+				!IsA(gtle->expr, Var) || !gtle->resjunk)
+				return false;
+
+			/*
+			 * The grouping of the query moves into a grouping rangetable
+			 * entry: the column of the grouping reads the entry's own
+			 * expressions, and the column of the table stands in them
+			 */
+			gvar = (Var *) gtle->expr;
+			if (gvar->varno > 0 && gvar->varno <= list_length(sq->rtable) &&
+				rt_fetch(gvar->varno, sq->rtable)->rtekind == RTE_GROUP)
+			{
+				RangeTblEntry *group = rt_fetch(gvar->varno, sq->rtable);
+
+				if (gvar->varattno < 1 ||
+					gvar->varattno > list_length(group->groupexprs))
+					return false;
+				gvar = (Var *) list_nth(group->groupexprs,
+										gvar->varattno - 1);
+			}
+			if (!IsA(gvar, Var) || gvar->varno != ref->rtindex)
+				return false;
+			cand->gkey = (Var *) copyObject(gvar);
+		}
 		ctx->cands = lappend(ctx->cands, cand);
 
 		/*
@@ -13865,6 +13916,7 @@ typedef struct GpInitplanPair
 	Agg		   *agg;			/* the subplan aggregate of the init plan */
 	GpInitplanCand *cand;		/* the candidate over the same table */
 	int			global;			/* the number of the table in the statement's rtable */
+	Index		gref;			/* the mark of the grouping column in the old input, or 0 */
 } GpInitplanPair;
 
 /* Every plan node with init plans: the tree, both branches, the subqueries */
@@ -13888,7 +13940,8 @@ gp_slice_initplan_plans(Plan *plan, List **plans)
  * scans.  A grouping or a HAVING leaves the init plan with the planner
  */
 static bool
-gp_slice_initplan_pairs(GpInitplanCand *cand, Agg *agg, Plan *below)
+gp_slice_initplan_pairs(GpInitplanCand *cand, Agg *agg, Plan *below,
+						Index *gref_p)
 {
 	TargetEntry *tle;
 	TargetEntry *parg;
@@ -13897,12 +13950,49 @@ gp_slice_initplan_pairs(GpInitplanCand *cand, Agg *agg, Plan *below)
 	Var		   *arg;
 	Var		   *cexpr;
 
-	if (agg->numCols != 0 || agg->plan.qual != NIL ||
-		list_length(agg->plan.targetlist) != 1)
+	if ((agg->numCols != 0 && agg->numCols != 1) ||
+		agg->plan.qual != NIL)
 		return false;
+
+	/*
+	 * The aggregate of the answer stands alone: the other entries of a
+	 * grouped init plan read the grouping column of the input, whose
+	 * place the plan named in grpColIdx
+	 */
+	{
+		int			nagg = 0;
+		ListCell   *lcx;
+
+		foreach(lcx, agg->plan.targetlist)
+		{
+			TargetEntry *tx = lfirst_node(TargetEntry, lcx);
+
+			if (tx->resjunk)
+				continue;
+			if (IsA(tx->expr, Aggref))
+			{
+				if (++nagg > 1)
+					return false;
+				continue;
+			}
+			if (!(IsA(tx->expr, Var) &&
+				  ((Var *) tx->expr)->varno == OUTER_VAR &&
+				  agg->numCols == 1 &&
+				  ((Var *) tx->expr)->varattno == agg->grpColIdx[0]))
+				return false;
+		}
+		if (nagg != 1)
+			return false;
+	}
+	if (agg->numCols == 1 && cand->gkey == NULL)
+	{
+		return false;
+	}
 	tle = linitial_node(TargetEntry, agg->plan.targetlist);
 	if (!IsA(tle->expr, Aggref))
+	{
 		return false;
+	}
 	aggref = (Aggref *) tle->expr;
 	if (aggref->aggfnoid != cand->aggref->aggfnoid ||
 		list_length(aggref->args) != list_length(cand->aggref->args) ||
@@ -13942,7 +14032,44 @@ gp_slice_initplan_pairs(GpInitplanCand *cand, Agg *agg, Plan *below)
 	if (arg->varno != ((Scan *) below)->scanrelid ||
 		arg->varattno != cexpr->varattno ||
 		arg->vartype != cexpr->vartype)
+	{
 		return false;
+	}
+
+	/*
+	 * The grouping column of the plan names the column of the gather the
+	 * candidate groups by, and the mark of the grouping rides the entry
+	 * of the gather for the group match of the combine
+	 */
+	if (agg->numCols == 1)
+	{
+		Var		   *garg = (Var *) ((TargetEntry *) list_nth(below->targetlist,
+											agg->grpColIdx[0] - 1))->expr;
+
+		while (IsA(garg, Var) && (garg->varno == OUTER_VAR ||
+								  garg->varno == INNER_VAR))
+		{
+			TargetEntry *itl;
+
+			if (garg->varattno <= 0 ||
+				garg->varattno > list_length(below->targetlist))
+				return false;
+			itl = list_nth(below->targetlist, garg->varattno - 1);
+			if (!IsA(itl->expr, Var))
+				return false;
+			garg = (Var *) itl->expr;
+		}
+		if (!IsA(garg, Var) || cand->gkey == NULL ||
+			garg->varattno != cand->gkey->varattno ||
+			garg->vartype != cand->gkey->vartype)
+		{
+			return false;
+		}
+		*gref_p = ((TargetEntry *) list_nth(below->targetlist,
+											agg->grpColIdx[0] - 1))->ressortgroupref;
+	}
+	else
+		*gref_p = 0;
 	return true;
 }
 
@@ -14021,6 +14148,7 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 			GpInitplanCand *cand;
 			GpInitplanPair *pair;
 			int			mark;
+			Index		gref = 0;
 
 			if (!ip->isInitPlan || ip->plan_id <= 0 ||
 				ip->plan_id > list_length(stmt->subplans))
@@ -14056,13 +14184,14 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 			rte = rt_fetch(((Scan *) below)->scanrelid, stmt->rtable);
 			if (rte->rtekind != RTE_RELATION || rte->relid != cand->relid)
 				return false;
-			if (!gp_slice_initplan_pairs(cand, agg, below))
+			if (!gp_slice_initplan_pairs(cand, agg, below, &gref))
 				return false;
 			cand->taken = true;
 			pair = palloc(sizeof(GpInitplanPair));
 			pair->agg = agg;
 			pair->cand = cand;
 			pair->global = ((Scan *) below)->scanrelid;
+			pair->gref = gref;
 			pairs = lappend(pairs, pair);
 		}
 	}
@@ -14089,6 +14218,15 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 		state.ok = true;
 
 		remote = copyObject(cand->query);
+
+		/*
+		 * The grouping column of the candidate rides the first place of
+		 * the answer: the combine of the init plan groups the partial
+		 * columns by it, and the groups of the segments combine into the
+		 * groups of the whole
+		 */
+		if (agg->numCols == 1)
+			state.npos = 1;
 		gp_partial_walker((Node *) remote->targetList, &state);
 		if (!state.ok || (state.avgs == NIL && state.aggs == NIL))
 			return false;
@@ -14125,6 +14263,41 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 														 pa->pos_count, NULL, false));
 		}
 
+		if (agg->numCols == 1)
+		{
+			GpPartialKey *key = palloc0(sizeof(GpPartialKey));
+			TargetEntry *gout;
+			SortGroupClause *gsc = linitial_node(SortGroupClause,
+												 remote->groupClause);
+
+			key->expr = (Expr *) copyObject(cand->gkey);
+			key->pos = 1;
+			key->ressortgroupref = pair->gref;
+			state.keys = lappend(state.keys, key);
+			gout = makeTargetEntry((Expr *) copyObject(cand->gkey),
+								   1, NULL, false);
+
+			/*
+			 * The column of the grouping carries the mark of the grouping
+			 * of the query, whose entry the columns of the answer left
+			 * behind: the condition of the grouping of the segments
+			 * deparses against it
+			 */
+			gout->ressortgroupref = gsc->tleSortGroupRef;
+			remote->targetList = lappend(remote->targetList, gout);
+		}
+		else
+		{
+			/*
+			 * The planner dropped the grouping whose column the condition
+			 * of the query holds at a constant: the groups of the answer
+			 * stand whole on the segments anyway, and the grouping of the
+			 * segments goes with it
+			 */
+			remote->groupClause = NIL;
+			remote->hasGroupRTE = false;
+		}
+
 		/* The columns of the answer stand in the order of their numbers */
 		list_sort(remote->targetList, gp_slice_targetentry_resno_cmp);
 
@@ -14139,6 +14312,18 @@ gp_slice_initplan_plan(List *candidates, PlannedStmt *stmt)
 		if (!gp_slice_partial_finish(agg, &state, remote, false,
 									 list_make1(out), NIL, 0))
 			return false;
+		if (agg->numCols == 1)
+		{
+			/*
+			 * The groups of the segments arrive in no order, and the
+			 * grouped aggregate is hashed now: the one group of the
+			 * condition answers from the table of the hash
+			 */
+			agg->groupingSets = NIL;
+			agg->aggstrategy = AGG_HASHED;
+			if (agg->numGroups < 1)
+				agg->numGroups = 1;
+		}
 
 		/*
 		 * The columns of the slice keep the vars of the remote query,
