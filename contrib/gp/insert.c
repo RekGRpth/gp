@@ -1139,7 +1139,14 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (!replaced && cte_slices != NIL)
 		replaced = gp_slice_cte_slices_plan(parse, cte_slices, stmt);
 
-	if (!replaced)
+	/*
+	 * The expansion of the virtual generated columns detaches the jointree
+	 * of the query, and reattaches it to the copy of the query the planner
+	 * makes when it replaces the Vars of such a column.  The query the hook
+	 * holds keeps a null jointree then, and the planner consumed its copy:
+	 * the query is stale here, and no detection reads it
+	 */
+	if (!replaced && parse->jointree != NULL)
 	{
 		/*
 		 * A subquery in FROM may have been flattened into the query by the

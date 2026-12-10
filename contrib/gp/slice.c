@@ -10621,15 +10621,6 @@ gp_slice_unnest(Query *parse)
  * grouping covers the key of a hashed table, which is checked on the plan.
  * A copy of the query is returned, or NULL when it is not such a join.
  */
-
-/*
- * Whether the query is a join the segments can compute: distributed tables
- * joined so that every row of the join is on one segment — hashed tables
- * of one colocation group connected by the whole key, with replicated
- * tables anywhere.  An aggregate over the join is allowed when its
- * grouping covers the key of a hashed table, which is checked on the plan.
- * A copy of the query is returned, or NULL when it is not such a join.
- */
 Query *
 gp_slice_join_query(Query *parse)
 {
