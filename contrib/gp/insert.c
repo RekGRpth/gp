@@ -1015,6 +1015,15 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	 */
 	if (IsUnderPostmaster && parse->commandType == CMD_SELECT)
 	{
+		if (gp_bcast_busy)
+		{
+			if (prev_planner != NULL)
+				return prev_planner(parse, query_string, cursorOptions,
+									boundParams, es);
+			return standard_planner(parse, query_string, cursorOptions,
+									boundParams, es);
+		}
+		gp_slice_cte_broadcast(parse);
 		gp_slice_unnest(parse);
 		gp_slice_exists_any(parse);
 		gp_slice_scalarize(parse);
