@@ -4077,6 +4077,52 @@ gp_bcast_query_sublink_of(Query *query, const char *ctename)
 
 static bool gp_bcast_cte_read_query(Query *query, const char *ctename);
 
+/*
+ * Whether any entry of the from lists of the query, at any level and in
+ * any body of its CTEs, reads the CTE named
+ */
+static bool
+gp_bcast_query_from_of(Query *query, const char *ctename)
+{
+	ListCell   *lc;
+
+	if (query == NULL)
+		return false;
+	if (IsA(query->jointree, FromExpr))
+	{
+		foreach(lc, query->jointree->fromlist)
+		{
+			if (!IsA(lfirst(lc), RangeTblRef))
+				continue;
+			{
+				RangeTblEntry *rte = rt_fetch(
+					((RangeTblRef *) lfirst(lc))->rtindex, query->rtable);
+
+				if (rte->rtekind == RTE_CTE && rte->ctename != NULL &&
+					strcmp(rte->ctename, ctename) == 0)
+					return true;
+			}
+		}
+	}
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_bcast_query_from_of(rte->subquery, ctename))
+			return true;
+	}
+	foreach(lc, query->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (cte->ctequery != NULL && IsA(cte->ctequery, Query) &&
+			gp_bcast_query_from_of((Query *) cte->ctequery, ctename))
+			return true;
+	}
+	return false;
+}
+
 /* Whether an expression tree holds a sublink whose query reads the CTE named */
 static bool
 gp_bcast_sublink_cte_read(Node *node, const char *ctename)
@@ -4122,6 +4168,14 @@ gp_bcast_cte_read_query(Query *query, const char *ctename)
 		(query->setOperations != NULL &&
 		 gp_bcast_sublink_cte_read(query->setOperations, ctename)))
 		return true;
+	foreach(lc, query->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (cte->ctequery != NULL && IsA(cte->ctequery, Query) &&
+			gp_bcast_cte_read_query((Query *) cte->ctequery, ctename))
+			return true;
+	}
 	return false;
 }
 
@@ -4356,6 +4410,20 @@ gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid,
 		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
 			gp_bcast_query_rewrite(rte->subquery, ctename, relid, relname);
 	}
+
+	/*
+	 * The bodies of the CTEs of the level carry the deeper levels too:
+	 * my_revenue of query54 reads my_customers by its own from list
+	 */
+	foreach(lc, query->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (cte->ctequery != NULL && IsA(cte->ctequery, Query) &&
+			(Query *) cte->ctequery != query)
+			gp_bcast_query_rewrite((Query *) cte->ctequery, ctename, relid,
+								   relname);
+	}
 }
 
 /*
@@ -4413,13 +4481,21 @@ gp_slice_cte_broadcast(Query *parse)
 		 * query14 joins the item table with the intersection of the three
 		 * joins of the facts)
 		 */
-		if ((!gp_slice_cte_body_setop(q) && q->setOperations == NULL) ||
+		if ((!gp_slice_cte_body_setop(q) &&
+			 !(q->distinctClause != NIL && !q->hasDistinctOn &&
+			   q->groupClause == NIL && q->groupingSets == NIL &&
+			   !q->hasAggs && IsA(q->jointree, FromExpr))) ||
 			q->hasWindowFuncs || q->hasSubLinks ||
 			q->limitCount != NULL || q->limitOffset != NULL ||
 			q->sortClause != NIL)
 			continue;
 		/* the references: the sublinks of the query read the set */
-		if (!gp_bcast_query_sublink_of(parse, cte->ctename))
+		/*
+		 * The references: the sublinks of the query read the set, or the
+		 * from lists of its levels take the CTE as the partner of a join
+		 */
+		if (!gp_bcast_query_sublink_of(parse, cte->ctename) &&
+			!gp_bcast_query_from_of(parse, cte->ctename))
 			continue;
 		the_cte = cte;
 		body = q;
