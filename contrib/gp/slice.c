@@ -5201,9 +5201,11 @@ gp_slice_cte_broadcast(Query *parse)
 				{
 					char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
 										 SPI_tuptable->tupdesc, c);
-					char	   *typ = format_type_be(
+					char	   *typ = format_type_with_typemod(
 						TupleDescAttr(SPI_tuptable->tupdesc,
-									  c - 1)->atttypid);
+									  c - 1)->atttypid,
+						TupleDescAttr(SPI_tuptable->tupdesc,
+									  c - 1)->atttypmod);
 
 					appendStringInfoString(&row, c > 1 ? ", " : "");
 					if (v == NULL)
@@ -5245,25 +5247,47 @@ gp_slice_cte_broadcast(Query *parse)
 	 * in the emptiness, for the WHERE would land behind the last arm of
 	 * a set operation alone
 	 */
-	sql = psprintf("CREATE TABLE %s AS SELECT * FROM (%s) q WHERE false",
-				   name, pg_get_querydef(gp_slice_time_copy(body), false));
-	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
-		goto bail;
-	sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
-	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
-		goto bail;
-	if (any)
+	/*
+	 * The table of the replica lives in the schema the path of the
+	 * session names first, and a session that names the schema of the
+	 * catalog first grants no creation: the machinery of the query
+	 * leaves such a query to the planner of the server
+	 */
 	{
-		if (SPI_execute(ins.data, false, 0) != SPI_OK_INSERT)
+		bool		errored = false;
+		bool		ok = true;
+
+		PG_TRY();
 		{
-			pfree(ins.data);
-			goto bail;
+			sql = psprintf("CREATE TABLE %s AS SELECT * FROM (%s) q WHERE false",
+						   name, pg_get_querydef(gp_slice_time_copy(body), false));
+			if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
+				ok = false;
+			sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
+			if (ok && SPI_execute(sql, false, 0) != SPI_OK_SELECT)
+				ok = false;
+			if (ok && any)
+			{
+				if (SPI_execute(ins.data, false, 0) != SPI_OK_INSERT)
+				{
+					pfree(ins.data);
+					ok = false;
+				}
+			}
+			sql = psprintf("SELECT count(*) FROM %s", quote_identifier(name));
+			if (ok && (SPI_execute(sql, false, 0) != SPI_OK_SELECT ||
+					   SPI_processed != 1))
+				ok = false;
 		}
+		PG_CATCH();
+		{
+			errored = true;
+			FlushErrorState();
+		}
+		PG_END_TRY();
+		if (errored || !ok)
+			goto bail;
 	}
-	sql = psprintf("SELECT count(*) FROM %s", quote_identifier(name));
-	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT ||
-		SPI_processed != 1)
-		goto bail;
 
 	{
 		/*
@@ -12340,6 +12364,33 @@ gp_slice_exists_strip(Node *quals, OpExpr *corr)
 }
 
 /*
+ * The column of the outer query inside one body reads the column of the
+ * body: the correlation of the body equates the two, the conditions of the
+ * body keep their meaning and the body reads uncorrelated
+ */
+static bool
+gp_slice_exists_outer_fix_walker(Node *node, void *context)
+{
+	List	   *pair = (List *) context;
+	Var		   *o = linitial(pair);
+	Var		   *local = lsecond(pair);
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if (v->varlevelsup > 0 && v->varno == o->varno &&
+			v->varattno == o->varattno && v->vartype == o->vartype)
+			*v = *local;
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_exists_outer_fix_walker,
+								  context);
+}
+
+/*
  * Whether the body of an existence turns into one branch of a union of the
  * columns the correlations name: a plain select of joins, no aggregates of
  * its own, one column of the outer query in its conditions, no volatile
@@ -12368,6 +12419,26 @@ gp_slice_exists_body(Query *body, Var **outer, Var **inner)
 		body->limitOffset != NULL || body->jointree == NULL ||
 		contain_volatile_functions(body->jointree->quals))
 		return false;
+	/*
+	 * An outer join of the body answers rows the columns of its own
+	 * relations do not carry, and the machinery of the outer joins of
+	 * the query keeps such a condition with the coordinator
+	 */
+	foreach(lc, body->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_JOIN && rte->jointype != JOIN_INNER)
+			return false;
+	}
+	/*
+	 * The body of one relation alone rides to the segments by the
+	 * machinery of the loci of its own: the machine of the exists
+	 * groups reads the bodies of joins, whose tables the motion of one
+	 * relation cannot carry
+	 */
+	if (list_length(body->rtable) < 2)
+		return false;
 	gp_slice_exists_correlations(body->jointree->quals, &corrs);
 	if (list_length(corrs) != 1)
 		return false;
@@ -12390,6 +12461,13 @@ gp_slice_exists_body(Query *body, Var **outer, Var **inner)
 			v->varlevelsup != o->varlevelsup || v->vartype != o->vartype)
 			return false;
 	}
+	/*
+	 * The equality of the columns alone turns into the condition of the
+	 * ANY kind, for the machine of the union reads one equality alone
+	 */
+	if (corr->opno != LookupOperName(NULL, list_make1(makeString("=")),
+									 o->vartype, i->vartype, true, -1))
+		return false;
 	*outer = o;
 	*inner = i;
 	return true;
@@ -12499,15 +12577,20 @@ gp_slice_exists_any_conj(Node *conj, Node **replacement)
 			local = (Var *) lsecond(corr->args);
 		branch->jointree->quals =
 			gp_slice_exists_strip(branch->jointree->quals, corr);
-		nullt = makeNode(NullTest);
-		nullt->arg = (Expr *) copyObject(local);
-		nullt->nulltesttype = IS_NOT_NULL;
-		nullt->argisrow = false;
-		nullt->location = -1;
-		branch->jointree->quals = branch->jointree->quals != NULL ?
-			(Node *) make_ands_explicit(list_make2(branch->jointree->quals,
-												   (Node *) nullt)) :
-			(Node *) nullt;
+		gp_slice_exists_outer_fix_walker(branch->jointree->quals,
+										 list_make2(outer, local));
+		if (negated)
+		{
+			nullt = makeNode(NullTest);
+			nullt->arg = (Expr *) copyObject(local);
+			nullt->nulltesttype = IS_NOT_NULL;
+			nullt->argisrow = false;
+			nullt->location = -1;
+			branch->jointree->quals = branch->jointree->quals != NULL ?
+				(Node *) make_ands_explicit(list_make2(branch->jointree->quals,
+													   (Node *) nullt)) :
+				(Node *) nullt;
+		}
 		branch->targetList = list_make1(makeTargetEntry((Expr *) copyObject(local),
 														1, "gp_col",
 														false));
@@ -12535,6 +12618,12 @@ gp_slice_exists_any_conj(Node *conj, Node **replacement)
 	 * column of the query on one side of the equality, and a parameter of
 	 * the subquery output on the other
 	 */
+	/*
+	 * The condition reads the way the parser of the server reads one
+	 * equality against the output of one subquery: the column of the
+	 * query on one side, and the parameter of the column of the subquery
+	 * on the other
+	 */
 	opno = LookupOperName(NULL, list_make1(makeString("=")),
 						  outer->vartype, inner->vartype, true, -1);
 	if (!OidIsValid(opno) || !OidIsValid(get_opcode(opno)))
@@ -12556,7 +12645,7 @@ gp_slice_exists_any_conj(Node *conj, Node **replacement)
 	combine->location = -1;
 	any = makeNode(SubLink);
 	any->subLinkType = ANY_SUBLINK;
-	any->subLinkId = 0;
+	any->subLinkId = 1;
 	any->location = -1;
 	any->operName = NIL;
 	any->testexpr = (Node *) copyObject(outer);
@@ -12594,6 +12683,19 @@ gp_slice_exists_any_conj(Node *conj, Node **replacement)
  */
 void		gp_bcast_any(Query *parse);
 
+/* Whether the comparison of the set carries a row of the query */
+static bool
+contain_rowexpr_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, RowExpr))
+		return true;
+	if (IsA(node, Query))
+		return false;
+	return expression_tree_walker(node, contain_rowexpr_walker, context);
+}
+
 static bool
 gp_bcast_any_walker(Node *node, void *context)
 {
@@ -12621,11 +12723,25 @@ gp_bcast_any_walker(Node *node, void *context)
 		return expression_tree_walker(node, gp_bcast_any_walker, context);
 	}
 	sub = (SubLink *) node;
+	/*
+	 * The sets of the machine of the exists groups alone read the
+	 * replicas: a sublink of the query of the user keeps its subselect,
+	 * for the machinery of the machine does not number its parameters
+	 */
+	if (sub->subLinkId != 1)
+		return false;
 	if (!IsA(sub->subselect, Query))
 		return false;
+	/*
+	 * The replica of the set reads one column alone, so the comparison of
+	 * the row of the query against the set does not turn into a read of
+	 * the replica: the rows compare whole
+	 */
+	if (contain_rowexpr_walker(sub->testexpr, NULL))
+		return false;
 	subselect = (Query *) sub->subselect;
-	if (subselect->setOperations == NULL || subselect->hasAggs ||
-		subselect->hasSubLinks || subselect->limitCount != NULL)
+	if (subselect->hasAggs || subselect->hasSubLinks ||
+		subselect->limitCount != NULL)
 		return false;
 	setq = pg_get_querydef(gp_slice_time_copy(subselect), false);
 
@@ -12636,70 +12752,113 @@ gp_bcast_any_walker(Node *node, void *context)
 	SPI_connect();
 
 	/*
-	 * Phase A: the set is answered by the slices of the branches when
-	 * the machinery takes it, and by the coordinator when it does not;
-	 * either way the rows of the set are here
-	 */
-	if (SPI_execute(setq, false, 0) != SPI_OK_SELECT ||
-		SPI_processed == 0 || SPI_processed > 10000000)
-	{
-		gp_bcast_distinct_ok = distinct_saved;
-		gp_bcast_busy = saved;
-		SPI_finish();
-		pfree(setq);
-		return false;
-	}
-	coltype = TupleDescAttr(SPI_tuptable->tupdesc, 0)->atttypid;
-	coltypmod = TupleDescAttr(SPI_tuptable->tupdesc, 0)->atttypmod;
-
-	/*
-	 * The rows leave the result with the next SPI_execute: the typed
-	 * values of the rows are written out once, and the empty table of
-	 * the set and its filling read them.  The name and the strings of
-	 * the rewrite outlive the SPI connection, so the name is named in
-	 * the memory context of the session
+	 * The table of the replica lives in the schema the path of the
+	 * session names first, and a session that names the schema of the
+	 * catalog first grants no creation: the machinery of the query
+	 * leaves such a query to the planner of the server
 	 */
 	{
-		MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+		bool		errored = false;
+		bool		ok = true;
 
-		name = psprintf("gp_any_%d", MyProcPid);
-		MemoryContextSwitchTo(oldcontext);
-	}
-	initStringInfo(&vals);
-	for (r = 0; r < (int) SPI_processed; r++)
-	{
-		appendStringInfoString(&vals, r > 0 ? ", (" : "(");
-		for (c = 1; c <= (int) SPI_tuptable->tupdesc->natts; c++)
+		PG_TRY();
 		{
-			char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
-									 SPI_tuptable->tupdesc, c);
-			char	   *typ = format_type_be(
-				TupleDescAttr(SPI_tuptable->tupdesc, c - 1)->atttypid);
+			/*
+			 * Phase A: the set is answered by the slices of the branches
+			 * when the machinery takes it, and by the coordinator when it
+			 * does not; either way the rows of the set are here
+			 */
+			if (SPI_execute(setq, false, 0) != SPI_OK_SELECT ||
+				SPI_processed == 0 || SPI_processed > 10000000)
+				ok = false;
+			if (ok)
+			{
+				coltype = TupleDescAttr(SPI_tuptable->tupdesc, 0)->atttypid;
+				coltypmod = TupleDescAttr(SPI_tuptable->tupdesc, 0)->atttypmod;
+			}
 
-			appendStringInfoString(&vals, c > 1 ? ", " : "");
-			if (v == NULL)
-				appendStringInfo(&vals, "NULL::%s", typ);
-			else
-				appendStringInfo(&vals, "'%s'::%s", v, typ);
+			/*
+			 * The rows leave the result with the next SPI_execute: the
+			 * typed values of the rows are written out once, and the
+			 * empty table of the set and its filling read them.  The
+			 * name and the strings of the rewrite outlive the SPI
+			 * connection, so the name is named in the memory context of
+			 * the session
+			 */
+			if (ok)
+			{
+				static int	gp_bcast_any_serial;
+				MemoryContext oldcontext;
+
+				oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+				name = psprintf("gp_any_%d_%d", MyProcPid,
+								++gp_bcast_any_serial);
+				MemoryContextSwitchTo(oldcontext);
+			}
+			if (ok)
+			{
+				initStringInfo(&vals);
+				for (r = 0; r < (int) SPI_processed; r++)
+				{
+					appendStringInfoString(&vals, r > 0 ? ", (" : "(");
+					for (c = 1; c <= (int) SPI_tuptable->tupdesc->natts; c++)
+					{
+						char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
+													 SPI_tuptable->tupdesc, c);
+						char	   *typ = format_type_with_typemod(
+							TupleDescAttr(SPI_tuptable->tupdesc,
+										  c - 1)->atttypid,
+							TupleDescAttr(SPI_tuptable->tupdesc,
+										  c - 1)->atttypmod);
+
+						appendStringInfoString(&vals, c > 1 ? ", " : "");
+						if (v == NULL)
+							appendStringInfo(&vals, "NULL::%s", typ);
+						else
+							appendStringInfo(&vals, "'%s'::%s", v, typ);
+					}
+					appendStringInfoString(&vals, ")");
+				}
+
+				initStringInfo(&ins);
+				appendStringInfo(&ins,
+								 "CREATE TABLE %s AS SELECT * FROM (VALUES ",
+								 name);
+				appendStringInfoString(&ins, vals.data);
+				appendStringInfoString(&ins, ") q WHERE false");
+				if (SPI_execute(ins.data, false, 0) != SPI_OK_UTILITY)
+					ok = false;
+				sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
+				if (ok && SPI_execute(sql, false, 0) != SPI_OK_SELECT)
+					ok = false;
+				if (ok)
+				{
+					initStringInfo(&ins);
+					appendStringInfo(&ins,
+									 "INSERT INTO %s SELECT * FROM (VALUES ",
+									 name);
+					appendStringInfoString(&ins, vals.data);
+					appendStringInfoString(&ins, ") q");
+					if (SPI_execute(ins.data, false, 0) != SPI_OK_INSERT)
+						ok = false;
+				}
+			}
 		}
-		appendStringInfoString(&vals, ")");
+		PG_CATCH();
+		{
+			errored = true;
+			FlushErrorState();
+		}
+		PG_END_TRY();
+		if (errored || !ok)
+		{
+			gp_bcast_distinct_ok = distinct_saved;
+			gp_bcast_busy = saved;
+			SPI_finish();
+			pfree(setq);
+			return false;
+		}
 	}
-
-	initStringInfo(&ins);
-	appendStringInfo(&ins,
-					 "CREATE TABLE %s AS SELECT * FROM (VALUES ", name);
-	appendStringInfoString(&ins, vals.data);
-	appendStringInfoString(&ins, ") q WHERE false");
-	SPI_execute(ins.data, false, 0);
-	sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
-	SPI_execute(sql, false, 0);
-	initStringInfo(&ins);
-	appendStringInfo(&ins,
-					 "INSERT INTO %s SELECT * FROM (VALUES ", name);
-	appendStringInfoString(&ins, vals.data);
-	appendStringInfoString(&ins, ") q");
-	SPI_execute(ins.data, false, 0);
-	pfree(ins.data);
 
 	SPI_finish();
 
@@ -12746,6 +12905,14 @@ gp_bcast_any(Query *parse)
 	if (!IsUnderPostmaster || gp_bcast_busy || parse == NULL ||
 		parse->commandType != CMD_SELECT || !parse->hasSubLinks)
 		return;
+
+	/*
+	 * The functions of the extension live in one database: a database
+	 * they do not live in takes no materialization, and the tests of
+	 * PostgreSQL keep their answers
+	 */
+	if (get_extension_oid("gp", true) == InvalidOid)
+		return;
 	query_tree_walker(parse, gp_bcast_any_walker, NULL, 0);
 }
 
@@ -12781,14 +12948,66 @@ gp_slice_exists_any_args(List *args)
 	return mutated;
 }
 
+/* The sublinks of one level of the conditions of the query */
+static bool
+gp_slice_exists_sublink_walker(Node *node, List **subs)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		*subs = lappend(*subs, node);
+		return false;
+	}
+	if (IsA(node, Query))
+		return false;
+	return expression_tree_walker(node, gp_slice_exists_sublink_walker, subs);
+}
+
 void
 gp_slice_exists_any(Query *parse)
 {
 	ListCell   *lc;
+	List	   *subs = NIL;
 	bool		mutated = false;
 
 	if (parse->jointree == NULL)
 		return;
+	/*
+	 * The functions of the extension live in one database: a database
+	 * they do not live in keeps the conditions of the query the way the
+	 * planner of the server reads them, and the tests of PostgreSQL keep
+	 * their answers
+	 */
+	if (get_extension_oid("gp", true) == InvalidOid)
+		return;
+	/*
+	 * An outer join of the level keeps the query with the coordinator,
+	 * the way the machinery of the outer joins reads it: the groups of
+	 * the exists machine leave such a level to that machinery
+	 */
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_JOIN && rte->jointype != JOIN_INNER)
+			return;
+	}
+	/*
+	 * The sublinks of the EXPR and the MULTIEXPR kinds keep parameters the
+	 * machine of the ANY kind does not number: one of them beside the
+	 * groups of the exists machine breaks the reading of the conditions,
+	 * so a level with one of them plans the way the planner of the server
+	 * reads it, untouched
+	 */
+	gp_slice_exists_sublink_walker(parse->jointree->quals, &subs);
+	foreach(lc, subs)
+	{
+		SubLink    *sub = lfirst(lc);
+
+		if (sub->subLinkType != EXISTS_SUBLINK)
+			return;
+	}
 	foreach(lc, parse->rtable)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
