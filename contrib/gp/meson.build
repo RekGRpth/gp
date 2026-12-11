@@ -140,6 +140,7 @@ tests += {
       't/079_probe_columns.pl',
       't/080_semijoin_slices.pl',
       't/081_repack_dispatch.pl',
+      't/082_tpcds_plans.pl',
     ],
   },
 }
