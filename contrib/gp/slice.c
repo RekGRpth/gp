@@ -5280,6 +5280,15 @@ gp_slice_cte_broadcast(Query *parse)
 		int			r;
 		ListCell   *lcq;
 
+		/*
+		 * The body of one arm alone is read whole by this session: a
+		 * body of a set operation rides the machinery of the unions and
+		 * the intersections, and the read of this machine would cost
+		 * the coordinator the whole body for nothing
+		 */
+		if (armqs == NIL && body->setOperations != NULL)
+			goto bail;
+
 		gp_bcast_busy = false;
 		gp_bcast_distinct_ok = true;
 		SPI_connect();
@@ -11926,7 +11935,7 @@ gp_slice_join_query(Query *parse)
 		parse->groupingSets != NIL || parse->rowMarks != NIL ||
 		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok &&
 		 !gp_bcast_distinct_ok))
-return NULL;
+		return NULL;
 	if (!IsA(parse->jointree, FromExpr) || parse->jointree->fromlist == NIL)
 		return NULL;
 
@@ -11984,15 +11993,20 @@ return NULL;
 	{
 		GpJoinTable *stay;
 		List	   *moves;
+		bool		bc;
+		bool		rd;
+		bool		bl;
 
 		if (gp_dispatch_in_xact())
 			return NULL;
+		bc = gp_slice_join_broadcast_component(parse, tables, conds,
+											   &stay, &moves);
+		rd = !bc &&
+			gp_slice_join_redistributable(parse, tables, conds,
+										  &stay, &moves);
+		bl = !bc && !rd && gp_slice_join_broadcastable(tables);
 		if (list_length(tables) > 2 &&
-			!gp_slice_join_broadcast_component(parse, tables, conds,
-											   &stay, &moves) &&
-			!gp_slice_join_redistributable(parse, tables, conds,
-										   &stay, &moves) &&
-			!gp_slice_join_broadcastable(tables) &&
+			!bc && !rd && !bl &&
 			(!nested ||
 			 !gp_slice_join_probe_motion(parse, tables, conds, true)))
 			return NULL;
