@@ -1044,6 +1044,13 @@ FROM PUBLIC;
 -- A dropped table loses its policy, lest a new table get its OID and the
 -- policy with it.  Defined as SECURITY DEFINER: a user that drops a table
 -- of its own has no business with the policy tables of the extension.
+CREATE FUNCTION gp.bcast_cleanup() RETURNS int
+	AS 'MODULE_PATHNAME', 'gp_bcast_cleanup'
+	LANGUAGE C VOLATILE;
+
+COMMENT ON FUNCTION gp.bcast_cleanup() IS
+	'take the replica tables of the sessions that left';
+
 CREATE FUNCTION gp.drop_distribution_policy()
 RETURNS event_trigger
 LANGUAGE plpgsql
