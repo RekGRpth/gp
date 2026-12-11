@@ -29,6 +29,7 @@
 #include "postgres.h"
 
 #include <math.h>
+#include <sys/time.h>
 
 #include "commands/explain_format.h"
 #include "commands/extension.h"
@@ -5053,6 +5054,111 @@ gp_bcast_query_rewrite(Query *query, const char *ctename, Oid relid,
  * table, and the sublinks become the conditions of the join against it,
  * so every arm answers on the segment it reads
  */
+/*
+ * The tables of the replicas of past sessions live on: a session drops
+ * the table of its own previous statement alone, and a session that
+ * never plans again leaves its table behind.  The cleanup reads the
+ * names of the replicas and the backends that live, and takes the
+ * tables of the backends that left.  A role that does not read every
+ * row of pg_stat_activity keeps the tables of the others, for their
+ * death would be invisible to it.  The count of the tables taken comes
+ * back
+ */
+static int	gp_bcast_cleanup_work(void);
+
+PG_FUNCTION_INFO_V1(gp_bcast_cleanup);
+
+Datum
+gp_bcast_cleanup(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT32(gp_bcast_cleanup_work());
+}
+
+static int
+gp_bcast_cleanup_work(void)
+{
+	List	   *pids = NIL;
+	char	   *sql;
+	ListCell   *lc;
+	int			taken = 0;
+	int			r;
+
+	if (!superuser())
+		return 0;
+	SPI_connect();
+	sql = "SELECT pid FROM pg_catalog.pg_stat_activity";
+	if (SPI_execute(sql, true, 0) == SPI_OK_SELECT)
+	{
+		for (r = 0; r < (int) SPI_processed; r++)
+		{
+			char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
+										 SPI_tuptable->tupdesc, 1);
+			char	   *end;
+
+			if (v != NULL)
+				pids = lappend_int(pids, (int) strtol(v, &end, 10));
+		}
+	}
+	sql = "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c "
+		  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+		  "WHERE c.relkind = 'r' AND c.relname ~ '^gp_(any|bcast)_[0-9]+'";
+	if (SPI_execute(sql, true, 0) == SPI_OK_SELECT)
+	{
+		int			n = (int) SPI_processed;
+		List	   *names = NIL;
+
+		/*
+		 * The names ride into a list of their own before the drops run,
+		 * for the result of the read does not survive the next query
+		 * of SPI
+		 */
+		for (r = 0; r < n; r++)
+		{
+			char	   *nsp = SPI_getvalue(SPI_tuptable->vals[r],
+										   SPI_tuptable->tupdesc, 1);
+			char	   *rel = SPI_getvalue(SPI_tuptable->vals[r],
+										   SPI_tuptable->tupdesc, 2);
+
+			if (nsp == NULL || rel == NULL)
+				continue;
+			names = lappend(names,
+							psprintf("%s.%s",
+									 quote_identifier(nsp),
+									 quote_identifier(rel)));
+		}
+		foreach(lc, names)
+		{
+			const char *p;
+			char	   *end;
+			long		pid;
+			bool		live = false;
+			int			k;
+
+			p = lfirst(lc);
+			while (*p == '_' || *p == '.' ||
+				   (*p >= 'a' && *p <= 'z'))
+				p++;
+			pid = strtol(p, &end, 10);
+			if (end == p || pid <= 0)
+				continue;
+			for (k = 0; k < list_length(pids); k++)
+				if (list_nth_int(pids, k) == (int) pid)
+				{
+					live = true;
+					break;
+				}
+			if (live)
+				continue;
+			sql = psprintf("DROP TABLE IF EXISTS %s",
+						   (char *) lfirst(lc));
+			SPI_execute(sql, false, 0);
+			taken++;
+		}
+	}
+	SPI_finish();
+	return taken;
+}
+
 void
 gp_slice_cte_broadcast(Query *parse)
 {
@@ -5185,8 +5291,26 @@ gp_slice_cte_broadcast(Query *parse)
 			Query	   *q = (Query *) lfirst(lcq);
 
 			sql = pg_get_querydef(gp_slice_time_copy(q), false);
-			if (SPI_execute(sql, true, 0) != SPI_OK_SELECT)
-				goto bail;
+			{
+				/*
+				 * The rows of the arm ride into the memory of this
+				 * session, and a body of millions of them costs more
+				 * than the join it spares: a body that answers more
+				 * rows than the machines keep turns the machinery away
+				 */
+				struct timeval t0, t1;
+
+				gettimeofday(&t0, NULL);
+				if (SPI_execute(sql, true, 0) != SPI_OK_SELECT)
+					goto bail;
+				gettimeofday(&t1, NULL);
+				elog(LOG, "GP9PP arm rows=%d ms=%lld",
+					 (int) SPI_processed,
+					 (long long) (t1.tv_sec - t0.tv_sec) * 1000 +
+					 (long long) (t1.tv_usec - t0.tv_usec) / 1000);
+				if ((int) SPI_processed > 1000000)
+					goto bail;
+			}
 			for (r = 0; r < (int) SPI_processed; r++)
 			{
 				StringInfoData row;
@@ -5229,6 +5353,11 @@ gp_slice_cte_broadcast(Query *parse)
 					continue;
 				}
 				seen = lappend(seen, rowstr);
+				if (list_length(seen) > 10000)
+				{
+					pfree(rowstr);
+					goto bail;
+				}
 				if (any)
 					appendStringInfoString(&ins, ", ");
 				any = true;
@@ -11542,7 +11671,14 @@ gp_slice_unnest_one(Query *parse, Node *conj, Node **replacement)
 		return false;
 	probe_rte = rt_fetch(((RangeTblRef *) linitial(q->jointree->fromlist))->rtindex,
 						 q->rtable);
-	if (probe_rte->rtekind != RTE_RELATION || probe_rte->tablesample != NULL)
+	/*
+	 * The source of the rows of the aggregate is a table or a CTE of
+	 * the query: the rows of a CTE the machinery of the CTEs answers
+	 * like the rows of a table
+	 */
+	if ((probe_rte->rtekind != RTE_RELATION &&
+		 probe_rte->rtekind != RTE_CTE) ||
+		probe_rte->tablesample != NULL)
 		return false;
 	probe_rti = ((RangeTblRef *) linitial(q->jointree->fromlist))->rtindex;
 	tle = linitial_node(TargetEntry, q->targetList);
