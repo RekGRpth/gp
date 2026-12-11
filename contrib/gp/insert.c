@@ -1026,6 +1026,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		gp_slice_cte_broadcast(parse);
 		gp_slice_unnest(parse);
 		gp_slice_exists_any(parse);
+		gp_bcast_any(parse);
 		gp_slice_scalarize(parse);
 	}
 

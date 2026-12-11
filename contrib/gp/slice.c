@@ -5185,7 +5185,6 @@ gp_slice_cte_broadcast(Query *parse)
 			Query	   *q = (Query *) lfirst(lcq);
 
 			sql = pg_get_querydef(gp_slice_time_copy(q), false);
-			gp_bcast_distinct_ok = true;
 			if (SPI_execute(sql, true, 0) != SPI_OK_SELECT)
 				goto bail;
 			for (r = 0; r < (int) SPI_processed; r++)
@@ -5234,8 +5233,8 @@ gp_slice_cte_broadcast(Query *parse)
 				appendStringInfoString(&ins, rowstr);
 			}
 		}
-		gp_bcast_distinct_ok = distinct_saved;
 		appendStringInfoString(&ins, ") q");
+		gp_bcast_distinct_ok = distinct_saved;
 		gp_bcast_busy = true;
 	}
 
@@ -11195,7 +11194,9 @@ gp_slice_join_whole_ok(Query *parse, List *tables, List *conds)
 		if (!parse->hasAggs || parse->groupClause == NIL ||
 			!gp_slice_join_motion_affordable(parse, tables, conds) ||
 			gp_slice_join_derived_full(parse))
+		{
 			return false;
+		}
 	}
 	if (!gp_slice_join_colocated(parse, tables, conds) &&
 		list_length(tables) > 2 &&
@@ -11204,7 +11205,9 @@ gp_slice_join_whole_ok(Query *parse, List *tables, List *conds)
 		!gp_slice_join_redistributable(parse, tables, conds,
 									   &stay, &moves) &&
 		!gp_slice_join_broadcastable(tables))
+	{
 		return false;
+	}
 	return true;
 }
 
@@ -12449,9 +12452,12 @@ gp_slice_exists_any_conj(Node *conj, Node **replacement)
 			subs = lappend(subs, linitial(notexpr->args));
 		}
 	}
+	else if (IsA(conj, SubLink) &&
+			 ((SubLink *) conj)->subLinkType == EXISTS_SUBLINK)
+	{
+		subs = lappend(subs, conj);
+	}
 	else
-		return false;
-	if (list_length(subs) < 2)
 		return false;
 
 	foreach(lc, subs)
@@ -12579,11 +12585,207 @@ gp_slice_exists_any_conj(Node *conj, Node **replacement)
  * planner of the query reads them hashed once instead of a subplan a row.
  * The subqueries of the query turn their own sublinks the same way
  */
+/*
+ * The broadcast of the sets behind the ANY sublinks of the EXISTS
+ * groups: the group of the exists machine is answered as the column of
+ * a union of the branch joins, which the coordinator computes whole.
+ * The union is answered by the slices of the branches now, and the
+ * subselect reads the replicated set of the answer
+ */
+void		gp_bcast_any(Query *parse);
+
+static bool
+gp_bcast_any_walker(Node *node, void *context)
+{
+	SubLink    *sub;
+	Query	   *subselect;
+	char	   *setq;
+	char	   *name;
+	char	   *sql;
+	bool		saved;
+	bool		distinct_saved;
+	int16		coltypmod = -1;
+	Oid			coltype = InvalidOid;
+	StringInfoData ins;
+	StringInfoData vals;
+	int			r;
+	int			c;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, gp_bcast_any_walker,
+								 context, 0);
+	if (!IsA(node, SubLink) || ((SubLink *) node)->subLinkType != ANY_SUBLINK)
+	{
+		return expression_tree_walker(node, gp_bcast_any_walker, context);
+	}
+	sub = (SubLink *) node;
+	if (!IsA(sub->subselect, Query))
+		return false;
+	subselect = (Query *) sub->subselect;
+	if (subselect->setOperations == NULL || subselect->hasAggs ||
+		subselect->hasSubLinks || subselect->limitCount != NULL)
+		return false;
+	setq = pg_get_querydef(gp_slice_time_copy(subselect), false);
+
+	saved = gp_bcast_busy;
+	distinct_saved = gp_bcast_distinct_ok;
+	gp_bcast_busy = false;
+	gp_bcast_distinct_ok = true;
+	SPI_connect();
+
+	/*
+	 * Phase A: the set is answered by the slices of the branches when
+	 * the machinery takes it, and by the coordinator when it does not;
+	 * either way the rows of the set are here
+	 */
+	if (SPI_execute(setq, false, 0) != SPI_OK_SELECT ||
+		SPI_processed == 0 || SPI_processed > 10000000)
+	{
+		gp_bcast_distinct_ok = distinct_saved;
+		gp_bcast_busy = saved;
+		SPI_finish();
+		pfree(setq);
+		return false;
+	}
+	coltype = TupleDescAttr(SPI_tuptable->tupdesc, 0)->atttypid;
+	coltypmod = TupleDescAttr(SPI_tuptable->tupdesc, 0)->atttypmod;
+
+	/*
+	 * The rows leave the result with the next SPI_execute: the typed
+	 * values of the rows are written out once, and the empty table of
+	 * the set and its filling read them.  The name and the strings of
+	 * the rewrite outlive the SPI connection, so the name is named in
+	 * the memory context of the session
+	 */
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+
+		name = psprintf("gp_any_%d", MyProcPid);
+		MemoryContextSwitchTo(oldcontext);
+	}
+	initStringInfo(&vals);
+	for (r = 0; r < (int) SPI_processed; r++)
+	{
+		appendStringInfoString(&vals, r > 0 ? ", (" : "(");
+		for (c = 1; c <= (int) SPI_tuptable->tupdesc->natts; c++)
+		{
+			char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
+									 SPI_tuptable->tupdesc, c);
+			char	   *typ = format_type_be(
+				TupleDescAttr(SPI_tuptable->tupdesc, c - 1)->atttypid);
+
+			appendStringInfoString(&vals, c > 1 ? ", " : "");
+			if (v == NULL)
+				appendStringInfo(&vals, "NULL::%s", typ);
+			else
+				appendStringInfo(&vals, "'%s'::%s", v, typ);
+		}
+		appendStringInfoString(&vals, ")");
+	}
+
+	initStringInfo(&ins);
+	appendStringInfo(&ins,
+					 "CREATE TABLE %s AS SELECT * FROM (VALUES ", name);
+	appendStringInfoString(&ins, vals.data);
+	appendStringInfoString(&ins, ") q WHERE false");
+	SPI_execute(ins.data, false, 0);
+	sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
+	SPI_execute(sql, false, 0);
+	initStringInfo(&ins);
+	appendStringInfo(&ins,
+					 "INSERT INTO %s SELECT * FROM (VALUES ", name);
+	appendStringInfoString(&ins, vals.data);
+	appendStringInfoString(&ins, ") q");
+	SPI_execute(ins.data, false, 0);
+	pfree(ins.data);
+
+	SPI_finish();
+
+	/*
+	 * The rewrite reads the replicated set: the nodes of the rewrite
+	 * live in the memory context of the planner, for the context of the
+	 * SPI connection died with its finish
+	 */
+	subselect->setOperations = NULL;
+	subselect->jointree = makeFromExpr(NIL, NULL);
+	{
+		RangeTblEntry *rte = makeNode(RangeTblEntry);
+		RangeTblRef *ref = makeNode(RangeTblRef);
+
+		rte->rtekind = RTE_RELATION;
+		rte->relid = DatumGetObjectId(DirectFunctionCall1(regclassin,
+										CStringGetDatum(name)));
+		rte->relkind = RELKIND_RELATION;
+		rte->rellockmode = AccessShareLock;
+		rte->eref = makeAlias(name, NIL);
+		rte->inh = false;
+		rte->inFromCl = true;
+		subselect->rtable = list_make1(rte);
+		addRTEPermissionInfo(&subselect->rteperminfos, rte)->requiredPerms =
+			ACL_SELECT;
+		ref->rtindex = 1;
+		subselect->jointree->fromlist = list_make1((Node *) ref);
+	}
+	subselect->targetList = list_make1(makeTargetEntry(
+		(Expr *) makeVar(1, 1, coltype, coltypmod, InvalidOid, 0),
+		1, "gp_col", false));
+	pfree(setq);
+	pfree(name);
+	return false;
+}
+
+/*
+ * The broadcast of the sets behind the ANY sublinks of the EXISTS
+ * groups of the query
+ */
+void
+gp_bcast_any(Query *parse)
+{
+	if (!IsUnderPostmaster || gp_bcast_busy || parse == NULL ||
+		parse->commandType != CMD_SELECT || !parse->hasSubLinks)
+		return;
+	query_tree_walker(parse, gp_bcast_any_walker, NULL, 0);
+}
+
+/*
+ * The walk of one level of the AND of the conditions: the conjuncts
+ * that the exists machine takes are replaced in place, and the nested
+ * ANDs of the level are walked too, for the parser leaves the
+ * conjunctions of the WHERE left-deep and the conjuncts of the
+ * broadcast live at every depth
+ */
+static bool
+gp_slice_exists_any_args(List *args)
+{
+	bool		mutated = false;
+	ListCell   *lc;
+
+	foreach(lc, args)
+	{
+		Node	   *conj = lfirst(lc);
+		Node	   *replacement = NULL;
+
+		if (IsA(conj, BoolExpr) && ((BoolExpr *) conj)->boolop == AND_EXPR)
+		{
+			if (gp_slice_exists_any_args(((BoolExpr *) conj)->args))
+				mutated = true;
+			continue;
+		}
+		if (!gp_slice_exists_any_conj(conj, &replacement))
+			continue;
+		lfirst(lc) = replacement;
+		mutated = true;
+	}
+	return mutated;
+}
+
 void
 gp_slice_exists_any(Query *parse)
 {
-	List	   *snapshot;
 	ListCell   *lc;
+	bool		mutated = false;
 
 	if (parse->jointree == NULL)
 		return;
@@ -12598,34 +12800,20 @@ gp_slice_exists_any(Query *parse)
 		return;
 	if (IsA(parse->jointree->quals, BoolExpr) &&
 		((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
-		snapshot = list_copy(((BoolExpr *) parse->jointree->quals)->args);
+		mutated = gp_slice_exists_any_args(
+			((BoolExpr *) parse->jointree->quals)->args);
 	else
-		snapshot = list_make1(parse->jointree->quals);
-	foreach(lc, snapshot)
 	{
-		Node	   *old = lfirst(lc);
 		Node	   *replacement = NULL;
 
-		if (!gp_slice_exists_any_conj(old, &replacement))
-			continue;
-		if (parse->jointree->quals == old)
-			parse->jointree->quals = replacement;
-		else if (IsA(parse->jointree->quals, BoolExpr) &&
-				 ((BoolExpr *) parse->jointree->quals)->boolop == AND_EXPR)
+		if (gp_slice_exists_any_conj(parse->jointree->quals, &replacement))
 		{
-			ListCell   *lr;
-
-			foreach(lr, ((BoolExpr *) parse->jointree->quals)->args)
-			{
-				if (lfirst(lr) == old)
-				{
-					lfirst(lr) = replacement;
-					break;
-				}
-			}
+			parse->jointree->quals = replacement;
+			mutated = true;
 		}
-		parse->hasSubLinks = true;
 	}
+	if (mutated)
+		parse->hasSubLinks = true;
 }
 
 /*
