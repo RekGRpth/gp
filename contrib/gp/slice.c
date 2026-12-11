@@ -3084,6 +3084,24 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 	return replaced;
 }
 
+/* Whether the plan's target list holds an aggregate function */
+static bool
+gp_slice_plan_has_aggref(Plan *plan)
+{
+	ListCell   *lc;
+
+	if (plan == NULL)
+		return false;
+	foreach(lc, plan->targetlist)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (IsA(tle->expr, Aggref))
+			return true;
+	}
+	return false;
+}
+
 /*
  * The lift of the gate of the DISTINCT: an arm of a set operation
  * carries the DISTINCT of its own target list, and answers the distinct
@@ -3093,6 +3111,14 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
  * the rows two segments answer alike
  */
 static bool gp_slice_arm_distinct_ok = false;
+
+/*
+ * The lift of the gate of the DISTINCT for the body of a broadcast: the
+ * segments answer the rows of the join with the duplicates of their
+ * shares, and the dedup above the slice gathers the distinct rows
+ * whole
+ */
+static bool gp_bcast_distinct_ok = false;
 
 /*
  * The plan of one arm whose sublinks live in its HAVING: the machinery
@@ -4868,6 +4894,9 @@ gp_slice_cte_broadcast(Query *parse)
 	Query	   *body = NULL;
 	GpBcastFold fold = {0};
 	bool		has_fold = false;
+	StringInfoData ins;
+	int			r;
+	int			c;
 
 	if (gp_bcast_busy)
 		return;
@@ -4960,26 +4989,68 @@ gp_slice_cte_broadcast(Query *parse)
 	gp_bcast_busy = true;
 	name = psprintf("gp_bcast_%d_%d", MyProcPid,
 					list_length(parse->cteList));
-	SPI_connect();
+	/*
+	 * Phase A: the segments compute the rows of the set.  The machinery
+	 * of the slices answers the body of the broadcast: every segment
+	 * joins its own share of the tables (the moves see the tables of
+	 * the query, committed), the duplicates of the shares gather here,
+	 * and the dedup of the DISTINCT keeps the set whole
+	 */
+	name = psprintf("gp_bcast_%d_%d", MyProcPid,
+					list_length(parse->cteList));
+	{
+		bool		distinct_saved = gp_bcast_distinct_ok;
+
+		gp_bcast_busy = false;
+		gp_bcast_distinct_ok = true;
+		SPI_connect();
+		sql = pg_get_querydef(gp_slice_time_copy(body), false);
+		gp_bcast_distinct_ok = distinct_saved;
+		if (SPI_execute(sql, true, 0) != SPI_OK_SELECT || SPI_processed == 0)
+			goto bail;
+		/*
+		 * The rows leave the result now: the next SPI_execute frees the
+		 * result, and the insert of the values is built from the strings
+		 * of the rows while they live
+		 */
+		initStringInfo(&ins);
+		appendStringInfo(&ins, "INSERT INTO %s SELECT * FROM (VALUES ",
+						 quote_identifier(name));
+		for (r = 0; r < (int) SPI_processed; r++)
+		{
+			appendStringInfoString(&ins, r > 0 ? ", (" : "(");
+			for (c = 1; c <= (int) SPI_tuptable->tupdesc->natts; c++)
+			{
+				char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
+										 SPI_tuptable->tupdesc, c);
+				char	   *typ = format_type_be(
+					TupleDescAttr(SPI_tuptable->tupdesc, c - 1)->atttypid);
+
+				appendStringInfoString(&ins, c > 1 ? ", " : "");
+				if (v == NULL)
+					appendStringInfo(&ins, "NULL::%s", typ);
+				else
+					appendStringInfo(&ins, "'%s'::%s", v, typ);
+			}
+			appendStringInfoString(&ins, ")");
+		}
+		appendStringInfoString(&ins, ") q");
+		/*
+		 * The rows leave the result now: the next SPI_execute frees the
+		 * result, and the insert of the values is built from the strings
+		 * of the rows while they live
+		 */
+	}
+
+	gp_bcast_busy = true;
 
 	/*
-	 * The empty table takes the policy of the replication first, and the
-	 * insert fills it then: the rows of the answer reach the segments by
-	 * the insert of the replication.  The body rides the parentheses of a
-	 * subquery, for the WHERE of the emptiness would land behind the last
-	 * arm of a set operation alone
+	 * Phase B: the empty table takes the policy of the replication
+	 * first, and the rows of the answer reach the segments by the insert
+	 * of the replication.  The body rode the parentheses of a subquery
+	 * in the emptiness, for the WHERE would land behind the last arm of
+	 * a set operation alone
 	 */
-	{
-		Query	   *tc = gp_slice_time_copy(body);
-		char	   *d = nodeToString(tc->jointree->fromlist);
-		FILE	   *f = fopen("/tmp/gp6pp_tc_fromlist.txt", "a");
-
-		if (f != NULL)
-		{
-			fprintf(f, "tc fromlist: %s\n", d);
-			fclose(f);
-		}
-	}
 	sql = psprintf("CREATE TABLE %s AS SELECT * FROM (%s) q WHERE false",
 				   name, pg_get_querydef(gp_slice_time_copy(body), false));
 	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
@@ -4987,10 +5058,12 @@ gp_slice_cte_broadcast(Query *parse)
 	sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
 	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
 		goto bail;
-	sql = psprintf("INSERT INTO %s %s", name,
-				   pg_get_querydef(gp_slice_time_copy(body), false));
-	if (SPI_execute(sql, false, 0) != SPI_OK_INSERT)
+	if (SPI_execute(ins.data, false, 0) != SPI_OK_INSERT)
+	{
+		pfree(ins.data);
 		goto bail;
+	}
+	pfree(ins.data);
 	sql = psprintf("SELECT count(*) FROM %s", quote_identifier(name));
 	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT ||
 		SPI_processed != 1)
@@ -5014,6 +5087,7 @@ gp_slice_cte_broadcast(Query *parse)
 	}
 	SPI_finish();
 	gp_bcast_busy = false;
+
 
 	/*
 	 * The name outlives the statement: the memory context of the query
@@ -11490,7 +11564,8 @@ gp_slice_join_query(Query *parse)
 	if (parse->hasWindowFuncs ||
 		parse->setOperations != NULL || parse->cteList != NIL ||
 		parse->groupingSets != NIL || parse->rowMarks != NIL ||
-		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok))
+		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok &&
+		 !gp_bcast_distinct_ok))
 return NULL;
 	if (!IsA(parse->jointree, FromExpr) || parse->jointree->fromlist == NIL)
 		return NULL;
@@ -12549,7 +12624,16 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	ListCell   *lc;
 	CustomScan *cscan;
 
-	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit)))
+	/*
+	 * A dedup node (an aggregate with no aggregate functions, or a
+	 * unique) keeps its place above the slice: the segments answer the
+	 * rows of the join with the duplicates of their shares, and the
+	 * dedup above gathers the distinct rows whole
+	 */
+	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+							IsA(plan, Unique) ||
+							(IsA(plan, Agg) &&
+							 !gp_slice_plan_has_aggref(plan))))
 	{
 		if (IsA(plan, Sort))
 			sort_above = true;
