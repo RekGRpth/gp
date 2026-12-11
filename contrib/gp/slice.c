@@ -4181,6 +4181,429 @@ gp_bcast_cte_read_query(Query *query, const char *ctename)
 }
 
 /*
+ * The remap of the conditions of a reader after a fold: the columns of
+ * the table of the fold name the columns of the set, which took them
+ * past the columns of its own
+ */
+typedef struct GpBcastRemap
+{
+	Index		fromrti;
+	Index		torti;
+	int			shift;
+} GpBcastRemap;
+
+static bool
+gp_bcast_fold_remap_walker(Node *node, GpBcastRemap *map)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varno == map->fromrti && var->varlevelsup == 0 &&
+			var->varattno > 0)
+		{
+			var->varno = map->torti;
+			if (var->varnosyn > 0)
+				var->varnosyn = map->torti;
+			var->varattno += map->shift;
+			if (var->varattnosyn > 0)
+				var->varattnosyn += map->shift;
+		}
+		return false;
+	}
+	return expression_tree_walker(node, gp_bcast_fold_remap_walker, map);
+}
+
+/*
+ * The fold of one join of a reader of the materialization: the reader
+ * joins the set with a table by the key of the distribution of that
+ * table, and the columns of the table the rest of the reader's
+ * conditions name move into the body of the materialization, for a
+ * replicated set joins a sharded table whole only by the key of the
+ * shard, and the columns of another table would miss the rows of the
+ * shards they do not live on (query54 joins its customers with the
+ * addresses keyed by the address, and reads the county and the state
+ * of the address)
+ */
+typedef struct GpBcastFold
+{
+	Oid			relid;			/* the table the fold moves */
+	Index		rte_rti;		/* its entry in the range table of the level */
+	AttrNumber	keyattno;		/* its column of the join, the key of the shard */
+	AttrNumber	cteattno;		/* the column of the set it is joined by */
+	Query	   *level;			/* the level that holds the join */
+	Index		cte_rti;		/* the entry of the CTE in the same level */
+	int			nctecols;		/* the columns of the set before the fold */
+	int			ctecols;		/* the same count, the shift of the remap */
+	Node	   *joinqual;		/* the condition of the join that folds */
+	Node	   *skip;			/* the condition the readers' walk steps over */
+} GpBcastFold;
+
+static bool
+gp_bcast_fold_var_walker(Node *node, GpBcastFold *fold)
+{
+	if (node == NULL)
+		return false;
+	if (fold->skip != NULL && node == fold->skip)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		return var->varno == fold->rte_rti && var->varlevelsup == 0;
+	}
+	return expression_tree_walker(node, gp_bcast_fold_var_walker, fold);
+}
+
+/* Whether an expression names a column of the table of the fold */
+static bool
+gp_bcast_fold_names_table(Node *node, GpBcastFold *fold)
+{
+	return gp_bcast_fold_var_walker(node, fold);
+}
+
+/*
+ * The fold of the reader of the CTE named, at one level: the level
+ * joins the CTE with a table the CTE's own column is joined by the key
+ * of the distribution of, and other conditions of the level name the
+ * columns of that table.  TRUE when such a join is found
+ */
+static bool
+gp_bcast_fold_find_qual(Node *qual, Query *level, Index cte_rti,
+						GpBcastFold *fold)
+{
+	if (qual == NULL)
+		return false;
+	if (IsA(qual, BoolExpr) && ((BoolExpr *) qual)->boolop == AND_EXPR)
+	{
+		ListCell   *lc;
+		bool		found = false;
+
+		/*
+		 * The conditions that name no columns of the table of the fold
+		 * keep the walk going: the fold lives in one leaf of the tree,
+		 * and the rest of the leaves hide it from a walk that stops
+		 */
+		foreach(lc, ((BoolExpr *) qual)->args)
+			found |= gp_bcast_fold_find_qual(lfirst(lc), level, cte_rti,
+											 fold);
+		return found;
+	}
+	if (!IsA(qual, OpExpr) || list_length(((OpExpr *) qual)->args) != 2)
+		return false;
+	{
+		OpExpr	   *op = (OpExpr *) qual;
+		Node	   *a = linitial(op->args);
+		Node	   *b = lsecond(op->args);
+		Var		   *keyvar;
+		Var		   *ctevar;
+		RangeTblEntry *rte;
+		GpPolicy	policy;
+		int			k;
+		ListCell   *lc;
+
+		if (!IsA(a, Var) || !IsA(b, Var))
+			return false;
+		keyvar = (Var *) a;
+		ctevar = (Var *) b;
+		if (ctevar->varno != cte_rti || ctevar->varlevelsup != 0)
+		{
+			keyvar = (Var *) b;
+			ctevar = (Var *) a;
+			if (ctevar->varno != cte_rti || ctevar->varlevelsup != 0)
+				return false;
+		}
+		if (keyvar->varlevelsup != 0 || keyvar->varattno <= 0)
+			return false;
+		rte = rt_fetch(keyvar->varno, level->rtable);
+		if (rte->rtekind != RTE_RELATION)
+			return false;
+		if (!gp_policy_get(rte->relid, &policy) || policy.replicated)
+			return false;
+		for (k = 0; k < policy.nkeys; k++)
+			if (policy.keys[k] == keyvar->varattno)
+				break;
+		if (k >= policy.nkeys)
+			return false;
+
+		/*
+		 * The rest of the conditions of the level must name the columns
+		 * of the table, or the fold moves a table nobody reads
+		 */
+		foreach(lc, ((BoolExpr *) level->jointree->quals)->args)
+		{
+			Node	   *other = lfirst(lc);
+
+			if (other == qual)
+				continue;
+			if (gp_bcast_fold_names_table(other, &(GpBcastFold)
+										 {.rte_rti = keyvar->varno}))
+			{
+				bool		used;
+
+				fold->relid = rte->relid;
+				fold->rte_rti = keyvar->varno;
+				fold->keyattno = keyvar->varattno;
+				fold->cteattno = ctevar->varattno;
+				fold->level = level;
+				fold->cte_rti = cte_rti;
+				fold->joinqual = qual;
+				fold->skip = qual;
+				used = gp_bcast_fold_names_table(level->jointree->quals,
+												 fold);
+				fold->skip = NULL;
+				if (used)
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+gp_bcast_fold_find_level(Query *level, const char *ctename,
+						 GpBcastFold *fold)
+{
+	ListCell   *lc;
+	RangeTblEntry *cter = NULL;
+	Index		cte_rti = 0;
+	List	   *joins = NIL;
+
+	if (!IsA(level->jointree, FromExpr))
+		return false;
+	foreach(lc, level->jointree->fromlist)
+	{
+		RangeTblEntry *rte;
+
+		if (!IsA(lfirst(lc), RangeTblRef))
+			continue;
+		rte = rt_fetch(((RangeTblRef *) lfirst(lc))->rtindex, level->rtable);
+		if (rte->rtekind == RTE_CTE && rte->ctename != NULL &&
+			strcmp(rte->ctename, ctename) == 0)
+		{
+			cter = rte;
+			cte_rti = ((RangeTblRef *) lfirst(lc))->rtindex;
+		}
+		else if (rte->rtekind == RTE_RELATION)
+			joins = lappend(joins, rte);
+	}
+	if (cter != NULL)
+	{
+		char	   *dump = nodeToString(level->jointree->quals);
+		FILE	   *f = fopen("/tmp/gp6pp_quals.txt", "a");
+
+		if (f != NULL)
+		{
+			fprintf(f, "rti=%d cols=%d joins=%d\n", (int) cte_rti,
+					(int) list_length(cter->eref->colnames),
+					(int) list_length(joins));
+			fprintf(f, "%s\n", dump);
+			fclose(f);
+		}
+	}
+	if (cter == NULL || joins == NIL || cter->eref == NULL ||
+		list_length(cter->eref->colnames) <= 0)
+	{
+		list_free(joins);
+		return false;
+	}
+	fold->nctecols = list_length(cter->eref->colnames);
+	fold->ctecols = fold->nctecols;
+	if (!gp_bcast_fold_find_qual(level->jointree->quals, level, cte_rti,
+								 fold))
+	{
+		list_free(joins);
+		return false;
+	}
+	list_free(joins);
+	return true;
+}
+
+/* The fold at any level of the query, its subqueries and its CTEs */
+static bool
+gp_bcast_fold_find(Query *query, const char *ctename, GpBcastFold *fold)
+{
+	ListCell   *lc;
+
+	if (query == NULL)
+		return false;
+	if (gp_bcast_fold_find_level(query, ctename, fold))
+		return true;
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_bcast_fold_find(rte->subquery, ctename, fold))
+			return true;
+	}
+	foreach(lc, query->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (cte->ctequery != NULL && IsA(cte->ctequery, Query) &&
+			gp_bcast_fold_find((Query *) cte->ctequery, ctename, fold))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The body of the materialization takes the table of the fold: its
+ * entry joins the from list by the key of the fold, and every column
+ * of the table joins the columns of the answer
+ */
+static Query *
+gp_bcast_body_extend(Query *body, GpBcastFold *fold)
+{
+	Query	   *extended = copyObject(body);
+	RangeTblEntry *rte;
+	RangeTblRef *ref;
+	TargetEntry *ctetle;
+	Var		   *keyvar;
+	Var		   *colvar;
+	OpExpr	   *join;
+	ListCell   *lc;
+	int			rti;
+
+	rte = makeNode(RangeTblEntry);
+	rte->rtekind = RTE_RELATION;
+	rte->relid = fold->relid;
+	rte->relkind = RELKIND_RELATION;
+	rte->rellockmode = AccessShareLock;
+	rte->inFromCl = true;
+	{
+		Relation	rel = table_open(fold->relid, AccessShareLock);
+
+		rte->eref = makeAlias(pstrdup(NameStr(RelationGetForm(rel)->relname)),
+							  NIL);
+		table_close(rel, NoLock);
+	}
+	extended->rtable = lappend(extended->rtable, rte);
+	rti = list_length(extended->rtable);
+	addRTEPermissionInfo(&extended->rteperminfos, rte)->requiredPerms =
+		ACL_SELECT;
+	ref = makeNode(RangeTblRef);
+	ref->rtindex = rti;
+	extended->jointree->fromlist = lappend(extended->jointree->fromlist, ref);
+	{
+		char	   *d = nodeToString(extended->jointree->fromlist);
+		FILE	   *f = fopen("/tmp/gp6pp_fromlist.txt", "a");
+
+		if (f != NULL)
+		{
+			fprintf(f, "fromlist: %s\n", d);
+			fclose(f);
+		}
+	}
+
+
+	/* the join: the key of the table against the column of the set */
+	ctetle = list_nth(extended->targetList, fold->cteattno - 1);
+	if (!IsA(ctetle->expr, Var))
+		return NULL;
+	keyvar = makeVar(rti, fold->keyattno, INT4OID, -1, InvalidOid, 0);
+	keyvar->vartype = exprType((Node *) ctetle->expr);
+	colvar = (Var *) copyObject(ctetle->expr);
+	join = makeNode(OpExpr);
+	join->opno = LookupOperName(NULL, list_make1(makeString((char *) "=")),
+								keyvar->vartype, keyvar->vartype,
+								true, -1);
+	if (!OidIsValid(join->opno))
+		return NULL;
+	join->opfuncid = get_opcode(join->opno);
+	join->opresulttype = BOOLOID;
+	join->opcollid = InvalidOid;
+	join->inputcollid = InvalidOid;
+	join->location = -1;
+	join->args = list_make2(colvar, keyvar);
+	extended->jointree->quals = make_and_qual(extended->jointree->quals,
+											  (Node *) join);
+
+	/* every column of the table joins the columns of the answer */
+	foreach(lc, extended->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		fold->nctecols = Max(fold->nctecols, tle->resno);
+	}
+	{
+		Relation	rel = table_open(fold->relid, AccessShareLock);
+		TupleDesc	tupdesc = RelationGetDescr(rel);
+		int			k;
+
+		for (k = 0; k < tupdesc->natts; k++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, k);
+
+			if (attr->attisdropped)
+				continue;
+			colvar = makeVar(rti, attr->attnum, attr->atttypid,
+							 attr->atttypmod, attr->attcollation, 0);
+			ctetle = makeTargetEntry((Expr *) colvar,
+									 ++fold->nctecols, NULL, false);
+			extended->targetList = lappend(extended->targetList, ctetle);
+		}
+		table_close(rel, NoLock);
+	}
+	return extended;
+}
+
+/*
+ * The level of the reader gives the table of the fold away: its place
+ * in the from list goes, the condition of the join goes with it, and
+ * the rest of the conditions name the columns of the set, which took
+ * the columns of the table past the columns of its own
+ */
+static void
+gp_bcast_fold_apply(GpBcastFold *fold)
+{
+	Query	   *level = fold->level;
+	List	   *fromlist = NIL;
+	List	   *quals;
+	ListCell   *lc;
+
+	foreach(lc, level->jointree->fromlist)
+	{
+		RangeTblRef *ref = lfirst(lc);
+
+		if (IsA(ref, RangeTblRef) && ref->rtindex == fold->rte_rti)
+			continue;
+		fromlist = lappend(fromlist, ref);
+	}
+	level->jointree->fromlist = fromlist;
+	{
+		List	   *kept = NIL;
+		ListCell   *lc2;
+
+		quals = ((BoolExpr *) level->jointree->quals)->args;
+		foreach(lc, quals)
+		{
+			Node	   *qual = lfirst(lc);
+
+			/*
+			 * The condition of the fold's join goes with the table, and
+			 * the rest of the conditions keep naming the columns of the
+			 * set, which took the columns of the table past its own
+			 */
+			if (qual != fold->joinqual)
+				kept = lappend(kept, qual);
+		}
+		{
+			GpBcastRemap map = {.fromrti = fold->rte_rti,.torti = fold->cte_rti,.shift = fold->ctecols };
+
+			foreach(lc2, kept)
+				gp_bcast_fold_remap_walker(lfirst(lc2), &map);
+		}
+		level->jointree->quals = list_length(kept) > 1 ?
+			(Node *) makeBoolExpr(AND_EXPR, kept, -1) :
+			(Node *) linitial(kept);
+	}
+}
+
+/*
  * The sublink that reads the CTE named, at one level of the query: the
  * walk rebuilds the condition of the level without it, and returns the
  * sublink's own comparison for the join against the materialization
@@ -4443,6 +4866,8 @@ gp_slice_cte_broadcast(Query *parse)
 	ListCell   *lc;
 	CommonTableExpr *the_cte = NULL;
 	Query	   *body = NULL;
+	GpBcastFold fold = {0};
+	bool		has_fold = false;
 
 	if (gp_bcast_busy)
 		return;
@@ -4512,6 +4937,25 @@ gp_slice_cte_broadcast(Query *parse)
 	if (the_cte == NULL)
 		return;
 
+	/*
+	 * The fold of a reader: a table the reader joins the set with by
+	 * the key of its own distribution, whose columns the rest of the
+	 * reader's conditions name.  The columns of such a table would miss
+	 * the shards they do not live on, and the body of the
+	 * materialization takes the table in, the way the set answers whole
+	 * on every segment
+	 */
+	if (gp_bcast_fold_find(parse, the_cte->ctename, &fold))
+	{
+		Query	   *extended = gp_bcast_body_extend(body, &fold);
+
+		if (extended != NULL)
+		{
+			body = extended;
+			has_fold = true;
+		}
+	}
+
 	saved = gp_bcast_busy;
 	gp_bcast_busy = true;
 	name = psprintf("gp_bcast_%d_%d", MyProcPid,
@@ -4525,6 +4969,17 @@ gp_slice_cte_broadcast(Query *parse)
 	 * subquery, for the WHERE of the emptiness would land behind the last
 	 * arm of a set operation alone
 	 */
+	{
+		Query	   *tc = gp_slice_time_copy(body);
+		char	   *d = nodeToString(tc->jointree->fromlist);
+		FILE	   *f = fopen("/tmp/gp6pp_tc_fromlist.txt", "a");
+
+		if (f != NULL)
+		{
+			fprintf(f, "tc fromlist: %s\n", d);
+			fclose(f);
+		}
+	}
 	sql = psprintf("CREATE TABLE %s AS SELECT * FROM (%s) q WHERE false",
 				   name, pg_get_querydef(gp_slice_time_copy(body), false));
 	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
@@ -4581,6 +5036,8 @@ gp_slice_cte_broadcast(Query *parse)
 	 * CTE no query reads plans no scan, and the machinery of the slices
 	 * of the CTEs pairs the list of the CTEs with the scans of the plan
 	 */
+	if (has_fold)
+		gp_bcast_fold_apply(&fold);
 	if (!gp_bcast_cte_read_query(parse, the_cte->ctename))
 	{
 		foreach(lc, parse->cteList)
