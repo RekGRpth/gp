@@ -5353,7 +5353,7 @@ gp_slice_cte_broadcast(Query *parse)
 					continue;
 				}
 				seen = lappend(seen, rowstr);
-				if (list_length(seen) > 10000)
+				if (list_length(seen) > 100000)
 				{
 					pfree(rowstr);
 					goto bail;
