@@ -4243,6 +4243,176 @@ gp_bcast_fold_remap_walker(Node *node, GpBcastRemap *map)
 }
 
 /*
+ * The per-arm queries of a body whose one derived table is a UNION ALL
+ * of the plain selects of single tables: the set of every arm answers
+ * on the segments by the slices of the join of its own (the join of
+ * the arm's table with the tables of the body), and the sets of the
+ * arms gather to the coordinator, whose dedup carries the whole set.
+ * NIL when the body holds no such union or an arm reads more than its
+ * one table
+ */
+typedef struct GpBcastArm
+{
+	Index		derived_rti;	/* the entry of the union in the body */
+	Query	   *arm_select;		/* the select of the arm */
+	List	   *arm_tlist;		/* its target list, the column map */
+} GpBcastArm;
+
+static bool
+gp_bcast_arm_remap_walker(Node *node, GpBcastArm *map)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varno == map->derived_rti && var->varlevelsup == 0 &&
+			var->varattno > 0 &&
+			var->varattno <= list_length(map->arm_tlist))
+		{
+			TargetEntry *tle = list_nth(map->arm_tlist, var->varattno - 1);
+
+			if (IsA(tle->expr, Var))
+			{
+				Var		   *av = (Var *) copyObject(tle->expr);
+
+				av->varno = map->derived_rti;
+				if (av->varnosyn > 0)
+					av->varnosyn = map->derived_rti;
+				*(Var *) var = *av;
+			}
+		}
+		return false;
+	}
+	return expression_tree_walker(node, gp_bcast_arm_remap_walker, map);
+}
+
+/* Whether the select of an arm reads one table and nothing else */
+static bool
+gp_bcast_arm_is_plain(Query *arm)
+{
+	RangeTblEntry *rte;
+
+	if (arm->setOperations != NULL || arm->hasAggs || arm->hasSubLinks ||
+		arm->hasWindowFuncs || arm->groupClause != NIL ||
+		arm->distinctClause != NIL || arm->limitCount != NULL ||
+		!IsA(arm->jointree, FromExpr) ||
+		list_length(arm->jointree->fromlist) != 1 ||
+		!IsA(linitial(arm->jointree->fromlist), RangeTblRef))
+		return false;
+	rte = rt_fetch(linitial_node(RangeTblRef,
+								 arm->jointree->fromlist)->rtindex,
+				   arm->rtable);
+	return rte->rtekind == RTE_RELATION;
+}
+
+/*
+ * The arms of the UNION ALL of the one derived table of the body: the
+ * leaves of the tree of the set operations, each a plain select of one
+ * table.  NIL when a leaf reads more than its one table
+ */
+static List *
+gp_bcast_arm_selects(Query *unionq, List *union_rtable)
+{
+	List	   *arms = NIL;
+
+	if (unionq->setOperations == NULL ||
+		!gp_slice_setop_all_union(unionq->setOperations))
+		return NIL;
+	{
+		SetOperationStmt *setop = (SetOperationStmt *) unionq->setOperations;
+		ListCell   *lc;
+
+		foreach(lc, list_make2(setop->larg, setop->rarg))
+		{
+			Node	   *ref = lfirst(lc);
+			RangeTblEntry *rte;
+
+			if (!IsA(ref, RangeTblRef))
+				return NIL;
+			rte = rt_fetch(((RangeTblRef *) ref)->rtindex, union_rtable);
+			if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+				!gp_bcast_arm_is_plain(rte->subquery))
+				return NIL;
+			arms = lappend(arms, rte->subquery);
+		}
+	}
+	return arms;
+}
+
+/*
+ * The queries of the arms of the body: the body's own query, in which
+ * the entry of the union took the table of the arm, and the conditions
+ * that named the columns of the union name the columns of the arm's
+ * table, by the target list of the arm's select.  NIL when no union of
+ * plain single-table arms is found, or an arm's column is named that
+ * the arm's select does not answer
+ */
+static List *
+gp_bcast_arms_split(Query *body)
+{
+	ListCell   *lc;
+	RangeTblEntry *derived = NULL;
+	Index		derived_rti = 0;
+	int			i = 0;
+	List	   *arm_selects;
+	ListCell   *la;
+	List	   *armqs = NIL;
+
+	if (!IsA(body->jointree, FromExpr))
+		return NIL;
+	foreach(lc, body->jointree->fromlist)
+	{
+		RangeTblEntry *rte;
+
+		i++;
+		if (!IsA(lfirst(lc), RangeTblRef))
+			continue;
+		rte = rt_fetch(((RangeTblRef *) lfirst(lc))->rtindex, body->rtable);
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			rte->subquery->setOperations != NULL &&
+			gp_slice_setop_all_union(rte->subquery->setOperations))
+		{
+			if (derived != NULL)
+				return NIL;
+			derived = rte;
+			derived_rti = i;
+		}
+	}
+	if (derived == NULL)
+		return NIL;
+	arm_selects = gp_bcast_arm_selects(derived->subquery,
+									   derived->subquery->rtable);
+	if (arm_selects == NIL)
+		return NIL;
+
+	/* one query of the body per arm */
+	foreach(la, arm_selects)
+	{
+		Query	   *armq = copyObject(body);
+		Query	   *arm_select = lfirst(la);
+		RangeTblEntry *repl;
+		RangeTblEntry *srce;
+		GpBcastArm	arm;
+
+		/* the entry of the union takes the table of the arm */
+		srce = linitial_node(RangeTblEntry, arm_select->rtable);
+		repl = copyObject(srce);
+		{
+			ListCell   *rc = list_nth_cell(armq->rtable, derived_rti - 1);
+
+			lfirst(rc) = repl;
+		}
+		arm.derived_rti = derived_rti;
+		arm.arm_tlist = arm_select->targetList;
+		gp_bcast_arm_remap_walker((Node *) armq->jointree->quals, &arm);
+		armqs = lappend(armqs, armq);
+	}
+	return armqs;
+}
+
+/*
  * The fold of one join of a reader of the materialization: the reader
  * joins the set with a table by the key of the distribution of that
  * table, and the columns of the table the rest of the reader's
@@ -4894,9 +5064,8 @@ gp_slice_cte_broadcast(Query *parse)
 	Query	   *body = NULL;
 	GpBcastFold fold = {0};
 	bool		has_fold = false;
+	bool		any = false;
 	StringInfoData ins;
-	int			r;
-	int			c;
 
 	if (gp_bcast_busy)
 		return;
@@ -4994,55 +5163,81 @@ gp_slice_cte_broadcast(Query *parse)
 	 * of the slices answers the body of the broadcast: every segment
 	 * joins its own share of the tables (the moves see the tables of
 	 * the query, committed), the duplicates of the shares gather here,
-	 * and the dedup of the DISTINCT keeps the set whole
+	 * and the dedup of the DISTINCT keeps the set whole.  The body with
+	 * a union of plain single-table arms answers by the arms, whose
+	 * joins slice on their own, and the rows of the arms dedup here
 	 */
-	name = psprintf("gp_bcast_%d_%d", MyProcPid,
-					list_length(parse->cteList));
 	{
 		bool		distinct_saved = gp_bcast_distinct_ok;
+		List	   *armqs = gp_bcast_arms_split(body);
+		List	   *seen = NIL;
+		int			r;
+		ListCell   *lcq;
 
 		gp_bcast_busy = false;
 		gp_bcast_distinct_ok = true;
 		SPI_connect();
-		sql = pg_get_querydef(gp_slice_time_copy(body), false);
-		gp_bcast_distinct_ok = distinct_saved;
-		if (SPI_execute(sql, true, 0) != SPI_OK_SELECT || SPI_processed == 0)
-			goto bail;
-		/*
-		 * The rows leave the result now: the next SPI_execute frees the
-		 * result, and the insert of the values is built from the strings
-		 * of the rows while they live
-		 */
 		initStringInfo(&ins);
 		appendStringInfo(&ins, "INSERT INTO %s SELECT * FROM (VALUES ",
 						 quote_identifier(name));
-		for (r = 0; r < (int) SPI_processed; r++)
+		foreach(lcq, armqs != NIL ? armqs : list_make1(body))
 		{
-			appendStringInfoString(&ins, r > 0 ? ", (" : "(");
-			for (c = 1; c <= (int) SPI_tuptable->tupdesc->natts; c++)
+			Query	   *q = (Query *) lfirst(lcq);
+
+			sql = pg_get_querydef(gp_slice_time_copy(q), false);
+			gp_bcast_distinct_ok = true;
+			if (SPI_execute(sql, true, 0) != SPI_OK_SELECT)
+				goto bail;
+			for (r = 0; r < (int) SPI_processed; r++)
 			{
-				char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
+				StringInfoData row;
+				int			c;
+				char		   *rowstr;
+				ListCell   *ls;
+				bool		seen_it = false;
+
+				initStringInfo(&row);
+				appendStringInfoString(&row, "(");
+				for (c = 1; c <= (int) SPI_tuptable->tupdesc->natts; c++)
+				{
+					char	   *v = SPI_getvalue(SPI_tuptable->vals[r],
 										 SPI_tuptable->tupdesc, c);
-				char	   *typ = format_type_be(
-					TupleDescAttr(SPI_tuptable->tupdesc, c - 1)->atttypid);
+					char	   *typ = format_type_be(
+						TupleDescAttr(SPI_tuptable->tupdesc,
+									  c - 1)->atttypid);
 
-				appendStringInfoString(&ins, c > 1 ? ", " : "");
-				if (v == NULL)
-					appendStringInfo(&ins, "NULL::%s", typ);
-				else
-					appendStringInfo(&ins, "'%s'::%s", v, typ);
+					appendStringInfoString(&row, c > 1 ? ", " : "");
+					if (v == NULL)
+						appendStringInfo(&row, "NULL::%s", typ);
+					else
+						appendStringInfo(&row, "'%s'::%s", v, typ);
+				}
+				appendStringInfoString(&row, ")");
+				rowstr = row.data;
+
+				/* the duplicates of the arms leave the set */
+				foreach(ls, seen)
+					if (strcmp(lfirst(ls), rowstr) == 0)
+					{
+						seen_it = true;
+						break;
+					}
+				if (seen_it)
+				{
+					pfree(rowstr);
+					continue;
+				}
+				seen = lappend(seen, rowstr);
+				if (any)
+					appendStringInfoString(&ins, ", ");
+				any = true;
+				appendStringInfoString(&ins, rowstr);
 			}
-			appendStringInfoString(&ins, ")");
 		}
+		gp_bcast_distinct_ok = distinct_saved;
 		appendStringInfoString(&ins, ") q");
-		/*
-		 * The rows leave the result now: the next SPI_execute frees the
-		 * result, and the insert of the values is built from the strings
-		 * of the rows while they live
-		 */
+		gp_bcast_busy = true;
 	}
-
-	gp_bcast_busy = true;
 
 	/*
 	 * Phase B: the empty table takes the policy of the replication
@@ -5058,12 +5253,14 @@ gp_slice_cte_broadcast(Query *parse)
 	sql = psprintf("SELECT gp.distribute('%s', NULL)", name);
 	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
 		goto bail;
-	if (SPI_execute(ins.data, false, 0) != SPI_OK_INSERT)
+	if (any)
 	{
-		pfree(ins.data);
-		goto bail;
+		if (SPI_execute(ins.data, false, 0) != SPI_OK_INSERT)
+		{
+			pfree(ins.data);
+			goto bail;
+		}
 	}
-	pfree(ins.data);
 	sql = psprintf("SELECT count(*) FROM %s", quote_identifier(name));
 	if (SPI_execute(sql, false, 0) != SPI_OK_SELECT ||
 		SPI_processed != 1)
@@ -12628,12 +12825,15 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	 * A dedup node (an aggregate with no aggregate functions, or a
 	 * unique) keeps its place above the slice: the segments answer the
 	 * rows of the join with the duplicates of their shares, and the
-	 * dedup above gathers the distinct rows whole
+	 * dedup above gathers the distinct rows whole.  The skip walks only
+	 * for the body of a broadcast, whose DISTINCT the dedup above
+	 * carries
 	 */
 	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
-							IsA(plan, Unique) ||
-							(IsA(plan, Agg) &&
-							 !gp_slice_plan_has_aggref(plan))))
+							(gp_bcast_distinct_ok &&
+							 (IsA(plan, Unique) ||
+							  (IsA(plan, Agg) &&
+							   !gp_slice_plan_has_aggref(plan))))))
 	{
 		if (IsA(plan, Sort))
 			sort_above = true;
