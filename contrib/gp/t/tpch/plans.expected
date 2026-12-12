@@ -1,44 +1,112 @@
 -- q01
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["l_returnflag","l_linestatus"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["l_returnflag","l_linestatus"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q02
-{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Sort Key":["supplier.s_acctbal DESC","nation.n_name","supplier.s_name","part.p_partkey"]}]}
+Custom Scan|
+Limit|
+Sort|
 -- q03
-{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["lineitem.l_orderkey","orders.o_orderdate","orders.o_shippriority"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((lineitem.l_extendedprice * (()::numeric - lineitem.l_discount)))))) DESC","orders.o_orderdate"]}]}
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
 -- q04
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["orders.o_orderpriority"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["orders.o_orderpriority"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q05
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["nation.n_name"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((lineitem.l_extendedprice * (()::numeric - lineitem.l_discount)))))) DESC"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q06
-{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
+Aggregate|
+Custom Scan|
 -- q07
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["shipping.supp_nation","shipping.cust_nation","shipping.l_year"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["shipping.supp_nation","shipping.cust_nation","shipping.l_year"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q08
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["(EXTRACT(year FROM orders.o_orderdate))"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(EXTRACT(year FROM orders.o_orderdate))"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q09
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["profit.nation","profit.o_year"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["profit.nation","profit.o_year DESC"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q10
-{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["customer.c_custkey","customer.c_name","customer.c_acctbal","customer.c_phone","nation.n_name","customer.c_address","customer.c_comment"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((lineitem.l_extendedprice * (()::numeric - lineitem.l_discount)))))) DESC"]}]}
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
 -- q11
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"InitPlan","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__aeeeikklpppppppppprrsssssstuuuuyy","Inner Unique":false,"Join Type":"Inner","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"partsupp\",\"Async Capable\":,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":,\"Node Type\":\"Custom Scan\",\"Parallel Aware\":,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"partsupp\"}","{\"Async Capable\":,\"Disabled\":,\"Node Type\":\"Hash\",\"Parallel Aware\":,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Async Capable\\\":,\\\"Disabled\\\":,\\\"Inner Unique\\\":,\\\"Join Filter\\\":\\\"(supplier.s_nationkey = nation.n_nationkey)\\\",\\\"Join Type\\\":\\\"Inner\\\",\\\"Node Type\\\":\\\"Nested Loop\\\",\\\"Parallel Aware\\\":,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Plans\\\":[{\\\"Alias\\\":\\\"nation\\\",\\\"Async Capable\\\":,\\\"Disabled\\\":,\\\"Filter\\\":\\\"(n_name = 'GERMANY'::bpchar)\\\",\\\"Node Type\\\":\\\"Seq Scan\\\",\\\"Parallel Aware\\\":,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"nation\\\"},{\\\"Alias\\\":\\\"supplier\\\",\\\"Async Capable\\\":,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":,\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":,\\\"Parent Relationship\\\":\\\"Inner\\\",\\\"Relation Name\\\":\\\"supplier\\\"}]}\"]}"]}],"Strategy":"Plain","Subplan Name":"InitPlan expr_"},{"Async Capable":false,"Disabled":false,"Filter":"(sum((sum((ps_supplycost * (ps_availqty)::numeric)))) > (InitPlan expr_).col)","Group Key":["ps_partkey"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((ps_supplycost * (ps_availqty)::numeric))))) DESC"]}
+Aggregate|
+Aggregate||     ((((((()))))))*.::>IP___aaaccceeiiillllmmmnnnoopppppqrrsssssstttuuuuvxyy
+Custom Scan|
+Custom Scan|partsupp
+Custom Scan|supplier
+Hash Join||  ()..=__aeeeikklpppppppppprrsssssstuuuuyy
+Hash|
+Nested Loop||  ()..=__aaaeeeiiiikklnnnnnnnooopprsstttuyy
+Seq Scan|nation|  ''()::=AEGMNRY_aabcehmnnpr
+Sort|
 -- q12
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["lineitem.l_shipmode"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["lineitem.l_shipmode"]}
+Aggregate|
+Custom Scan|
+Sort|
 -- q13
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["count(orders.o_orderkey)"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["customer.c_custkey"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__ccccdeeeekkmooorrrsssstttuuuyy","Inner Unique":false,"Join Type":"Right","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"orders\",\"Async Capable\":,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":,\"Filter\":\"((o_comment)::text !~~ '%special%requests%'::text)\",\"Node Type\":\"Custom Scan\",\"Parallel Aware\":,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"orders\"}","{\"Async Capable\":,\"Disabled\":,\"Node Type\":\"Hash\",\"Parallel Aware\":,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Alias\\\":\\\"customer\\\",\\\"Async Capable\\\":,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":,\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"customer\\\"}\"]}"]}],"Strategy":"Hashed"}],"Strategy":"Hashed"}],"Sort Key":["(count(*)) DESC","(count(orders.o_orderkey)) DESC"]}
+Aggregate|
+Aggregate|
+Custom Scan|customer
+Custom Scan|orders|  !%%%''(())::::_acceeeeeeilmmnoopqrsssttttttuxx~~
+Hash Join||  ()..=__ccccdeeeekkmooorrrsssstttuuuyy
+Hash|
+Sort|
 -- q14
-{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
+Aggregate|
+Custom Scan|
 -- q15
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"InitPlan","Subplan Name":"CTE revenue"},{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"InitPlan","Partial Mode":"Simple","Plans":[{"Alias":"revenue","Async Capable":false,"CTE Name":"revenue","Disabled":false,"Node Type":"CTE Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Plain","Subplan Name":"InitPlan expr_"},{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Filter":"(total_revenue = (InitPlan expr_).col)","Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Sort Key":["s_suppkey"]}
+Aggregate|
+CTE Scan|
+Custom Scan|
+Custom Scan||   (()).=IP__aaceeeeilllnnnooprrtttuvx
+Sort|
 -- q16
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["part.p_brand","part.p_type","part.p_size"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Inner Unique":false,"Join Filter":"(partsupp.ps_suppkey = supplier.s_suppkey)","Join Type":"Anti","Node Type":"Nested Loop","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__aaaaeekkpppppppprrrrssttttuyy","Inner Unique":false,"Join Type":"Inner","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"partsupp\",\"Async Capable\":,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":,\"Node Type\":\"Custom Scan\",\"Parallel Aware\":,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"partsupp\"}","{\"Async Capable\":,\"Disabled\":,\"Node Type\":\"Hash\",\"Parallel Aware\":,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Alias\\\":\\\"part\\\",\\\"Async Capable\\\":,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":,\\\"Filter\\\":\\\"((p_brand <> 'Brand#'::bpchar) AND ((p_type)::text !~~ 'MEDIUM POLISHED%'::text) AND (p_size = ANY ('{,,,,,,,}'::integer[])))\\\",\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"part\\\"}\"]}"]},{"Async Capable":false,"Disabled":false,"Node Type":"Materialize","Parallel Aware":false,"Parent Relationship":"Inner","Plans":[{"Alias":"supplier","Async Capable":false,"Custom Plan Provider":"GpGather","Disabled":false,"Filter":"((s_comment)::text ~~ '%Customer%Complaints%'::text)","Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer","Relation Name":"supplier"}]}]}],"Sort Key":["part.p_brand","part.p_type","part.p_size","partsupp.ps_suppkey"]}],"Strategy":"Sorted"}],"Sort Key":["(count(DISTINCT partsupp.ps_suppkey)) DESC","part.p_brand","part.p_type","part.p_size"]}
+Aggregate|
+Custom Scan|partsupp
+Custom Scan|part|            !#%''''''(((((()))))),,,,,,,::::::::<=>AAABDDDDEEHIILMMNNNOPSUY[]___aaabbcddeeeeeeghiinnnppppprrrrsttttttxxyz{}~~
+Custom Scan|supplier|  %%%''(())::::CC_aceeeeilmmmmnnoooprssstttttttuxx~~
+Hash Join||  ()..=__aaaaeekkpppppppprrrrssttttuyy
+Hash|
+Materialize|
+Nested Loop||  ()..=__aeeeikklpppppppppprrsssssstuuuuyy
+Sort|
+Sort|
 -- q17
-{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
+Aggregate|
+Custom Scan|
 -- q18
-{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["customer.c_name","customer.c_custkey","orders.o_orderkey","orders.o_orderdate","orders.o_totalprice"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["orders.o_totalprice DESC","orders.o_orderdate"]}]}
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
 -- q19
-{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
+Aggregate|
+Custom Scan|
 -- q20
-{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Sort Key":["supplier.s_name"]}
+Custom Scan|
+Sort|
 -- q21
-{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["supplier.s_name"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(int(sum((count(*))))) DESC","supplier.s_name"]}]}
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
 -- q22
-{"Async Capable":false,"Disabled":false,"Group Key":["(SUBSTRING(customer.c_phone FROM  FOR ))"],"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"InitPlan","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Plain","Subplan Name":"InitPlan expr_"},{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__ccccdeeeekkmooorrrsssstttuuuyy","Inner Unique":false,"Join Type":"Right Anti","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"orders\",\"Async Capable\":,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":,\"Node Type\":\"Custom Scan\",\"Parallel Aware\":,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"orders\"}","{\"Async Capable\":,\"Disabled\":,\"Node Type\":\"Hash\",\"Parallel Aware\":,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Alias\\\":\\\"customer\\\",\\\"Async Capable\\\":,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":,\\\"Filter\\\":\\\"((c_acctbal > (InitPlan expr_).col) AND (SUBSTRING(c_phone FROM  FOR ) = ANY ('{,,,,,,}'::text[])))\\\",\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"customer\\\"}\"]}"]}],"Sort Key":["(SUBSTRING(customer.c_phone FROM  FOR ))"]}],"Strategy":"Sorted"}
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|customer|            ''(((((()))))),,,,,,.::=>AABDFFGIIMNNNOOPRRRSSTUY[]___aaabccccceeehilllnnnoopprttttxx{}
+Custom Scan|orders
+Hash Join||  ()..=__ccccdeeeekkmooorrrsssstttuuuyy
+Hash|
+Sort|
