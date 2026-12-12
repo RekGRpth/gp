@@ -56,12 +56,47 @@ if (!-f $dir . '/plans.expected')
 my $expected = slurp_file($dir . '/plans.expected');
 
 # The names of the replica tables carry the pid of the session that
-# made them; the names alone are compared, so the runs agree
+# made them; the names alone are compared, so the runs agree.  The
+# sides of a hash join the planner reads by a cost that ties, and the
+# sides of the condition ride their join: the conds of the hashes
+# keep their conjuncts sorted, and the plans keep their lines sorted
+# alone, so a tie of the costs of one platform does not turn the
+# test away
 foreach ($actual, $expected)
 {
-	s/gp_(any|bcast)_\d+_\d+/gp_$1_N/g;
-	s/gp_(any|bcast)_\d+/gp_$1_N/g;
+	s/gp_(any|bcast)_\d+_\d+/gp_${1}_N/g;
+	s/gp_(any|bcast)_\d+/gp_${1}_N/g;
 }
+sub _lines_sorted
+{
+	my ($text) = @_;
+	return join("\n", sort { $a cmp $b } split(/\n/, $text)) . "\n";
+}
+sub _normalize
+{
+	my ($text) = @_;
+	my @out;
+	foreach my $line (split(/\n/, $text))
+	{
+		if ($line =~ /^(\s*Hash Cond: )/)
+		{
+			my $prefix = $1;
+			my $cond = $line;
+			$cond =~ s/^\s*Hash Cond: //;
+			# the conjuncts of an AND compare by their own text
+			my @parts = $cond =~ /\([^()]*\)|[^()]+/g;
+			$cond = join('', sort { $a cmp $b } @parts)
+				if $cond =~ / AND /;
+			$line = $prefix . $cond;
+		}
+		push(@out, $line);
+	}
+	return join("\n", @out);
+}
+$actual = _normalize($actual);
+$expected = _normalize($expected);
+$actual = _lines_sorted($actual);
+$expected = _lines_sorted($expected);
 
 # The reference keeps a blank line after the plan of every query; the
 # last query of the file carries it too, so the strings compare whole
