@@ -1,186 +1,44 @@
 -- q01
-Sort
-  Sort Key: l_returnflag, l_linestatus
-  ->  HashAggregate
-        Group Key: l_returnflag, l_linestatus
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["l_returnflag","l_linestatus"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["l_returnflag","l_linestatus"]}
 -- q02
-Limit
-  ->  Sort
-        Sort Key: supplier.s_acctbal DESC, nation.n_name, supplier.s_name, part.p_partkey
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Sort Key":["supplier.s_acctbal DESC","nation.n_name","supplier.s_name","part.p_partkey"]}]}
 -- q03
-Limit
-  ->  Sort
-        Sort Key: (sum((sum((lineitem.l_extendedprice * ((1)::numeric - lineitem.l_discount)))))) DESC, orders.o_orderdate
-        ->  HashAggregate
-              Group Key: lineitem.l_orderkey, orders.o_orderdate, orders.o_shippriority
-              ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["lineitem.l_orderkey","orders.o_orderdate","orders.o_shippriority"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((lineitem.l_extendedprice * (()::numeric - lineitem.l_discount)))))) DESC","orders.o_orderdate"]}]}
 -- q04
-Sort
-  Sort Key: orders.o_orderpriority
-  ->  HashAggregate
-        Group Key: orders.o_orderpriority
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["orders.o_orderpriority"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["orders.o_orderpriority"]}
 -- q05
-Sort
-  Sort Key: (sum((sum((lineitem.l_extendedprice * ((1)::numeric - lineitem.l_discount)))))) DESC
-  ->  HashAggregate
-        Group Key: nation.n_name
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["nation.n_name"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((lineitem.l_extendedprice * (()::numeric - lineitem.l_discount)))))) DESC"]}
 -- q06
-HashAggregate
-  ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
 -- q07
-Sort
-  Sort Key: shipping.supp_nation, shipping.cust_nation, shipping.l_year
-  ->  HashAggregate
-        Group Key: shipping.supp_nation, shipping.cust_nation, shipping.l_year
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["shipping.supp_nation","shipping.cust_nation","shipping.l_year"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["shipping.supp_nation","shipping.cust_nation","shipping.l_year"]}
 -- q08
-Sort
-  Sort Key: (EXTRACT(year FROM orders.o_orderdate))
-  ->  HashAggregate
-        Group Key: (EXTRACT(year FROM orders.o_orderdate))
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["(EXTRACT(year FROM orders.o_orderdate))"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(EXTRACT(year FROM orders.o_orderdate))"]}
 -- q09
-Sort
-  Sort Key: profit.nation, profit.o_year DESC
-  ->  HashAggregate
-        Group Key: profit.nation, profit.o_year
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["profit.nation","profit.o_year"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["profit.nation","profit.o_year DESC"]}
 -- q10
-Limit
-  ->  Sort
-        Sort Key: (sum((sum((lineitem.l_extendedprice * ((1)::numeric - lineitem.l_discount)))))) DESC
-        ->  HashAggregate
-              Group Key: customer.c_custkey, customer.c_name, customer.c_acctbal, customer.c_phone, nation.n_name, customer.c_address, customer.c_comment
-              ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["customer.c_custkey","customer.c_name","customer.c_acctbal","customer.c_phone","nation.n_name","customer.c_address","customer.c_comment"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((lineitem.l_extendedprice * (()::numeric - lineitem.l_discount)))))) DESC"]}]}
 -- q11
-Sort
-  Sort Key: (sum((sum((ps_supplycost * (ps_availqty)::numeric))))) DESC
-  InitPlan expr_1
-    ->  Aggregate
-          ->  Hash Join
-                Hash Cond: (partsupp.ps_suppkey = supplier.s_suppkey)
-                ->  Custom Scan (GpGather) on partsupp
-                ->  Hash
-                      ->  Nested Loop
-                            Join Filter: (supplier.s_nationkey = nation.n_nationkey)
-                            ->  Seq Scan on nation
-                                  Filter: (n_name = 'GERMANY'::bpchar)
-                            ->  Custom Scan (GpGather) on supplier
-  ->  HashAggregate
-        Group Key: ps_partkey
-        Filter: (sum((sum((ps_supplycost * (ps_availqty)::numeric)))) > (InitPlan expr_1).col1)
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"InitPlan","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__aeeeikklpppppppppprrsssssstuuuuyy","Inner Unique":false,"Join Type":"Inner","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"partsupp\",\"Async Capable\":false,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":false,\"Node Type\":\"Custom Scan\",\"Parallel Aware\":false,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"partsupp\"}","{\"Async Capable\":false,\"Disabled\":false,\"Node Type\":\"Hash\",\"Parallel Aware\":false,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Async Capable\\\":false,\\\"Disabled\\\":false,\\\"Inner Unique\\\":false,\\\"Join Filter\\\":\\\"(supplier.s_nationkey = nation.n_nationkey)\\\",\\\"Join Type\\\":\\\"Inner\\\",\\\"Node Type\\\":\\\"Nested Loop\\\",\\\"Parallel Aware\\\":false,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Plans\\\":[{\\\"Alias\\\":\\\"nation\\\",\\\"Async Capable\\\":false,\\\"Disabled\\\":false,\\\"Filter\\\":\\\"(n_name = 'GERMANY'::bpchar)\\\",\\\"Node Type\\\":\\\"Seq Scan\\\",\\\"Parallel Aware\\\":false,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"nation\\\"},{\\\"Alias\\\":\\\"supplier\\\",\\\"Async Capable\\\":false,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":false,\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":false,\\\"Parent Relationship\\\":\\\"Inner\\\",\\\"Relation Name\\\":\\\"supplier\\\"}]}\"]}"]}],"Strategy":"Plain","Subplan Name":"InitPlan expr_"},{"Async Capable":false,"Disabled":false,"Filter":"(sum((sum((ps_supplycost * (ps_availqty)::numeric)))) > (InitPlan expr_).col)","Group Key":["ps_partkey"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(sum((sum((ps_supplycost * (ps_availqty)::numeric))))) DESC"]}
 -- q12
-Sort
-  Sort Key: lineitem.l_shipmode
-  ->  HashAggregate
-        Group Key: lineitem.l_shipmode
-        ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["lineitem.l_shipmode"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["lineitem.l_shipmode"]}
 -- q13
-Sort
-  Sort Key: (count(*)) DESC, (count(orders.o_orderkey)) DESC
-  ->  HashAggregate
-        Group Key: count(orders.o_orderkey)
-        ->  HashAggregate
-              Group Key: customer.c_custkey
-              ->  Hash Right Join
-                    Hash Cond: (orders.o_custkey = customer.c_custkey)
-                    ->  Custom Scan (GpGather) on orders
-                          Filter: ((o_comment)::text !~~ '%special%requests%'::text)
-                    ->  Hash
-                          ->  Custom Scan (GpGather) on customer
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["count(orders.o_orderkey)"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["customer.c_custkey"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__ccccdeeeekkmooorrrsssstttuuuyy","Inner Unique":false,"Join Type":"Right","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"orders\",\"Async Capable\":false,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":false,\"Filter\":\"((o_comment)::text !~~ '%special%requests%'::text)\",\"Node Type\":\"Custom Scan\",\"Parallel Aware\":false,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"orders\"}","{\"Async Capable\":false,\"Disabled\":false,\"Node Type\":\"Hash\",\"Parallel Aware\":false,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Alias\\\":\\\"customer\\\",\\\"Async Capable\\\":false,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":false,\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":false,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"customer\\\"}\"]}"]}],"Strategy":"Hashed"}],"Strategy":"Hashed"}],"Sort Key":["(count(*)) DESC","(count(orders.o_orderkey)) DESC"]}
 -- q14
-HashAggregate
-  ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
 -- q15
-Sort
-  Sort Key: s_suppkey
-  CTE revenue
-    ->  Custom Scan (GpSlice)
-  InitPlan expr_1
-    ->  Aggregate
-          ->  CTE Scan on revenue
-  ->  Custom Scan (GpSlice)
-        Filter: (total_revenue = (InitPlan expr_1).col1)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"InitPlan","Subplan Name":"CTE revenue"},{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"InitPlan","Partial Mode":"Simple","Plans":[{"Alias":"revenue","Async Capable":false,"CTE Name":"revenue","Disabled":false,"Node Type":"CTE Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Plain","Subplan Name":"InitPlan expr_"},{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Filter":"(total_revenue = (InitPlan expr_).col)","Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Sort Key":["s_suppkey"]}
 -- q16
-Sort
-  Sort Key: (count(DISTINCT partsupp.ps_suppkey)) DESC, part.p_brand, part.p_type, part.p_size
-  ->  GroupAggregate
-        Group Key: part.p_brand, part.p_type, part.p_size
-        ->  Sort
-              Sort Key: part.p_brand, part.p_type, part.p_size, partsupp.ps_suppkey
-              ->  Nested Loop Anti Join
-                    Join Filter: (partsupp.ps_suppkey = supplier.s_suppkey)
-                    ->  Hash Join
-                          Hash Cond: (partsupp.ps_partkey = part.p_partkey)
-                          ->  Custom Scan (GpGather) on partsupp
-                          ->  Hash
-                                ->  Custom Scan (GpGather) on part
-                                      Filter: ((p_brand <> 'Brand#45'::bpchar) AND ((p_type)::text !~~ 'MEDIUM POLISHED%'::text) AND (p_size = ANY ('{49,14,23,45,19,3,36,9}'::integer[])))
-                    ->  Materialize
-                          ->  Custom Scan (GpGather) on supplier
-                                Filter: ((s_comment)::text ~~ '%Customer%Complaints%'::text)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["part.p_brand","part.p_type","part.p_size"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Inner Unique":false,"Join Filter":"(partsupp.ps_suppkey = supplier.s_suppkey)","Join Type":"Anti","Node Type":"Nested Loop","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__aaaaeekkpppppppprrrrssttttuyy","Inner Unique":false,"Join Type":"Inner","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"partsupp\",\"Async Capable\":false,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":false,\"Node Type\":\"Custom Scan\",\"Parallel Aware\":false,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"partsupp\"}","{\"Async Capable\":false,\"Disabled\":false,\"Node Type\":\"Hash\",\"Parallel Aware\":false,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Alias\\\":\\\"part\\\",\\\"Async Capable\\\":false,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":false,\\\"Filter\\\":\\\"((p_brand <> 'Brand#'::bpchar) AND ((p_type)::text !~~ 'MEDIUM POLISHED%'::text) AND (p_size = ANY ('{,,,,,,,}'::integer[])))\\\",\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":false,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"part\\\"}\"]}"]},{"Async Capable":false,"Disabled":false,"Node Type":"Materialize","Parallel Aware":false,"Parent Relationship":"Inner","Plans":[{"Alias":"supplier","Async Capable":false,"Custom Plan Provider":"GpGather","Disabled":false,"Filter":"((s_comment)::text ~~ '%Customer%Complaints%'::text)","Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer","Relation Name":"supplier"}]}]}],"Sort Key":["part.p_brand","part.p_type","part.p_size","partsupp.ps_suppkey"]}],"Strategy":"Sorted"}],"Sort Key":["(count(DISTINCT partsupp.ps_suppkey)) DESC","part.p_brand","part.p_type","part.p_size"]}
 -- q17
-HashAggregate
-  ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
 -- q18
-Limit
-  ->  Sort
-        Sort Key: orders.o_totalprice DESC, orders.o_orderdate
-        ->  HashAggregate
-              Group Key: customer.c_name, customer.c_custkey, orders.o_orderkey, orders.o_orderdate, orders.o_totalprice
-              ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["customer.c_name","customer.c_custkey","orders.o_orderkey","orders.o_orderdate","orders.o_totalprice"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["orders.o_totalprice DESC","orders.o_orderdate"]}]}
 -- q19
-HashAggregate
-  ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}
 -- q20
-Sort
-  Sort Key: supplier.s_name
-  ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Sort Key":["supplier.s_name"]}
 -- q21
-Limit
-  ->  Sort
-        Sort Key: (int8(sum((count(*))))) DESC, supplier.s_name
-        ->  HashAggregate
-              Group Key: supplier.s_name
-              ->  Custom Scan (GpSlice)
-
+{"Async Capable":false,"Disabled":false,"Node Type":"Limit","Parallel Aware":false,"Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Group Key":["supplier.s_name"],"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"Outer","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Hashed"}],"Sort Key":["(int(sum((count(*))))) DESC","supplier.s_name"]}]}
 -- q22
-GroupAggregate
-  Group Key: (SUBSTRING(customer.c_phone FROM 1 FOR 2))
-  InitPlan expr_1
-    ->  Aggregate
-          ->  Custom Scan (GpSlice)
-  ->  Sort
-        Sort Key: (SUBSTRING(customer.c_phone FROM 1 FOR 2))
-        ->  Hash Right Anti Join
-              Hash Cond: (orders.o_custkey = customer.c_custkey)
-              ->  Custom Scan (GpGather) on orders
-              ->  Hash
-                    ->  Custom Scan (GpGather) on customer
-                          Filter: ((c_acctbal > (InitPlan expr_1).col1) AND (SUBSTRING(c_phone FROM 1 FOR 2) = ANY ('{13,31,23,29,30,18,17}'::text[])))
-
+{"Async Capable":false,"Disabled":false,"Group Key":["(SUBSTRING(customer.c_phone FROM  FOR ))"],"Node Type":"Aggregate","Parallel Aware":false,"Partial Mode":"Simple","Plans":[{"Async Capable":false,"Disabled":false,"Node Type":"Aggregate","Parallel Aware":false,"Parent Relationship":"InitPlan","Partial Mode":"Simple","Plans":[{"Async Capable":false,"Custom Plan Provider":"GpSlice","Disabled":false,"Node Type":"Custom Scan","Parallel Aware":false,"Parent Relationship":"Outer"}],"Strategy":"Plain","Subplan Name":"InitPlan expr_"},{"Async Capable":false,"Disabled":false,"Node Type":"Sort","Parallel Aware":false,"Parent Relationship":"Outer","Plans":[{"Async Capable":false,"Disabled":false,"Hash Cond":"  ()..=__ccccdeeeekkmooorrrsssstttuuuyy","Inner Unique":false,"Join Type":"Right Anti","Node Type":"Hash Join","Parallel Aware":false,"Parent Relationship":"Outer","Plans":["{\"Alias\":\"orders\",\"Async Capable\":false,\"Custom Plan Provider\":\"GpGather\",\"Disabled\":false,\"Node Type\":\"Custom Scan\",\"Parallel Aware\":false,\"Parent Relationship\":\"Outer\",\"Relation Name\":\"orders\"}","{\"Async Capable\":false,\"Disabled\":false,\"Node Type\":\"Hash\",\"Parallel Aware\":false,\"Parent Relationship\":\"Inner\",\"Plans\":[\"{\\\"Alias\\\":\\\"customer\\\",\\\"Async Capable\\\":false,\\\"Custom Plan Provider\\\":\\\"GpGather\\\",\\\"Disabled\\\":false,\\\"Filter\\\":\\\"((c_acctbal > (InitPlan expr_).col) AND (SUBSTRING(c_phone FROM  FOR ) = ANY ('{,,,,,,}'::text[])))\\\",\\\"Node Type\\\":\\\"Custom Scan\\\",\\\"Parallel Aware\\\":false,\\\"Parent Relationship\\\":\\\"Outer\\\",\\\"Relation Name\\\":\\\"customer\\\"}\"]}"]}],"Sort Key":["(SUBSTRING(customer.c_phone FROM  FOR ))"]}],"Strategy":"Sorted"}
