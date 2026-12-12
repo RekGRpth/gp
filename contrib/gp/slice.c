@@ -6608,7 +6608,64 @@ typedef struct GpJoinSubqueries
 	List	   *ancestors;
 	int			depth;
 	bool		ok;
+	List	   *having_marks;	/* the sublinks of the having the
+								 * coordinator answers whole */
 } GpJoinSubqueries;
+
+/* Whether the query reads the answers of CTEs alone in its FROM list */
+static bool
+gp_slice_join_cte_only(Query *sq)
+{
+	ListCell   *lc;
+
+	if (sq->commandType != CMD_SELECT ||
+		!IsA(sq->jointree, FromExpr) ||
+		((FromExpr *) sq->jointree)->fromlist == NIL)
+		return false;
+	foreach(lc, ((FromExpr *) sq->jointree)->fromlist)
+	{
+		RangeTblEntry *rte;
+
+		if (!IsA(lfirst(lc), RangeTblRef))
+			return false;
+		rte = rt_fetch(((RangeTblRef *) lfirst(lc))->rtindex, sq->rtable);
+		if (rte->rtekind != RTE_CTE)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The sublinks of the having of the query mark themselves when the
+ * coordinator answers them whole: the subselect of such a sublink reads
+ * the answers of CTEs alone, and the combine of the coordinator applies
+ * the having above the answer of the segments, where no fragment carries
+ * the having of the query.  The sublinks of every level below the having
+ * mark too, for the whole subtree of the having stays with the
+ * coordinator
+ */
+static bool
+gp_slice_join_having_marks(Node *node, GpJoinSubqueries *state)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sub = (SubLink *) node;
+
+		if (IsA(sub->subselect, Query))
+		{
+			Query	   *sq = (Query *) sub->subselect;
+
+			if (gp_slice_join_cte_only(sq))
+				state->having_marks = lappend(state->having_marks, sub);
+			return query_tree_walker(sq, gp_slice_join_having_marks,
+									 state, 0);
+		}
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_join_having_marks, state);
+}
 
 /* Collect every correlated level, keeping the owner of each RT index */
 static bool
@@ -6638,6 +6695,15 @@ gp_slice_join_sublink_walker(Node *node, GpJoinSubqueries *state)
 		return true;
 	}
 	subquery = (Query *) sublink->subselect;
+	if (list_member_ptr(state->having_marks, sublink))
+	{
+		/*
+		 * The having above the combine answers this sublink whole: no
+		 * table of it joins the join, and the SQL of no fragment carries
+		 * it, for the having of the query rides no fragment
+		 */
+		return false;
+	}
 	if (!gp_slice_join_from_depth(subquery, state->depth, state->ancestors,
 								  state->tables, state->conds))
 	{
@@ -6667,6 +6733,12 @@ gp_slice_join_sublinks(Query *parse, List **tables, List **conds)
 	};
 	ListCell   *lc;
 
+	/*
+	 * The sublinks of the having of the query read the answers of CTEs
+	 * alone: the coordinator answers them whole above the combine, and
+	 * no table of them joins the join
+	 */
+	(void) gp_slice_join_having_marks((Node *) parse->havingQual, &state);
 	(void) query_tree_walker(parse, gp_slice_join_sublink_walker, &state, 0);
 
 	/*
