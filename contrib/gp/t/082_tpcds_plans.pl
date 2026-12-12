@@ -27,8 +27,8 @@ my ($coordinator, @segments) = start_cluster();
 
 # The planner of a 32-bit build reads other plans whole: its costs
 # carry other widths, and the plans of the reference do not match
-plan skip_all('the plans of a 32-bit build are its own')
-	unless $Config{archname} =~ /64/;
+Test::More::plan skip_all => 'the plans of a 32-bit build are its own'
+	if $Config{longsize} == 4;
 
 sub run
 {
