@@ -41,6 +41,15 @@ sub plan_canonical
 {
 	my ($plan) = @_;
 
+	# A plan rides as the text of JSON inside the JSON of a plan at
+	# any depth: the elements of the arrays of the plans are the
+	# texts too, and the decode rides before any read of the keys
+	if (!ref($plan) && $plan =~ /^\s*[\[{]/)
+	{
+		my $inner = eval { JSON::PP->new->decode($plan) };
+		return $plan unless defined $inner;
+		return JSON::PP->new->canonical(1)->encode(plan_canonical($inner));
+	}
 	return $plan unless ref($plan) eq 'HASH';
 
 	# A hash join of any family the planner reads by a cost that ties:
