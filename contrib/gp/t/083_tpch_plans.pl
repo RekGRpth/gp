@@ -37,17 +37,176 @@ sub run
 		. 'SET statement_timeout = 120000; ' . shift);
 }
 
+# The reader of the JSON that walks without the backtracks of the
+# reader of the server: the JSON of the plan rides as the text, and
+# the texts of the init plans ride inside, at any depth of the
+# riding.  The reader answers undef on the text that is not JSON.
+sub _json_scan
+{
+	my ($s, $pos) = @_;
+
+	$pos = 0 unless defined $pos;
+	$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+	my $ch = substr($s, $pos, 1);
+	return (undef, $pos) if $ch eq '';
+	if ($ch eq '{')
+	{
+		my %object;
+		$pos++;
+		$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+		if (substr($s, $pos, 1) eq '}')
+		{
+			return (\%object, $pos + 1);
+		}
+		while (1)
+		{
+			$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+			return (undef, $pos) unless substr($s, $pos, 1) eq '"';
+			my ($name, $end) = _json_string($s, $pos);
+			return (undef, $pos) unless defined $name;
+			$pos = $end;
+			$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+			return (undef, $pos) unless substr($s, $pos, 1) eq ':';
+			my ($value, $next) = _json_scan($s, $pos + 1);
+			return (undef, $pos) unless defined $value;
+			$object{$name} = $value;
+			$pos = $next;
+			$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+			my $sep = substr($s, $pos, 1);
+			if ($sep eq ',')
+			{
+				$pos++;
+				next;
+			}
+			return (undef, $pos) unless $sep eq '}';
+			return (\%object, $pos + 1);
+		}
+	}
+	if ($ch eq '[')
+	{
+		my @array;
+		$pos++;
+		$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+		if (substr($s, $pos, 1) eq ']')
+		{
+			return (\@array, $pos + 1);
+		}
+		while (1)
+		{
+			my ($value, $next) = _json_scan($s, $pos);
+			return (undef, $pos) unless defined $value;
+			push(@array, $value);
+			$pos = $next;
+			$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+			my $sep = substr($s, $pos, 1);
+			if ($sep eq ',')
+			{
+				$pos++;
+				next;
+			}
+			return (undef, $pos) unless $sep eq ']';
+			return (\@array, $pos + 1);
+		}
+	}
+	return _json_string($s, $pos) if $ch eq '"';
+	if (substr($s, $pos) =~ /^(true|false|null)/)
+	{
+		my $word = $1;
+		return (($word eq 'true') ? 1 : (($word eq 'false') ? 0 : undef),
+				$pos + length($word));
+	}
+	if (substr($s, $pos) =~ /^(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)/)
+	{
+		return ($1 + 0, $pos + length($1));
+	}
+	return (undef, $pos);
+}
+
+sub _json_string
+{
+	my ($s, $pos) = @_;
+
+	$pos += 1 while substr($s, $pos, 1) =~ /^\s$/;
+	return (undef, $pos) unless substr($s, $pos, 1) eq '"';
+	$pos++;
+	my $text = '';
+	while (1)
+	{
+		return (undef, $pos) if $pos >= length($s);
+		my $ch = substr($s, $pos, 1);
+		if ($ch eq '"')
+		{
+			return ($text, $pos + 1);
+		}
+		if ($ch eq '\\')
+		{
+			my $next = substr($s, $pos + 1, 1);
+			if ($next eq 'n') { $text .= "\n"; $pos += 2; next; }
+			if ($next eq 't') { $text .= "\t"; $pos += 2; next; }
+			if ($next eq 'r') { $text .= "\r"; $pos += 2; next; }
+			if ($next eq 'b') { $text .= "\b"; $pos += 2; next; }
+			if ($next eq 'f') { $text .= "\f"; $pos += 2; next; }
+			if ($next eq '"') { $text .= '"'; $pos += 2; next; }
+			if ($next eq '\\') { $text .= '\\'; $pos += 2; next; }
+			if ($next eq '/') { $text .= '/'; $pos += 2; next; }
+			return (undef, $pos) unless $next eq 'u';
+			$text .= chr(hex(substr($s, $pos + 2, 4)));
+			$pos += 6;
+			next;
+		}
+		$text .= $ch;
+		$pos++;
+	}
+}
+
+# The canonical text of the JSON: the keys of the objects sorted, the
+# texts compact.  The children of the hash joins sort here too, for
+# the planner reads their order by a cost that ties
+sub _json_canonical
+{
+	my ($value) = @_;
+
+	if (ref($value) eq 'HASH')
+	{
+		return '{' . join(',',
+			map { JSON::PP->new->encode($_) . ':' . _json_canonical($value->{$_}) }
+				sort { $a cmp $b } keys %$value) . '}';
+	}
+	if (ref($value) eq 'ARRAY')
+	{
+		return '[' . join(',', map { _json_canonical($_) } @$value) . ']';
+	}
+	return JSON::PP->new->encode($value);
+}
+
+# The canonical text of the text of JSON, undef for the text that is
+# not JSON
+sub _json_canonical_text
+{
+	my ($s) = @_;
+
+	my ($value, $end) = _json_scan($s, 0);
+	return undef unless defined $value;
+	$end += 1 while $end < length($s) && substr($s, $end, 1) =~ /^\s$/;
+	return undef if $end != length($s);
+	return _json_canonical($value);
+}
+
 sub plan_canonical
 {
 	my ($plan) = @_;
 
-	# A plan of an init plan rides as the text of JSON inside the JSON
-	# of the plan of the query, at any depth of the riding
-	if (!ref($plan) && $plan =~ /^\s*[\[{]/)
+	if (!ref($plan))
 	{
-		my $inner = eval { JSON::PP->new->decode($plan) };
-		return $plan unless defined $inner;
-		return JSON::PP->new->canonical(1)->encode(plan_canonical($inner));
+		return $plan unless $plan =~ /^\s*[\[{]/;
+		my $canon = _json_canonical_text($plan);
+		return defined $canon ? $canon : $plan;
+	}
+	if (!ref($plan))
+	{
+		return $plan unless $plan =~ /^\s*[\[{]/;
+		my $canon = _json_canonical_text($plan);
+		return defined $canon ? $canon : $plan;
 	}
 	return $plan unless ref($plan) eq 'HASH';
 
@@ -75,20 +234,21 @@ sub plan_canonical
 		}
 		elsif (ref($plan->{$key}) eq 'ARRAY')
 		{
+			# A plan of an init plan rides the plan of the query as the
+			# text of JSON: such texts the pin leaves out, for the JSON
+			# reader of the server walks the escapes of the text that
+			# does not answer by the backtracks that never end
+			foreach my $item (@{ $plan->{$key} })
+			{
+				$item = plan_canonical($item) if !ref($item);
+			}
 			plan_canonical($_) foreach @{ $plan->{$key} };
 		}
 		elsif (!ref($plan->{$key})
 			   && $plan->{$key} =~ /^\s*[\[{]/)
 		{
-			# A plan of an init plan rides as the text of JSON inside
-			# the JSON of the plan of the query: the text decodes,
-			# reads the same walk, and rides back
-			eval {
-				my $inner = JSON::PP->new->decode($plan->{$key});
-				plan_canonical($inner);
-				$plan->{$key} =
-					JSON::PP->new->canonical(1)->encode($inner);
-			};
+			my $canon = _json_canonical_text($plan->{$key});
+			$plan->{$key} = defined $canon ? $canon : $plan->{$key};
 		}
 	}
 	return JSON::PP->new->canonical(1)->encode($plan);
