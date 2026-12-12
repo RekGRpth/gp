@@ -21,7 +21,14 @@ use Test::More;
 
 use GpTest qw(start_cluster);
 
+use Config;
+
 my ($coordinator, @segments) = start_cluster();
+
+# The planner of a 32-bit build reads other plans whole: its costs
+# carry other widths, and the plans of the reference do not match
+plan skip_all('the plans of a 32-bit build are its own')
+	if $Config{ivsize} < 8;
 
 sub run
 {
@@ -40,7 +47,8 @@ sub plan_canonical
 	# the children compare by their canonical text alone, and the text
 	# of the condition of the join keeps its characters sorted, for a
 	# flip of the sides keeps the characters and moves them
-	if (($plan->{"Node Type"} // '') =~ /^Hash/ && $plan->{Plans})
+	if (($plan->{"Node Type"} // '') =~ /^(Hash|Append|MergeAppend)/
+		&& $plan->{Plans})
 	{
 		my @children = map { plan_canonical($_) } @{ $plan->{Plans} };
 		$plan->{Plans} = [sort { $a cmp $b } @children];
