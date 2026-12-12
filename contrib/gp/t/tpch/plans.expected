@@ -1,0 +1,112 @@
+-- q01
+Aggregate|
+Custom Scan|
+Sort|
+-- q02
+Custom Scan|
+Limit|
+Sort|
+-- q03
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- q04
+Aggregate|
+Custom Scan|
+Sort|
+-- q05
+Aggregate|
+Custom Scan|
+Sort|
+-- q06
+Aggregate|
+Custom Scan|
+-- q07
+Aggregate|
+Custom Scan|
+Sort|
+-- q08
+Aggregate|
+Custom Scan|
+Sort|
+-- q09
+Aggregate|
+Custom Scan|
+Sort|
+-- q10
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- q11
+Aggregate|
+Aggregate||     ((((((()))))))*.::>IP___aaaccceeiiillllmmmnnnoopppppqrrsssssstttuuuuvxyy
+Custom Scan|
+Custom Scan|partsupp
+Custom Scan|supplier
+Hash Join||  ()..=__aeeeikklpppppppppprrsssssstuuuuyy
+Hash|
+Nested Loop||  ()..=__aaaeeeiiiikklnnnnnnnooopprsstttuyy
+Seq Scan|nation|  ''()::=AEGMNRY_aabcehmnnpr
+Sort|
+-- q12
+Aggregate|
+Custom Scan|
+Sort|
+-- q13
+Aggregate|
+Aggregate|
+Custom Scan|customer
+Custom Scan|orders|  !%%%''(())::::_acceeeeeeilmmnoopqrsssttttttuxx~~
+Hash Join||  ()..=__ccccdeeeekkmooorrrsssstttuuuyy
+Hash|
+Sort|
+-- q14
+Aggregate|
+Custom Scan|
+-- q15
+Aggregate|
+CTE Scan|
+Custom Scan|
+Custom Scan||   (()).=IP__aaceeeeilllnnnooprrtttuvx
+Sort|
+-- q16
+Aggregate|
+Custom Scan|partsupp
+Custom Scan|part|            !#%''''''(((((()))))),,,,,,,::::::::<=>AAABDDDDEEHIILMMNNNOPSUY[]___aaabbcddeeeeeeghiinnnppppprrrrsttttttxxyz{}~~
+Custom Scan|supplier|  %%%''(())::::CC_aceeeeilmmmmnnoooprssstttttttuxx~~
+Hash Join||  ()..=__aaaaeekkpppppppprrrrssttttuyy
+Hash|
+Materialize|
+Nested Loop||  ()..=__aeeeikklpppppppppprrsssssstuuuuyy
+Sort|
+Sort|
+-- q17
+Aggregate|
+Custom Scan|
+-- q18
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- q19
+Aggregate|
+Custom Scan|
+-- q20
+Custom Scan|
+Sort|
+-- q21
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- q22
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|customer|            ''(((((()))))),,,,,,.::=>AABDFFGIIMNNNOOPRRRSSTUY[]___aaabccccceeehilllnnnoopprttttxx{}
+Custom Scan|orders
+Hash Join||  ()..=__ccccdeeeekkmooorrrsssstttuuuyy
+Hash|
+Sort|

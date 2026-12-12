@@ -1,0 +1,1497 @@
+-- query01
+Aggregate|
+Aggregate|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|customer
+Custom Scan|store|  ''()::=NT_aabcehprsstt
+Hash Join||  ()..=____cccccceeekkmmmooorrrrrssssstttttuuu
+Hash Join||  ()..=____cccceekkoorrrrrrsssstttttt|    (((())))*...>____aaacccceegllnnoorrrrrrrrttttttttttuuv
+Hash|
+Hash|
+Limit|
+Nested Loop||  ()..=____cceeekkooorrrrrssssssttttt
+Sort|
+Sort|
+-- query02
+Aggregate|
+CTE Scan|
+CTE Scan|
+Hash Join||    (())-..=______acddddeeeeeeeikkmqqssssstwwww
+Hash Join||  ()..=_________aaaabcddddddeeegikklmopsssstttt
+Hash Join||  ()..=_______acddddeeeeeeeikkmqqssssstwwww
+Hash Join||  ()..=_____acddddeeeeeeeikkmqqssssstwwww
+Hash|
+Hash|
+Hash|
+Hash|
+Seq Scan|date_dim
+Seq Scan|date_dim|  ()=_adery
+Seq Scan|date_dim|  ()=_adery
+Seq Scan|gp_bcast__
+Sort|
+-- query03
+Aggregate|
+Custom Scan|item|  ()=__aacdfiimntu
+Custom Scan|store_sales
+Hash Join||  ()..=______aaadddddeeeekklloorsssssssstttt
+Hash|
+Incremental Sort|
+Limit|
+Nested Loop||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Seq Scan|date_dim|  ()=_dmoy
+Sort|
+-- query04
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+Custom Scan|
+Custom Scan|catalog_sales
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaabcccccceeeegikkllllmmmoooorrrssssssssttttuuu
+Hash Join||  ()..=_______abbcccceeeeeikklllmmmooorrrsssssssstttuuuww
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Sort|
+-- query05
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+-- query06
+Aggregate|
+Aggregate||  (())*=>cnotu
+Custom Scan|customer
+Custom Scan|customer_address
+Custom Scan|item
+Custom Scan|item
+Custom Scan|store_sales
+Hash Join||  ()..=_____aaaaccccddddeekknrrrrsssstu
+Hash Join||  ()..=_____aadddddeekklosssssstt
+Hash Join||  ()..=____cccceekkmmoorrsssssssttuu
+Hash Join||  ()..=____eeiiiikkmmssssstt
+Hash Join||  ()..=__aacceeggiiijoorrttyy|    (((())))*...>____acccceeeegiiiiijnnpprrrrrrttuuv
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Seq Scan|date_dim|   (()).=IP___acdeehillmnnnoopqrsttx
+Sort|
+Sort|
+Sort|
+Sort|
+Unique|
+-- query07
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query08
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query09
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Seq Scan|reason|  ()=__aeknorrss
+-- query10
+Aggregate|
+Aggregate|
+Custom Scan|customer
+Custom Scan|customer_address|        """"""""""''((())),,,,::::=ACCCCCCCEFNWY[]_aaaaaaabbbcccdeeeeeeefhiiillllmmnnnnnnnnooooooprrsstttttttttttuuuuuuuwxxyyyyyy{}
+Hash Join||  ()..=_____aaaacccccddddeekknrrrrsssstu
+Hash Join||  ()..=_____accccegklmmnnooprsstuuy
+Hash Join||  ()..=_____accccegklmmnnooprsstuuy
+Hash|
+Hash|
+Hash|
+Limit|
+Nested Loop||  ()..=______acccccccddddeeeeeghikkmmmmnooooprrrrssssttuu
+Seq Scan|customer_demographics
+Seq Scan|gp_any__
+Seq Scan|gp_any__
+Sort|
+-- query11
+Aggregate|
+Aggregate|
+Append|
+Custom Scan|
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______abbcccceeeeeikklllmmmooorrrsssssssstttuuuww
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim
+Seq Scan|date_dim
+Sort|
+-- query12
+Aggregate|
+Custom Scan|item|   ''(()),,::=ABEMNY[]_aabcccceeeghiiklnnooooprrrsstty{}
+Custom Scan|web_sales
+Hash Join||  ()..=_______aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_____abeeeeeiiiikklmmmssssstttww
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Sort|
+Sort|
+Sort|
+WindowAgg|
+-- query13
+Aggregate|
+Custom Scan|
+-- query14
+Aggregate|
+Aggregate|
+Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
+Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
+Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+Sort|
+-- query15
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query16
+Aggregate|
+Custom Scan|catalog_returns
+Custom Scan|catalog_sales
+Custom Scan|catalog_sales
+Custom Scan|customer_address|  ''()::=AP_aaabccehprstt
+Hash Join||  ()..=______aaaaccccddddddeeehikkmoprrrrsssssssssstu
+Hash Join||  ()..=____bbccccddeeeemmnnoorrrrrrrrssuu
+Hash Join||  ()..=____bbccccddeeeemmnnoorrrrrrssssuu|  ()..<>____aacccceeeehhkkoorrssssssssuuww
+Hash|
+Hash|
+Hash|
+Limit|
+Materialize|
+Nested Loop||  ()..=_______aaacccccccccceeeeeekkllllllnnnrrrssssttt
+Nested Loop||  ()..=______aaaccdddddeeehiikkmpsssssttt
+Seq Scan|call_center|        """"""""""''((())),,,,::::=ACCCCCNWWWWWY[]_aaaaaccceeiiiiiiiiiillllllllllmmmmmnnnnnnnnnnnooooooooooosssssttttttttttuuuuuuxxyyyyyy{}
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Sort|
+Sort|
+-- query17
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query18
+Aggregate|
+Custom Scan|catalog_sales
+Custom Scan|customer_address|   ''(()),,,,,,::=AAAACGILMMNNNOTTY[]_aaabccehprstt{}
+Custom Scan|customer|   ''(()),,,,,::=ANY[]__bceeghhiimnnorrttt{}
+Custom Scan|item
+Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=______aaaacccccddddddeeeeekkmmnoorrrrrrrsssssssstttuuu
+Hash Join||  ()..=______aaabcccccceeeegikkllllmmmoooorrrssssssssttttuuu
+Hash Join||  ()..=______aaabcccccddddeeegikkllllmmooossssst
+Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
+Hash Join||  ()..=_____ccccccddddeeeekkmmmnooorrrsssttuu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|customer_demographics
+Seq Scan|customer_demographics|      ''''((()))::::==ADFNP___aaaaabbcccccddddeeeghhiimnnopprrrrrsstttuuy
+Seq Scan|date_dim|  ()=_adery
+Sort|
+Sort|
+-- query19
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query20
+Aggregate|
+Custom Scan|catalog_sales
+Custom Scan|item|   ''(()),,::=ABMNSY[]_aabccceghiikoooopprrrsssttuy{}
+Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Sort|
+Sort|
+Sort|
+WindowAgg|
+-- query21
+Custom Scan|
+Limit|
+Sort|
+-- query22
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query23
+Aggregate|
+Aggregate|
+Aggregate||       (((((())))))**....::>IP______aaaaaccceeeeeeeeiiiilllllmmnnnnoooppqrrrrrssssssssssssstttttuuuxy
+Aggregate||  ((())).>__ceeefiimmnnnqrssssttttuu
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|catalog_sales
+Custom Scan|customer
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=_________abbbcccceeeeeeikklllmmmooorrrsssssssssssttttuuuww
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=________aaabbcccccceeeeegikkllllmmmoooorrrssssssssssstttttuuu
+Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=_______abeeeeeeefiiikklmmmnqrssssssssttttuww
+Hash Join||  ()..=______aaacceeeeeefgiiikkllmmmnoqrsssssssstttttu
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+-- query24
+Aggregate|
+Aggregate|
+Aggregate||   ((()))..>IP_aaacdeeeiilllmnnnopprssssttux
+CTE Scan|
+CTE Scan||  ''()::=_aaaabccehiilmnoopqrrru
+Custom Scan|
+Sort|
+-- query25
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query26
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query27
+Aggregate|
+Custom Scan|item
+Custom Scan|store_sales
+Custom Scan|store|   ''(()),,,,,::=ANNNNNNNTTTTTTY[]_aabcehprsstt{}
+Hash Join||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Hash|
+Limit|
+Nested Loop||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Nested Loop||  ()..=______aaccccddddeeeeeeghikklmmmmoooooprrrsssssssssttu
+Nested Loop||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Seq Scan|customer_demographics|          ''''''(((())))::::::===AADDMNNSW_____aaaaaaaaabbbccccccccddddddeeeeghhhiilmnnnooppprrrrrrssssttttttuuuy
+Seq Scan|date_dim|  ()=_adery
+Sort|
+Sort|
+-- query28
+Custom Scan|
+Limit|
+-- query29
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query30
+Aggregate|
+Aggregate|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|customer
+Custom Scan|customer_address|  ''()::=AR_aaabccehprstt
+Hash Join||  ()..=____cccccceeekkmmmooorrrrrssssstttttuuu
+Hash|
+Limit|
+Nested Loop||        (((((())))))*.....=>ADN______aaaaacccccccceeeegllnnoorrrrrrrrrrrrssttttttttttttttttttuuv
+Nested Loop||  ()..=______aaaacccccddddddeeeeekkmmnoorrrrrrrsssssssstttuuu
+Sort|
+Sort|
+Sort|
+-- query31
+Custom Scan|
+Sort|
+-- query32
+Aggregate|
+Custom Scan|
+Limit|
+-- query33
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+Sort|
+Sort|
+Sort|
+-- query34
+Custom Scan|
+Sort|
+-- query35
+Aggregate|
+Aggregate|
+Aggregate|
+Custom Scan|customer
+Custom Scan|customer_address
+Hash Join||  ()..=______acccccccddddeeeeeghikkmmmmnooooprrrrssssttuu
+Hash Join||  ()..=_____aaaacccccddddeekknrrrrsssstu
+Hash Join||  ()..=_____accccegklmmnnooprsstuuy
+Hash Join||  ()..=_____accccegklmmnnooprsstuuy
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|customer_demographics
+Seq Scan|gp_any__
+Seq Scan|gp_any__
+Sort|
+-- query36
+Aggregate|
+Custom Scan|item
+Custom Scan|store_sales
+Custom Scan|store|   ''(()),,,,,,,::=ANNNNNNNNNTTTTTTTTY[]_aabcehprsstt{}
+Hash Join||  ()..=______aaadddddeeeekklloorssssssssttt
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Limit|
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Seq Scan|date_dim|  ()=_adery
+Sort|
+Sort|
+WindowAgg|
+-- query37
+Custom Scan|catalog_sales
+Custom Scan|inventory|      ((()))<==>ADN______aaaaddhhiiiinnnnnnnnooqqttttuuvvyy
+Custom Scan|item|           ''''''((((())))),,,::::::<===>AAADDNNNY[]______aacccccccdeeeeeeeefgiiiiiiiiimmmnnnnnnpprrrrrrrrrttttuuuuu{}
+Group|
+Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
+Hash Join||  ()..=_____aaadddddeeeeiiikkmnnnorssttttvvy
+Hash|
+Hash|
+Limit|
+Materialize|
+Nested Loop||  ()..=____eeeeiiiiiikkmmmnnnorssttttvvy
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Sort|
+-- query38
+Aggregate|
+Custom Scan|catalog_sales
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaabcccccceeeegikkllllmmmoooorrrssssssssttttuuu
+Hash Join||  ()..=_______abbcccceeeeeikklllmmmooorrrsssssssstttuuuww
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+SetOp|
+SetOp|
+Sort|
+Sort|
+Sort|
+Unique|
+Unique|
+Unique|
+-- query39
+Aggregate||                                                       """"""""""""''''''''''''''''''((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))),,,,,,,,,,,,,,,................./::::::::::::::::::::::::>AAAAACCCCCDDDDDEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEHHHHHHHHHHLLLLLLLLLLLNNNNNNNNNNNNNNNNNNSSSSSSSSSSTTTTTUUUWWWWW_______________aaaaaaaaaaaaaaaaabbbbbbbbbcccccccccccccccccccccccccccccdddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllllllllmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnooppppppqqqrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrsssssssssssssssssssssssssttttttttttttttttttuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvvvvvvvvvvvvvvvvvvvvvvvvvv
+CTE Scan||  ()=_dmoy
+CTE Scan||  ()=_dmoy
+Custom Scan|
+Hash Join||      ((()))....==ADN________aaeeeeeehhiiiiiiiikkkkmmnnnnoorrssssssttuuvvvvwwww
+Hash|
+Sort|
+-- query40
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query41
+Aggregate|
+Custom Scan|item|                                                                                                                                                                                                                                    ''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))).//::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::=========================================================AAAAAAAAAAAAAAAAAAAAAAAAAAABBBCCCDDDDDDDDDDDDDDDDDDDDDDDDDDDEGLMMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOPPRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRTTWWWW__________________________________________________________aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeefffffgggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkklllllllllllllllllllllllllllllllllllmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppqrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrssssssssssssssssssssssssssssssssssssssssssssstttttttttttttttttttttttttttttttttttttuuuuuuuuuuuuuuuuuuuuuuuuuvwxxxyyyyyyyyyyyyyyyzzzzzzzzzzzzzzzzz
+Custom Scan|item|           ((((()))))<==>>AADDNNPS_____aaaaabccddeffiiiilmmnnnprttuuux
+Limit|
+Sort|
+Unique|
+-- query42
+Aggregate|
+Custom Scan|item|  ()=__aadegiimnr
+Custom Scan|store_sales
+Hash Join||  ()..=______aaadddddeeeekklloorsssssssstttt
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Sort|
+Sort|
+-- query43
+Aggregate|
+Custom Scan|store_sales
+Custom Scan|store|  ''()-::=__ceeffgimmnorssttu
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash|
+Incremental Sort|
+Limit|
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Seq Scan|date_dim|  ()=_adery
+Sort|
+-- query44
+Aggregate|
+Aggregate|
+Aggregate||              ""''((((((((()))))))))*,,..::::>ACDEEEEEEHHILLLNNNNPSSTUW___aaaaabcccccdeeeeeegiiiiiiiiiikllllmmmmmmmnnnnnnnnopppqrrrrrrrrsssttttuuuuuuuvx
+Aggregate||              ""''((((((((()))))))))*,,..::::>ACDEEEEEEHHILLLNNNNPSSTUW___aaaaabcccccdeeeeeegiiiiiiiiiikllllmmmmmmmnnnnnnnnopppqrrrrrrrrsssttttuuuuuuuvx
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|item
+Custom Scan|item
+Hash Join||  ()..=___eeiiiikkmmssttv
+Hash Join||  ()..=___eeiiiikkmmssttv
+Hash|
+Hash|
+Limit|
+Merge Join|
+Sort|
+Sort|
+Sort|
+Sort|
+Subquery Scan|
+Subquery Scan|
+Subquery Scan|
+Subquery Scan|
+WindowAgg|
+WindowAgg|
+-- query45
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query46
+Aggregate|
+Custom Scan|customer
+Custom Scan|customer_address
+Custom Scan|customer_address
+Custom Scan|store_sales
+Custom Scan|store|   ''((())),,,,::::=AFFFMMNY[]_aaaaacddeeeeeiiiiiiiiirrrstttttvvvwwwwwxxyyy{}
+Hash Join||  ()..=______aacdddddeeeeeeghhhhhikkllmmmooooooprrssssssssstu
+Hash|
+Limit|
+Nested Loop||      ((((()))))....::::<=>ADN__________aaaaaaaacccccccccccddddddddddeeeeeeeeeiikkmmnnnoorrrrrrrrrrrrrsssssssstttttttttttuuuuuxxyy
+Nested Loop||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Nested Loop||  ()..=______aaaaaccddddddeeeeekklmoorrrrrssssssssssssttu
+Nested Loop||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Seq Scan|date_dim|        ''''((((())))),,,::::==AAADNNNYY[[]]__adddeeeeeggiinnorrrttwy{{}}
+Seq Scan|household_demographics|      ((()))==OR____cccdddeeehhhilnnoopttuuv
+Sort|
+Sort|
+-- query47
+Aggregate|
+CTE Scan|
+CTE Scan|
+CTE Scan||                       ''''(((((((())))))))-./::::::=>>>AAACDDDEEEEEEHHLLLNNNNNNSSTUW__________aaaaaaaaaaabcccdeeeeeeeeegggghhhhiiilllllllllmmmmmmmmnnnnnnnoooorrrrssssssssssssttttuuuuvvvvyyyyy
+Custom Scan|item
+Custom Scan|store
+Custom Scan|store_sales
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash Join||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Hash|
+Hash|
+Hash|
+Limit|
+Materialize|
+Materialize|
+Merge Join||    (())+..=_aglnnrrvv
+Merge Join||    (())-..=_adelnnrrvv
+Seq Scan|date_dim|                  (((((((())))))))=====AADDNNOORR_____aaadddddeeemmoorrryyyyy
+Sort|
+Sort|
+WindowAgg|
+WindowAgg|
+-- query48
+Aggregate|
+Custom Scan|
+-- query49
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Incremental Sort|
+Limit|
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+Subquery Scan|
+Subquery Scan|
+Subquery Scan|
+Subquery Scan||      ((()))..<<==OR__aaaaaacccceeggkkllnnnnoorrrrrrtttuuy
+Subquery Scan||      ((()))..<<==OR__aabbcceeeekknnnnrrrrrrtuuwwy
+Subquery Scan||      ((()))..<<==OR__aacceeeekknnnnoorrrrrrrrsstttuuy
+Unique|
+WindowAgg|
+WindowAgg|
+WindowAgg|
+WindowAgg|
+WindowAgg|
+WindowAgg|
+-- query50
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query51
+Aggregate|
+Aggregate|
+Custom Scan|store_sales|   ()ILLNNOSTU__eikmssst
+Custom Scan|web_sales|   ()ILLNNOSTU__eikmsstw
+Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaaabddddddeeeeeikkllmosssssstttww
+Hash|
+Hash|
+Limit|
+Merge Join|
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Sort|
+Sort|
+Sort|
+Subquery Scan||  ()..>__aabcceeeeiillmmorstttuuuuvvwyy
+WindowAgg|
+WindowAgg|
+WindowAgg|
+-- query52
+Aggregate|
+Custom Scan|item|  ()=__aadegiimnr
+Custom Scan|store_sales
+Hash Join||  ()..=______aaadddddeeeekklloorsssssssstttt
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Sort|
+Sort|
+-- query53
+Custom Scan|
+Limit|
+Sort|
+-- query54
+Aggregate|
+Aggregate|
+Custom Scan|store
+Custom Scan|store_sales
+Hash Join||      ((((()))))....::::==ADN__________aaaaaabbcccccceeeeeeggnnoooopprrssssssssttttttttttttttuuxxyy
+Hash Join||  ()..=________aabcccceeeegkklmmoooprrrssssssssssttttuu
+Hash|
+Hash|
+Incremental Sort|
+Limit|
+Nested Loop||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Seq Scan|date_dim|        ((((()))))..<==>ADIINPP______aaccddeeeehhiillllmmnnnnnnooooppqqrrssttttxx
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Seq Scan|gp_bcast__
+Sort|
+Sort|
+Sort|
+Sort|
+Subquery Scan|
+Unique|
+Unique|
+-- query55
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query56
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+Sort|
+Sort|
+Sort|
+-- query57
+Aggregate|
+CTE Scan|
+CTE Scan|
+CTE Scan||                       ''''(((((((())))))))-./::::::=>>>AAACDDDEEEEEEHHLLLNNNNNNSSTUW__________aaaaaaaaaaabcccdeeeeeeeeegggghhhhiiilllllllllmmmmmmmmnnnnnnnoooorrrrssssssssssssttttuuuuvvvvyyyyy
+Custom Scan|catalog_sales
+Custom Scan|item
+Hash Join||  ()..=________aaaaaacccccccccceeeeeeegkkllllllllnnnorrrssssstttt
+Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
+Hash|
+Hash|
+Hash|
+Limit|
+Materialize|
+Materialize|
+Merge Join||    (())+..=_aglnnrrvv
+Merge Join||    (())-..=_adelnnrrvv
+Seq Scan|call_center
+Seq Scan|date_dim|                  (((((((())))))))=====AADDNNOORR_____aaadddddeeemmoorrryyyyy
+Sort|
+Sort|
+WindowAgg|
+WindowAgg|
+-- query58
+Aggregate|
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|catalog_sales
+Custom Scan|item
+Custom Scan|item
+Custom Scan|item
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=______aaaaddddddddeeeeiimmtttt
+Hash Join||  ()..=______aaaaddddddddeeeeiimmtttt
+Hash Join||  ()..=______aaaaddddddddeeeeiimmtttt
+Hash Join||  ()..=______aaacceeeegiiiikkllmmmossssstttt
+Hash Join||  ()..=______abeeeeeiiiikklmmmssssstttww
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim|   (()).=IP___acdeeeeikllnnopqrstwx
+Seq Scan|date_dim|   (()).=IP___acdeeeeikllnnopqrstwx
+Seq Scan|date_dim|   (()).=IP___acdeeeeikllnnopqrstwx
+Seq Scan|date_dim|  ''()--::=_aadddeett
+Seq Scan|date_dim|  ''()--::=_aadddeett
+Seq Scan|date_dim|  ''()--::=_aadddeett
+Sort|
+Sort|
+Sort|
+Sort|
+-- query59
+Aggregate|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|store
+Custom Scan|store
+Hash Join||        (((())))-....==ADN__________dddddeeeeeeeeeeiikkooooqqrrrrssssssssssttttwww
+Hash Join||  ()..=______dddeeeeeekkqqsssswww
+Hash Join||  ()..=______eeekkooorrrsssssssssstttw
+Hash Join||  ()..=____dddeeeeeekkqqsssswww
+Hash Join||  ()..=____eeekkooorrrsssssssssstttw
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Sort|
+-- query60
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+Sort|
+Sort|
+Sort|
+-- query61
+Custom Scan|
+Limit|
+Sort|
+-- query62
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query63
+Aggregate|
+Custom Scan|item|                                     """"""""""""""""########''''''''''''((((((((((((((())))))))))))))),,,,,,,,,,,,,,,,-::::::::::::======AAAAAAAAAABCDDDDEMMNNNNNNNNNNORWYYYYYY[[[[[[]]]]]]______aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbccccccccccccccccccccccccddddeeeeeeeeeeeeeeeeeeeefffgggggggggggghhhhhhhhhhhhiiiiiiiiiiiiiiiiikklllllllllllllllllllllllmmmmmmmmmmmmmnnnnnnnnnnnooooooooooooooooooooopppppppppppppppprrrrrrrrrrrrrrrrrrrrrrrrrrrrssssssssssssssssssssttttttttttuuuvxxyy{{{{{{}}}}}}
+Custom Scan|store
+Custom Scan|store_sales
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash|
+Incremental Sort|
+Limit|
+Nested Loop||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Seq Scan|date_dim|   ''(()),,,,,,,,,,,::=ANY[]__deeeghimnnoqrstt{}
+Sort|
+Subquery Scan||               ''((((()))))-...../::::>>ACDEEEEEEHHLLLNNNNSSTUW_______aaaaaaaabcceeeeeeggghhhiilllllllmmmmmmmmmmnnnnnooopppprrsssssssssstttttttuuuvvvyyy
+WindowAgg|
+-- query64
+Aggregate|
+Aggregate||    ''(((())))*..::>__accceeeeiikmmmmmnnorrssssssttuuu
+CTE Scan|
+CTE Scan||  ()=aersy
+CTE Scan||  ()=aersy
+Custom Scan|
+Custom Scan|customer
+Custom Scan|customer_address
+Custom Scan|customer_address
+Custom Scan|item|                   ''''''''''((((((())))))),,,,,::::::::::<<=====>>AAAAADDDDNNNNNY[]_________aaaabbccccccccccccccceeeeeeeeeeeeeeghhiiiiiiiiiiiiiiikllllmmmmmnnnnnnnnnnnooopppppprrrrrrrrrrrrrrrrrrrsstttttuuuuuuuuuwy{}
+Custom Scan|store
+Custom Scan|store_returns
+Custom Scan|store_sales
+Hash Join||  ()..=______aaaccddddeeeefikklmorrssssssttttu
+Hash Join||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
+Hash Join||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
+Hash Join||  ()..=______aaccddddeeefhiikkmooprrssssstttttu
+Hash Join||  ()..=______cceeeeiiikkmmnorrrrsssssssttttuu
+Hash Join||  ()..=_____aaaaccccdddddeeekkmnorrrrrsssssttuu
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash Join||  ()..=_____cccddddeeeehhhkkmmmnooorrrsssttuu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Incremental Sort|
+Nested Loop||              ((((((()))))))........::::<====AAADDDNNN______aacccccccccceeeeeeeeeeiiiikkmmmmnnnnoooopprrrrssssssssssssssttttttttttttxxzz
+Nested Loop||      ((()))....<=>ADN_________aaaaaaacccccccddddddddeeeeiikklllmmmmooorrrssssssssssstttttttuu
+Nested Loop||      ((()))....==ADN___________aabbcceeeeeeeeeeeeeiiiiiikkkkllmmmmmnnnooorrrrrrrrssssssssssssssstttttttttttuuu
+Nested Loop||  ()..=______aaadddddeeeekklloorssssssssttt
+Nested Loop||  ()..=_____aaaaacdddddeeekklorrrssssssssst
+Nested Loop||  ()..=_____addddeeeehhhkklmmooorssssssst
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Nested Loop||  ()..=_____aeeikklmmmnoooooooopppprrrrssssssstt
+Nested Loop||  ()..=_____ccccccddddeeeekkmmmnooorrrsssttuu
+Nested Loop||  ()..=_____eeeeeiiiikkmmmnorrrrssssstttttu
+Seq Scan|customer_demographics
+Seq Scan|customer_demographics
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|household_demographics
+Seq Scan|household_demographics
+Seq Scan|income_band
+Seq Scan|income_band
+Seq Scan|promotion
+Sort|
+Sort|
+-- query65
+Custom Scan|
+Limit|
+Sort|
+-- query66
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+Custom Scan|catalog_sales
+Custom Scan|web_sales
+Hash Join||  ()..=_________aaaccdddeeeeghhhiiikkllmmmmoooopppssssssssst
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaccddeeeegiiiikklllmmmmoossssssttttt
+Hash Join||  ()..=________abdddeeeeehhhiiikklmmmmooopppsssssssssww
+Hash Join||  ()..=_______aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_______abddeeeeeiiiikkllmmmmossssssttttww
+Hash Join||  ()..=______aaaaaacceeeeeeeghhhkklloooorrrsssssssstuuuwwww
+Hash Join||  ()..=_____aaaabeeeeeeeehhhkklooorrrssssssssuuuwwwwww
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|  ()=_adery
+Seq Scan|date_dim|  ()=_adery
+Seq Scan|ship_mode|   ''(()),::=AABBDEEILLNNNOORSTUXY[]_aabccehimprrrrs{}
+Seq Scan|ship_mode|   ''(()),::=AABBDEEILLNNNOORSTUXY[]_aabccehimprrrrs{}
+Seq Scan|time_dim|      ((()))<==>ADN__eeiimmtttt
+Seq Scan|time_dim|      ((()))<==>ADN__eeiimmtttt
+Seq Scan|warehouse
+Seq Scan|warehouse
+Sort|
+Sort|
+Sort|
+-- query67
+Aggregate|
+Custom Scan|item
+Custom Scan|store
+Custom Scan|store_sales
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Incremental Sort|
+Limit|
+Materialize|
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Sort|
+Subquery Scan|
+WindowAgg|
+-- query68
+Aggregate|
+Custom Scan|customer
+Custom Scan|customer_address
+Custom Scan|customer_address
+Custom Scan|store_sales
+Custom Scan|store|   ''((())),::::=AFMNY[]_aacdeeeiiiirstttttvwwxxyy{}
+Hash Join||  ()..=______aacdddddeeeeeeghhhhhikkllmmmooooooprrssssssssstu
+Hash|
+Limit|
+Nested Loop||      ((((()))))....::::<=>ADN__________aaaaaaaacccccccccccddddddddddeeeeeeeeeiikkmmnnnoorrrrrrrrrrrrrsssssssstttttttttttuuuuuxxyy
+Nested Loop||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Nested Loop||  ()..=______aaaaaccddddddeeeeekklmoorrrrrssssssssssssttu
+Nested Loop||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Seq Scan|date_dim|           ''((((())))),,::<===>AAADDNNNY[]___adddddeeegimmnoorrty{}
+Seq Scan|household_demographics|      ((()))==OR____cccdddeeehhhilnnoopttuuv
+Sort|
+Sort|
+-- query69
+Aggregate|
+Aggregate|
+Custom Scan|catalog_sales
+Custom Scan|customer
+Custom Scan|customer_address|   ''(()),,::=AEILMNTXY[]_aaabccehprstt{}
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=_______aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=______aaacccccceeeghikkllmmoooprrsssssssstttuu
+Hash Join||  ()..=______abbcccceeeeikklllmmoorrsssssssttuuww
+Hash Join||  ()..=______acccccccddddeeeeeghikkmmmmnooooprrrrssssttuu
+Hash Join||  ()..=_____aaaacccccddddeekknrrrrsssstu
+Hash Join||  ()..=_____accccegklmmnnooprsstuuy
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|customer_demographics
+Seq Scan|date_dim|          (((())))<===>AADDNN___adddemmooryyy
+Seq Scan|date_dim|          (((())))<===>AADDNN___adddemmooryyy
+Seq Scan|gp_any__
+Sort|
+-- query70
+Aggregate|
+Aggregate|
+Custom Scan|store
+Custom Scan|store
+Custom Scan|store_sales
+Custom Scan|store_sales
+Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=______aaadddddeeeekklloorssssssssttt
+Hash|
+Hash|
+Incremental Sort|
+Limit|
+Materialize|
+Materialize|
+Materialize|
+Nested Loop||  ()..=_______aeeeeekkloooorrrrssssssssssstttt
+Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Nested Loop||  ()..=__aaeeemoprssssstttttt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Sort|
+Sort|
+Sort|
+Sort|
+Subquery Scan|
+Unique|
+WindowAgg|
+WindowAgg|
+-- query71
+Aggregate|
+Custom Scan|
+Sort|
+-- query72
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query73
+Custom Scan|
+Sort|
+-- query74
+Aggregate|
+Aggregate|
+Append|
+Custom Scan|
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______abbcccceeeeeikklllmmmooorrrsssssssstttuuuww
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|   ''(()),::=ANY[]_adeeeginrrty{}
+Seq Scan|date_dim|   ''(()),::=ANY[]_adeeeginrrty{}
+Sort|
+Sort|
+-- query75
+Aggregate|
+Append|
+CTE Scan||  ()=_adery
+CTE Scan||  ()=_adery
+Custom Scan|catalog_returns
+Custom Scan|catalog_sales
+Custom Scan|item|  ''()::=S_aabcceghioopprrrstty
+Custom Scan|item|  ''()::=S_aabcceghioopprrrstty
+Custom Scan|item|  ''()::=S_aabcceghioopprrrstty
+Custom Scan|store_returns
+Custom Scan|store_sales
+Custom Scan|web_returns
+Custom Scan|web_sales
+Hash Join||      ((()))....==ADN____________aaaaaaaaaabbccccccccddeeeeeeeeeeggggiikkllllllmmmmnnnnoooooorrrrrrrrrrrrssssssssssttttttttuuuu
+Hash Join||      ((()))....==ADN____________aabbbbbbddeeeeeeeeeeeeeeiikkllmmmmnnnnoorrrrrrrrrrrrssssssssssttttuuuuwwwwwwww
+Hash Join||      ((()))....==ADN____________aabbcceeeeeeeeeeeeeeiiiikkkkllmmmmnnnnoooorrrrrrrrrrrrssssssssssssssssssttttttttttttuuuu
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=______abeeeeeiiiikklmmmssssstttww
+Hash Join||  ()..=______aeeeeeiiiikklmmmorssssssstttt
+Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Nested Loop||                    ((((((((((())))))))))),,.........../::::<====AAAADDDDNNNN____________________________aaaaaaaaaaaabbcccccccccccccccddddddddddeeeeeeeeeeeffggiiiiiiiiiiiiiiiiiillllmmmmnnnnnnnnooppppprrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrssssssssttttttuuuuuuuuuvvvvvyyyyyyyyyyyy
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Sort|
+Sort|
+Unique|
+-- query76
+Aggregate|
+Append|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+-- query77
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|catalog_returns
+Custom Scan|catalog_sales
+Custom Scan|store
+Custom Scan|store
+Custom Scan|store_returns
+Custom Scan|store_sales
+Custom Scan|web_returns
+Custom Scan|web_sales
+Hash Join||  ()..=_________aaabbbbeeeeeeeegggkknpppprrrssstuwwwwww
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaaaccddddddeeeeeegikklmnnorrrrrsssttttttuu
+Hash Join||  ()..=________aaaabbbbeeeeeeeegggkklppppssssswwwwww
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=________aaaddddddeeeeeeeikkmnnorrrrrrsssssttttttuu
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=______eeeeekknoooorrrrrrrssssssssstttttu
+Hash Join||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Nested Loop|
+Nested Loop||  ()..=________aaabddddddeeeeeeeikkmnnrrrrrssstttttuuww
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|web_page
+Seq Scan|web_page
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+Sort|
+-- query78
+Aggregate|
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|catalog_returns
+Custom Scan|catalog_sales
+Custom Scan|store_returns
+Custom Scan|store_sales
+Custom Scan|web_returns
+Custom Scan|web_sales
+Hash Join||      ((()))....==ADN____________aaaaaaaaaabbccccccccddeeeeeeeeeeggggiikkllllllmmmmnnnnoooooorrrrrrrrrrrrssssssssssttttttttuuuu
+Hash Join||      ((()))....==ADN____________aabbbbbbddeeeeeeeeeeeeeeiikkllmmmmnnnnoorrrrrrrrrrrrssssssssssttttuuuuwwwwwwww
+Hash Join||      ((()))....==ADN____________aabbcceeeeeeeeeeeeeeiiiikkkkllmmmmnnnnoooorrrrrrrrrrrrssssssssssssssssssttttttttttttuuuu
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaaabddddddeeeeeikkllmosssssstttww
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Sort|
+-- query79
+Custom Scan|
+Limit|
+Sort|
+-- query80
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Append|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
+Limit|
+Sort|
+Sort|
+Sort|
+Sort|
+-- query81
+Aggregate|
+Aggregate|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|customer
+Custom Scan|customer_address|  ''()::=NT_aaabccehprstt
+Hash Join||  ()..=______aaaacccccddddddeeeeekkmmnoorrrrrrrsssssssstttuuu
+Hash Join||  ()..=____cccccceeekkmmmooorrrrrssssstttttuuu
+Hash|
+Hash|
+Limit|
+Materialize|
+Nested Loop||        (((((())))))*.....=>ADN______aaaaacccccccceeeegllnnoorrrrrrrrrrrrssttttttttttttttttttuuv
+Sort|
+Sort|
+Sort|
+-- query82
+Custom Scan|inventory|      ((()))<==>ADN______aaaaddhhiiiinnnnnnnnooqqttttuuvvyy
+Custom Scan|item|           ''''''((((())))),,,::::::<===>AAADDNNNY[]______aacccccccdeeeeeeeefgiiiiiiiiimmmnnnnnnpprrrrrrrrrttttuuuuu{}
+Custom Scan|store_sales
+Group|
+Hash Join||  ()..=_____aaadddddeeeeiiikkmnnnorssttttvvy
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Limit|
+Materialize|
+Nested Loop||  ()..=____eeeeiiiiiikkmmmnnnorssttttvvy
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Sort|
+-- query83
+Aggregate|
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|catalog_returns
+Custom Scan|item
+Custom Scan|item
+Custom Scan|item
+Custom Scan|store_returns
+Custom Scan|web_returns
+Hash Join||  ()..=________aaaaaccddddddeeeeeegikklmnnorrrrrsssttttttuu
+Hash Join||  ()..=________aaabddddddeeeeeeeikkmnnrrrrrssstttttuuww
+Hash Join||  ()..=________aaddddddeeeeeeeeiikkmmqqssttww
+Hash Join||  ()..=________aaddddddeeeeeeeeiikkmmqqssttww
+Hash Join||  ()..=________aaddddddeeeeeeeeiikkmmqqssttww
+Hash Join||  ()..=_______aaaddddddeeeeeeeikkmnnorrrrrrsssssttttttuu
+Hash Join||  ()..=______aaaaddddddddeeeeiimmtttt
+Hash Join||  ()..=______aaaaddddddddeeeeiimmtttt
+Hash Join||  ()..=______aacceeeegiiiikklmmmnorrrssstttttu
+Hash Join||  ()..=______beeeeeiiiikkmmmnrrrsssttttuww
+Hash Join||  ()..=_____aaaaddddddddeeeeiimmtttt
+Hash Join||  ()..=_____eeeeeiiiikkmmmnorrrrssssstttttu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim
+Seq Scan|date_dim|   ''(()),,------::=ANY[]_aadddeett{}
+Seq Scan|date_dim|   ''(()),,------::=ANY[]_aadddeett{}
+Seq Scan|date_dim|   ''(()),,------::=ANY[]_aadddeett{}
+Sort|
+Sort|
+Sort|
+Sort|
+-- query84
+Custom Scan|
+Limit|
+Sort|
+-- query85
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query86
+Aggregate|
+Custom Scan|item
+Custom Scan|web_sales
+Hash Join||  ()..=______aaabdddddeeeekkllossssssttww
+Hash Join||  ()..=_____abeeeeeiiiikklmmmssssstttww
+Hash|
+Hash|
+Limit|
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Sort|
+Sort|
+WindowAgg|
+-- query87
+Aggregate|
+Custom Scan|catalog_sales
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|store_sales
+Custom Scan|web_sales
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaabcccccceeeegikkllllmmmoooorrrssssssssttttuuu
+Hash Join||  ()..=_______abbcccceeeeeikklllmmmooorrrsssssssstttuuuww
+Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+SetOp|
+SetOp|
+Sort|
+Sort|
+Sort|
+Unique|
+Unique|
+Unique|
+-- query88
+Custom Scan|
+-- query89
+Custom Scan|
+Limit|
+Sort|
+-- query90
+Aggregate|
+Aggregate|
+Custom Scan|
+Custom Scan|
+Limit|
+Result|
+-- query91
+Aggregate|
+Custom Scan|
+Sort|
+-- query92
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query93
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query94
+Aggregate|
+Custom Scan|customer_address|  ''()::=KO_aaabccehprstt
+Custom Scan|web_returns
+Custom Scan|web_sales
+Custom Scan|web_sales
+Hash Join||  ()..=______bbbeeeeeeiiikkssssssstttwwwww
+Hash Join||  ()..=____bbddeeeemmnnoorrrrrrssssuuwwww|  ()..<>____aaeeeehhkkoorrssssssssuuwwwwww
+Hash|
+Hash|
+Limit|
+Nested Loop||  ()..=______aaaaccddddddeeehikkmoprrrrsssssssssstuww
+Nested Loop||  ()..=______aaadddddeeehiikkmpssssstttww
+Nested Loop||  ()..=____bbddeeeemmnnoorrrrrrrrssuuwwww
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|web_site|  ''()::=__aaabbcceehimmnnoppprrwy
+Sort|
+Sort|
+-- query95
+Aggregate|
+CTE Scan|
+CTE Scan|
+Custom Scan|customer_address|  ''()::=AV_aaabccehprstt
+Custom Scan|web_returns
+Custom Scan|web_sales
+Custom Scan|web_sales
+Custom Scan|web_sales
+Hash Join||  ()..=_______bbbddeeeeeehmmnnnoorrrrrrrrrssstuuuwwwww
+Hash Join||  ()..=______bbbeeeeeeiiikkssssssstttwwwww
+Hash Join||  ()..=_____bbbddeeeeeemmnnnoorrrrrrrrrssstuuuwwww
+Hash Join||  ()..=_____bbddeeeehmmnnoorrrrrrssssuuwwwww
+Hash Join||  ()..=_____bbddeeeemmnnoorrrrrrssssuuwwww|  ()..<>_____aaeeeehhkkoorrssssssssuuwwwwww
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
+Materialize|
+Nested Loop||  ()..=______aaaaccddddddeeehikkmoprrrrsssssssssstuww
+Nested Loop||  ()..=______aaadddddeeehiikkmpssssstttww
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Seq Scan|web_site|  ''()::=__aaabbcceehimmnnoppprrwy
+Sort|
+Sort|
+-- query96
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query97
+Aggregate|
+CTE Scan|
+CTE Scan|
+Custom Scan|catalog_sales
+Custom Scan|store_sales
+Group|
+Group|
+Hash Join||  ()..=________aaaaaaccddddddeeeegikklllmoosssssstttt
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash|
+Hash|
+Limit|
+Materialize|
+Merge Join|
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
+Sort|
+Sort|
+-- query98
+Aggregate|
+Custom Scan|item|   ''(()),,::=AJMNSY[]_aabcceeeeghilnoopprrrrsttwyy{}
+Custom Scan|store_sales
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
+Hash|
+Hash|
+Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
+Sort|
+Sort|
+Sort|
+WindowAgg|
+-- query99
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
