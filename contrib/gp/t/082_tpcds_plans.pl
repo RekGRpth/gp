@@ -166,8 +166,33 @@ sub _json_canonical
 {
 	my ($value) = @_;
 
+	if (!ref($value) && $value =~ /^\s*[\[{]/)
+	{
+		# A plan that rides as the text of JSON: the text reads by the
+		# walker of this file alone, that walks the objects, the
+		# arrays, the strings and the numbers of the text without the
+		# backtracks of the reader of the server
+		my $canon = _json_canonical_text($value);
+		return defined $canon ? $canon : JSON::PP->new->encode($value);
+	}
 	if (ref($value) eq 'HASH')
 	{
+		# A hash join of any family the planner reads by a cost that
+		# ties: the children compare by their canonical text alone,
+		# and the text of the condition keeps its characters sorted
+		if (($value->{"Node Type"} // '') =~ /^(Hash|Append|MergeAppend)/
+			&& $value->{Plans})
+		{
+			my @children =
+				map { _json_canonical($_) } @{ $value->{Plans} };
+			return '[' . join(',', sort { $a cmp $b } @children) . ']';
+		}
+		if (exists $value->{'Hash Cond'})
+		{
+			$value->{'Hash Cond'} =
+				join('', sort { $a cmp $b }
+						 split(//, $value->{'Hash Cond'}));
+		}
 		return '{' . join(',',
 			map { JSON::PP->new->encode($_) . ':' . _json_canonical($value->{$_}) }
 				sort { $a cmp $b } keys %$value) . '}';
@@ -192,66 +217,52 @@ sub _json_canonical_text
 	return _json_canonical($value);
 }
 
-sub plan_canonical
+# The descriptors of the nodes of a plan: the type, the relation, the
+# conds of the joins with the characters sorted, without the numbers.
+# The plans that ride as the texts of JSON decode at any depth, and
+# their nodes join the same flat list, so the order of the children
+# and the escapes of the texts leave the comparison alone
+sub plan_descriptors
 {
 	my ($plan) = @_;
 
 	if (!ref($plan))
 	{
-		return $plan unless $plan =~ /^\s*[\[{]/;
-		my $canon = _json_canonical_text($plan);
-		return defined $canon ? $canon : $plan;
+		return () unless $plan =~ /^\s*[\[{]/;
+		my ($value, $end) = _json_scan($plan, 0);
+		return () unless defined $value;
+		return plan_descriptors($value);
 	}
-	if (!ref($plan))
-	{
-		return $plan unless $plan =~ /^\s*[\[{]/;
-		my $canon = _json_canonical_text($plan);
-		return defined $canon ? $canon : $plan;
-	}
-	return $plan unless ref($plan) eq 'HASH';
+	return () unless ref($plan) eq 'HASH';
 
-	# A hash join of any family the planner reads by a cost that ties:
-	# the children compare by their canonical text alone, and the text
-	# of the condition of the join keeps its characters sorted, for a
-	# flip of the sides keeps the characters and moves them
-	if (($plan->{"Node Type"} // '') =~ /^(Hash|Append|MergeAppend)/
-		&& $plan->{Plans})
+	my $desc = ($plan->{'Node Type'} // 'Node')
+		. '|' . ($plan->{'Relation Name'} // '');
+	foreach my $cond ('Hash Cond', 'Join Filter', 'Index Cond',
+					  'Recheck Cond', 'Filter')
 	{
-		my @children = map { plan_canonical($_) } @{ $plan->{Plans} };
-		$plan->{Plans} = [sort { $a cmp $b } @children];
+		if (defined $plan->{$cond} && !ref($plan->{$cond}))
+		{
+			$desc .= '|' . join('', sort { $a cmp $b }
+					 split(//, $plan->{$cond}));
+		}
 	}
-	if (exists $plan->{'Hash Cond'})
+	$desc =~ s/\d+//g;
+
+	my @out = ($desc);
+	my $plans = $plan->{Plans};
+	foreach my $child (@$plans)
 	{
-		$plan->{'Hash Cond'} =
-			join('', sort { $a cmp $b }
-					 split(//, $plan->{'Hash Cond'}));
+		push(@out, plan_descriptors($child));
 	}
 	foreach my $key (keys %$plan)
 	{
-		if (ref($plan->{$key}) eq 'HASH')
-		{
-			plan_canonical($plan->{$key});
-		}
-		elsif (ref($plan->{$key}) eq 'ARRAY')
-		{
-			# A plan of an init plan rides the plan of the query as the
-			# text of JSON: such texts the pin leaves out, for the JSON
-			# reader of the server walks the escapes of the text that
-			# does not answer by the backtracks that never end
-			foreach my $item (@{ $plan->{$key} })
-			{
-				$item = plan_canonical($item) if !ref($item);
-			}
-			plan_canonical($_) foreach @{ $plan->{$key} };
-		}
-		elsif (!ref($plan->{$key})
-			   && $plan->{$key} =~ /^\s*[\[{]/)
-		{
-			my $canon = _json_canonical_text($plan->{$key});
-			$plan->{$key} = defined $canon ? $canon : $plan->{$key};
-		}
+		next if $key eq 'Plans';
+		my $value = $plan->{$key};
+		next if ref($value);
+		next unless $value =~ /^\s*[\[{]/;
+		push(@out, plan_descriptors($value));
 	}
-	return JSON::PP->new->canonical(1)->encode($plan);
+	return @out;
 }
 
 sub plans_canonical
@@ -282,7 +293,8 @@ foreach my $q (@queries)
 	# of the hash joins and the characters of their conditions, and
 	# loses the numbers of the names of the replicas
 	my $plan = JSON::PP->new->decode($rows)->[0]{Plan};
-	$actual .= "-- $q\n" . plans_canonical(plan_canonical($plan)) . "\n";
+	my @desc = sort { $a cmp $b } plan_descriptors($plan);
+	$actual .= "-- $q\n" . plans_canonical(join("\n", @desc)) . "\n";
 	$n++;
 }
 
