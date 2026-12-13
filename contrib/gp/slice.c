@@ -829,6 +829,93 @@ gp_slice_scalarize(Query *parse)
 	 */
 }
 
+/*
+ * The bodies of the aggregate subqueries of the FROM list, each with a
+ * having that reads the answers the coordinator finishes, become the CTEs
+ * of the query: the machinery of the bodies of the CTEs answers each the
+ * way it answers the body of a CTE the query names, and the join of the
+ * query reads the small answers here.  A subquery the machinery of the
+ * joins does not take stays a derived table
+ */
+void
+gp_slice_subquery_cteify(Query *parse)
+{
+	ListCell   *lc;
+
+	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
+		parse->jointree == NULL || !IsA(parse->jointree, FromExpr) ||
+		parse->setOperations != NULL || parse->hasRowSecurity)
+		return;
+
+	foreach(lc, parse->jointree->fromlist)
+	{
+		RangeTblRef *ref = lfirst(lc);
+		RangeTblEntry *rte;
+		Query	   *sq;
+		CommonTableExpr *cte;
+		const char *name;
+		ListCell   *lc2;
+		bool		taken = false;
+
+		if (!IsA(ref, RangeTblRef))
+			continue;
+		rte = rt_fetch(ref->rtindex, parse->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->lateral || rte->self_reference || rte->inh)
+			continue;
+		sq = rte->subquery;
+		if (sq->commandType != CMD_SELECT || !sq->hasAggs ||
+			!sq->hasSubLinks || sq->groupClause == NIL ||
+			sq->groupingSets != NIL || sq->sortClause != NIL ||
+			sq->limitCount != NULL || sq->limitOffset != NULL ||
+			sq->setOperations != NULL || sq->cteList != NIL ||
+			sq->hasWindowFuncs || sq->distinctClause != NIL)
+			continue;
+
+		/*
+		 * The body the machinery of the joins takes: the aggregate the
+		 * combine of the coordinator finishes over the columns of the
+		 * segments, with the having of the query above it
+		 */
+		if (gp_slice_join_query(sq) == NULL)
+			continue;
+		if (rte->eref == NULL || rte->eref->aliasname == NULL)
+			continue;
+		name = rte->eref->aliasname;
+		foreach(lc2, parse->cteList)
+		{
+			CommonTableExpr *other = lfirst_node(CommonTableExpr, lc2);
+
+			if (strcmp(other->ctename, name) == 0)
+			{
+				taken = true;
+				break;
+			}
+		}
+		if (taken)
+			continue;
+		cte = makeNode(CommonTableExpr);
+		cte->ctename = pstrdup(name);
+		cte->ctequery = (Node *) sq;
+		cte->cterecursive = false;
+		cte->cterefcount = 1;
+		cte->aliascolnames = rte->eref->colnames;
+		cte->ctematerialized = CTEMaterializeDefault;
+		cte->location = -1;
+		parse->cteList = lappend(parse->cteList, cte);
+
+		/*
+		 * The reference reads the CTE of the list now: the place of the
+		 * entry in the range table and the names of the columns stand
+		 */
+		rte->rtekind = RTE_CTE;
+		rte->subquery = NULL;
+		rte->ctename = cte->ctename;
+		rte->ctelevelsup = 0;
+		rte->self_reference = false;
+	}
+}
+
 static Query *
 gp_slice_query_copy(Query *parse)
 {
