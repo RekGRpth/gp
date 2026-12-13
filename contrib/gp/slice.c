@@ -891,6 +891,7 @@ gp_slice_query_copy(Query *parse)
 
 static bool gp_slice_union_leaf(Query *query);
 static bool gp_slice_cte_body_setopish(Query *ctequery);
+static bool gp_slice_cte_referenced(Query *query, const char *ctename);
 static bool gp_slice_from_union_parent(Query *parse, Node *node);
 static CustomScan *gp_slice_make(Plan *src, Query *original, bool replicated,
 								 bool motion, List *sortClause);
@@ -5737,7 +5738,14 @@ gp_slice_cte_slices_query(Query *parse)
 
 		foreach_node(CommonTableExpr, cte, parse->cteList)
 		{
-			if (!list_member_int(consumed, i))
+			/*
+			 * The CTEs the query names no more ride no plan of their own:
+			 * the rewrite of a broadcast has taken their readers, and a
+			 * mark to materialize them would wait for a scan that never
+			 * comes and break the numbers of the scans that do
+			 */
+			if (!list_member_int(consumed, i) &&
+				gp_slice_cte_referenced(parse, cte->ctename))
 				cte->ctematerialized = CTEMaterializeAlways;
 			i++;
 		}
@@ -12132,6 +12140,110 @@ gp_slice_unnest(Query *parse)
 		gp_slice_cte_join_has_sublink(parse->havingQual, NULL);
 }
 
+/* Whether the tree of a query holds a reference to a CTE of a level above it */
+static bool
+gp_slice_cte_ref_query(Query *query, bool skip_having);
+
+static bool
+gp_slice_cte_ref_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+		return gp_slice_cte_ref_query((Query *) node, false);
+	return expression_tree_walker(node, gp_slice_cte_ref_walker, context);
+}
+
+/* Whether any level of the query reads the CTE named */
+static bool
+gp_slice_cte_referenced(Query *query, const char *ctename)
+{
+	ListCell   *lc;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_CTE && rte->ctename != NULL &&
+			strcmp(rte->ctename, ctename) == 0)
+			return true;
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_slice_cte_referenced(rte->subquery, ctename))
+			return true;
+	}
+	return query_tree_walker(query, gp_slice_cte_ref_walker,
+							 (void *) ctename, 0);
+}
+
+/*
+ * The tree of a query holds no reference to a CTE of a level above it:
+ * the SQL of a fragment carries the lists of the CTEs of its own query
+ * alone, and a reference upward names a CTE no segment holds
+ */
+static bool
+gp_slice_cte_ref_query(Query *query, bool skip_having);
+
+static bool
+gp_slice_cte_ref_query(Query *query, bool skip_having)
+{
+	ListCell   *lc;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_CTE && rte->ctelevelsup != 0)
+			return true;
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_slice_cte_ref_query(rte->subquery, false))
+			return true;
+	}
+	if (expression_tree_walker((Node *) query->targetList,
+							   gp_slice_cte_ref_walker, NULL))
+		return true;
+	if (query->jointree != NULL &&
+		gp_slice_cte_ref_walker(query->jointree->quals, NULL))
+		return true;
+	if (expression_tree_walker((Node *) query->sortClause,
+							   gp_slice_cte_ref_walker, NULL))
+		return true;
+	if (gp_slice_cte_ref_walker(query->limitCount, NULL) ||
+		gp_slice_cte_ref_walker(query->limitOffset, NULL))
+		return true;
+	return !skip_having &&
+		gp_slice_cte_ref_walker(query->havingQual, NULL);
+}
+
+/*
+ * Whether the query reads a CTE of a level above it anywhere but its own
+ * having: the having of the query rides no fragment, and the sublinks of
+ * it read the answers the coordinator finishes above the combine, while
+ * a CTE any other part reads would have the fragment name a CTE no
+ * segment holds
+ */
+static bool
+gp_slice_query_cte_refs(Query *parse)
+{
+	ListCell   *lc;
+	Index		rti = 0;
+
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		rti++;
+		if (rte->rtekind == RTE_CTE &&
+			(rte->ctelevelsup != 0 ||
+			 gp_slice_join_tree_refs((Node *) parse->jointree, rti)))
+			return true;
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_slice_cte_ref_query(rte->subquery, false))
+			return true;
+	}
+	return parse->jointree != NULL &&
+		gp_slice_cte_ref_walker(parse->jointree->quals, NULL);
+}
+
 /*
  * Whether the query is a join the segments can compute: distributed tables
  * joined so that every row of the join is on one segment — hashed tables
@@ -12151,10 +12263,12 @@ gp_slice_join_query(Query *parse)
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
 		return NULL;
 	if (parse->hasWindowFuncs ||
-		parse->setOperations != NULL || parse->cteList != NIL ||
+		parse->setOperations != NULL ||
 		parse->groupingSets != NIL || parse->rowMarks != NIL ||
 		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok &&
 		 !gp_bcast_distinct_ok))
+		return NULL;
+	if (parse->cteList != NIL && gp_slice_query_cte_refs(parse))
 		return NULL;
 	if (!IsA(parse->jointree, FromExpr) || parse->jointree->fromlist == NIL)
 		return NULL;
@@ -17596,6 +17710,13 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	remote->sortClause = NIL;
 	remote->limitCount = NULL;
 	remote->limitOffset = NULL;
+
+	/*
+	 * The list of the CTEs of the query rides no fragment: the having of
+	 * the query reads the answers of the CTEs above the combine, and no
+	 * segment holds a CTE, so the SQL of the fragment names none
+	 */
+	remote->cteList = NIL;
 
 	/*
 	 * The columns of the answer stand in the order of their numbers: the
