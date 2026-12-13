@@ -890,6 +890,7 @@ gp_slice_query_copy(Query *parse)
 }
 
 static bool gp_slice_union_leaf(Query *query);
+static bool gp_slice_cte_body_setopish(Query *ctequery);
 static bool gp_slice_from_union_parent(Query *parse, Node *node);
 static CustomScan *gp_slice_make(Plan *src, Query *original, bool replicated,
 								 bool motion, List *sortClause);
@@ -5284,9 +5285,12 @@ gp_slice_cte_broadcast(Query *parse)
 		 * The body of one arm alone is read whole by this session: a
 		 * body of a set operation rides the machinery of the unions and
 		 * the intersections, and the read of this machine would cost
-		 * the coordinator the whole body for nothing
+		 * the coordinator the whole body for nothing.  The plain wrapper
+		 * over a derived set operation is such a body too: its SQL rides
+		 * the machinery of the unions as it stands
 		 */
-		if (armqs == NIL && body->setOperations != NULL)
+		if (armqs == NIL && (body->setOperations != NULL ||
+							 gp_slice_cte_body_setopish(body)))
 			goto bail;
 
 		gp_bcast_busy = false;
@@ -5309,15 +5313,22 @@ gp_slice_cte_broadcast(Query *parse)
 				 */
 				struct timeval t0, t1;
 
+				/*
+				 * The rows of the arm come back bounded: the machine keeps
+				 * sets of a hundred thousand rows, and an arm that answers
+				 * more turns the machinery away before the rows of it
+				 * reach this session, where the read of them would cost
+				 * more than the join it spares
+				 */
 				gettimeofday(&t0, NULL);
-				if (SPI_execute(sql, true, 0) != SPI_OK_SELECT)
+				if (SPI_execute(sql, true, 100001) != SPI_OK_SELECT)
 					goto bail;
 				gettimeofday(&t1, NULL);
 				elog(LOG, "GP9PP arm rows=%d ms=%lld",
 					 (int) SPI_processed,
 					 (long long) (t1.tv_sec - t0.tv_sec) * 1000 +
 					 (long long) (t1.tv_usec - t0.tv_usec) / 1000);
-				if ((int) SPI_processed > 1000000)
+				if ((int) SPI_processed > 100000)
 					goto bail;
 			}
 			for (r = 0; r < (int) SPI_processed; r++)
@@ -5501,10 +5512,99 @@ bail:
  * is marked to materialize, and its subplan stays its own.  NIL when no
  * body is answerable.
  */
+
+/*
+ * Whether the body of a CTE is a set operation, or the plain wrapper
+ * over one derived table that is a set operation: the shapes the planner
+ * inlines into the plan of a reader, and the arms the machinery of the
+ * union-derived tables reads
+ */
+static bool
+gp_slice_cte_body_setopish(Query *ctequery)
+{
+	RangeTblEntry *rte;
+
+	if (ctequery->setOperations != NULL)
+		return true;
+	if (!IsA(ctequery->jointree, FromExpr) ||
+		list_length(ctequery->jointree->fromlist) != 1 ||
+		!IsA(linitial(ctequery->jointree->fromlist), RangeTblRef))
+		return false;
+	rte = rt_fetch(((RangeTblRef *) linitial(ctequery->jointree->fromlist))->rtindex,
+				   ctequery->rtable);
+	return rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+		rte->subquery->setOperations != NULL;
+}
+
+/*
+ * The copy of the body of a CTE with the references to the set-operation
+ * CTEs of the query above it swapped for the derived tables of their
+ * bodies.  The planner inlines such a CTE the way it inlines any CTE the
+ * query reads once, and the plan of the reader answers the union, while
+ * the copy the detection reads still names the CTE, which no segment
+ * holds.  The swap names the same rows by the SQL the segment replays:
+ * the reference keeps its place in the range table, so the numbering of
+ * the columns stands, and the machinery of the union-derived tables
+ * reads the arms the way it reads the plan.  NULL when no reference took
+ * the swap, and the body works as it is.
+ */
+static Query *
+gp_slice_cte_body_inlined(Query *body, List *ctelist, List **consumed)
+{
+	Query	   *copy;
+	ListCell   *lc;
+	ListCell   *lc2;
+	int			ctepos;
+	bool		swapped = false;
+
+	copy = gp_slice_query_copy(body);
+	if (copy == NULL)
+		return NULL;
+	foreach(lc, copy->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		CommonTableExpr *cte;
+
+		if (rte->rtekind != RTE_CTE || rte->ctelevelsup != 1 ||
+			rte->self_reference || rte->ctename == NULL)
+			continue;
+		ctepos = -1;
+		foreach(lc2, ctelist)
+		{
+			cte = lfirst_node(CommonTableExpr, lc2);
+
+			if (strcmp(cte->ctename, rte->ctename) == 0)
+			{
+				ctepos = foreach_current_index(lc2);
+				break;
+			}
+		}
+		if (ctepos < 0)
+			continue;
+		if (cte->cterecursive || !gp_slice_cte_body_setopish(
+				castNode(Query, cte->ctequery)))
+			continue;
+
+		/*
+		 * The derived table answers the same rows the CTE answers, under
+		 * the same alias and the same numbers of the columns
+		 */
+		rte->rtekind = RTE_SUBQUERY;
+		rte->subquery = copyObject(castNode(Query, cte->ctequery));
+		rte->ctename = NULL;
+		rte->ctelevelsup = 0;
+		swapped = true;
+		if (!list_member_int(*consumed, ctepos))
+			*consumed = lappend_int(*consumed, ctepos);
+	}
+	return swapped ? copy : NULL;
+}
+
 List *
 gp_slice_cte_slices_query(Query *parse)
 {
 	List	   *slices = NIL;
+	List	   *consumed = NIL;
 	bool		any = false;
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
@@ -5563,19 +5663,43 @@ gp_slice_cte_slices_query(Query *parse)
 			}
 			if (slice == NULL && body->setOperations == NULL)
 			{
-				Query	   *cand = gp_slice_agg_query(body);
+				List	   *mine = NIL;
+				Query	   *probe = gp_slice_cte_body_inlined(body,
+															   parse->cteList,
+															   &mine);
+				Query	   *cand;
 
+				if (probe == NULL)
+					probe = body;
+				cand = gp_slice_agg_query(probe);
 				if (cand == NULL)
-					cand = gp_slice_join_query(body);
+					cand = gp_slice_join_query(probe);
 				/*
 				 * A body over base tables alone takes the slice: a body
 				 * that reads a derived table or a CTE of its own plans
 				 * with index variables the replacement leaves unresolved,
-				 * and the explain of the query fails on them
+				 * and the explain of the query fails on them.  The body
+				 * that reads a set-operation CTE takes the slice through
+				 * the copy the swap above made: the planner inlines that
+				 * CTE, and the machinery of the union-derived tables
+				 * reads the arms
 				 */
 				if (cand != NULL)
 				{
+					ListCell   *lm;
+
 					/* DEBUG: derived-body guard off */
+
+					/*
+					 * The CTEs the swap named plan into the SQL of the
+					 * fragment: a mark to materialize them would keep
+					 * their rows on the coordinator, where the CteScan
+					 * of the reader stands in the way of the gathers
+					 * the machinery of the join reads
+					 */
+					foreach(lm, mine)
+						if (!list_member_int(consumed, lfirst_int(lm)))
+							consumed = lappend_int(consumed, lfirst_int(lm));
 					slice = palloc0(sizeof(GpCteSlice));
 					slice->cand = cand;
 				}
@@ -5601,11 +5725,23 @@ gp_slice_cte_slices_query(Query *parse)
 	 * the planner inlines a CTE the query reads once, and the plan of an
 	 * inlined body hides in the plan of its reader, where no slice
 	 * replaces it and the scans of the CTEs miss one, which keeps every
-	 * body of the query on the coordinator
+	 * body of the query on the coordinator.  A CTE the swap of a taken
+	 * candidate names stays unmarked: the planner inlines it into the
+	 * plan of its reader, whose slice carries the SQL of the CTE, and a
+	 * CteScan of the materialized rows would stand between the reader
+	 * and the gathers the machinery reads
 	 */
 	if (any)
+	{
+		int			i = 0;
+
 		foreach_node(CommonTableExpr, cte, parse->cteList)
-			cte->ctematerialized = CTEMaterializeAlways;
+		{
+			if (!list_member_int(consumed, i))
+				cte->ctematerialized = CTEMaterializeAlways;
+			i++;
+		}
+	}
 
 	return any ? slices : NIL;
 }
@@ -5649,13 +5785,18 @@ gp_slice_int_compare(const ListCell *a, const ListCell *b)
  * Replace the plans of the bodies of the CTEs with their slices.  The
  * subplans of the CTEs stand in the list of the subplans in the order of
  * the list of the CTEs: the scans of the CTEs name their numbers, and
- * every CTE of the query must be read
+ * every CTE of the query must be read.  A CTE the swap of a taken
+ * candidate named stays unmarked: the planner inlined it into the plan
+ * of its reader, and no scan of it stands in the plan, so the scans pair
+ * with the marked CTEs of the list alone
  */
 bool
 gp_slice_cte_slices_plan(Query *parse, List *slices, PlannedStmt *stmt)
 {
 	List	   *ids = NIL;
+	List	   *marked = NIL;
 	ListCell   *lc;
+	ListCell   *lm;
 	bool		replaced = false;
 	int			i = 0;
 
@@ -5663,15 +5804,22 @@ gp_slice_cte_slices_plan(Query *parse, List *slices, PlannedStmt *stmt)
 	foreach_ptr(Plan, sub, stmt->subplans)
 		gp_slice_cte_scan_ids(sub, &ids);
 	list_sort(ids, gp_slice_int_compare);
-	if (list_length(ids) != list_length(parse->cteList))
+	foreach_node(CommonTableExpr, cte, parse->cteList)
+	{
+		i++;
+		if (cte->ctematerialized == CTEMaterializeAlways)
+			marked = lappend_int(marked, i);
+	}
+	if (list_length(ids) != list_length(marked))
 		return false;
 
-	foreach(lc, ids)
+	i = 0;
+	forboth(lc, ids, lm, marked)
 	{
-		GpCteSlice *slice = list_nth(slices, i);
+		GpCteSlice *slice = list_nth(slices, lfirst_int(lm) - 1);
 		int			cteplanid = lfirst_int(lc);
 
-		i++;
+		i = lfirst_int(lm);
 		if (slice == NULL)
 			continue;
 		if (cteplanid <= 0 || cteplanid > list_length(stmt->subplans))
