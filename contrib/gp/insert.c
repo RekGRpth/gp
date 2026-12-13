@@ -1111,7 +1111,18 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (agg_original != NULL)
 		replaced = gp_slice_agg_plan(agg_original, parse, stmt);
 	else if (join_original != NULL)
+	{
 		replaced = gp_slice_join_plan(join_original, stmt, 0, 0);
+
+		/*
+		 * The slices of the bodies of the CTEs answer the init plans of
+		 * the having of the join: the combine of the join reads the
+		 * threshold of a CTE its qual names, and both replacements stand
+		 * in different subtrees of the plan
+		 */
+		if (replaced && cte_slices != NIL)
+			replaced |= gp_slice_cte_slices_plan(parse, cte_slices, stmt);
+	}
 
 	if (!replaced && union_original != NULL)
 		replaced = gp_slice_union_plan(union_original, stmt);
