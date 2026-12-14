@@ -17691,6 +17691,22 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	if (motion && state.avgs != NIL && original->hasSubLinks)
 		return false;
 
+	/*
+	 * A having whose threshold is a constant (count over a group, named
+	 * in the query itself) above a join the segments answer by a motion
+	 * of their own has been seen to lose the threshold in the plans of
+	 * some runs: the combine went missing and the partial rows of the
+	 * segments answered whole (a CTE with count over groups read through
+	 * a MATERIALIZED wrapper answered a million rows where it answered
+	 * forty-three).  A having whose threshold is a sublink keeps its
+	 * threshold above the combine through the init plan of it, and those
+	 * answers have been green for ages (query11), so only the constant
+	 * threshold stays on the coordinator until the loss is found
+	 */
+	if (motion && original->havingQual != NULL &&
+		!gp_slice_has_sublink(original->havingQual))
+		return false;
+
 	{
 		ListCell   *lt;
 
