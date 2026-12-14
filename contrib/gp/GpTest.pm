@@ -30,6 +30,13 @@ sub start_cluster
 	my $coordinator_conf = $opts{coordinator_conf} // '';
 	my $segment_conf = $opts{segment_conf} // '';
 
+	# The sanitizer and 32-bit runners start the clusters slower than the
+	# rest, and pg_ctl without the option waits two minutes.  The start of
+	# a node reads no timeout of its own and hands no --timeout to pg_ctl,
+	# so the wait rides the environment.  The local setting covers the
+	# starts of the coordinator and the segments below
+	local $ENV{PGCTLTIMEOUT} = 300;
+
 	my $coordinator_port = PostgreSQL::Test::Cluster::get_free_port();
 	my $coordinator = PostgreSQL::Test::Cluster->new(
 		"coordinator-$coordinator_port", port => $coordinator_port);
@@ -39,9 +46,7 @@ sub start_cluster
 		"shared_preload_libraries = 'gp'
 gp.role = 'coordinator'
 " . $coordinator_conf);
-	# The sanitizer and 32-bit runners start the clusters slower than the
-	# rest, and pg_ctl without the option waits two minutes
-	$coordinator->start(timeout => 300);
+	$coordinator->start();
 	$coordinator->safe_psql('postgres', 'CREATE EXTENSION gp');
 
 	my @segments;
@@ -71,7 +76,7 @@ gp.host = '" . $node->host . "'
 gp.register_retry_interval = 1
 max_prepared_transactions = 10
 " . $extra);
-		$node->start(timeout => 300);
+		$node->start();
 		push @segments, $node;
 	}
 	$coordinator->poll_query_until('postgres',
