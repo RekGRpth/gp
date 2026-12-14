@@ -13810,6 +13810,7 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	bool		single_segment = false;
 	bool		motion = false;
 	bool		kept_rows = false;
+	bool		dedup_ok;
 	bool		probes_keyed;
 	bool		colocated;
 	GpJoinTable *agg_stay = NULL;
@@ -13825,11 +13826,15 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	 * rows of the join with the duplicates of their shares, and the
 	 * dedup above gathers the distinct rows whole.  The skip walks only
 	 * for the body of a broadcast, whose DISTINCT the dedup above
-	 * carries
+	 * carries.  The plain path of a join without aggregates walks the
+	 * dedup nodes as well: a group the query keeps without aggregates
+	 * dedups the shares of the segments the same way, and the sort its
+	 * input keeps stays above the join
 	 */
+	dedup_ok = gp_bcast_distinct_ok || !original->hasAggs;
 	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
-							(gp_bcast_distinct_ok &&
-							 (IsA(plan, Unique) ||
+							(dedup_ok &&
+							 (IsA(plan, Unique) || IsA(plan, Group) ||
 							  (IsA(plan, Agg) &&
 							   !gp_slice_plan_has_aggref(plan))))))
 	{
