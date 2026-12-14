@@ -39,7 +39,9 @@ sub start_cluster
 		"shared_preload_libraries = 'gp'
 gp.role = 'coordinator'
 " . $coordinator_conf);
-	$coordinator->start;
+	# The sanitizer and 32-bit runners start the clusters slower than the
+	# rest, and pg_ctl without the option waits two minutes
+	$coordinator->start(timeout => 300);
 	$coordinator->safe_psql('postgres', 'CREATE EXTENSION gp');
 
 	my @segments;
@@ -69,7 +71,7 @@ gp.host = '" . $node->host . "'
 gp.register_retry_interval = 1
 max_prepared_transactions = 10
 " . $extra);
-		$node->start;
+		$node->start(timeout => 300);
 		push @segments, $node;
 	}
 	$coordinator->poll_query_until('postgres',
