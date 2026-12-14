@@ -202,6 +202,7 @@ extern void gp_stats_refresh(Node *parsetree);
 extern void gp_slice_unnest(Query *parse);
 extern void gp_slice_exists_any(Query *parse);
 extern void gp_slice_scalarize(Query *parse);
+extern void gp_slice_subquery_cteify(Query *parse);
 
 /* move.c */
 extern void gp_gate_bucket_shared(int colocation_id, int bucket);
