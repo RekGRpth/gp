@@ -461,18 +461,9 @@ Sort|
 Sort|
 WindowAgg|
 -- query37
-Custom Scan|catalog_sales
-Custom Scan|inventory|      ((()))<==>ADN______aaaaddhhiiiinnnnnnnnooqqttttuuvvyy
-Custom Scan|item|           ''''''((((())))),,,::::::<===>AAADDNNNY[]______aacccccccdeeeeeeeefgiiiiiiiiimmmnnnnnnpprrrrrrrrrttttuuuuu{}
+Custom Scan|
 Group|
-Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
-Hash Join||  ()..=_____aaadddddeeeeiiikkmnnnorssttttvvy
-Hash|
-Hash|
 Limit|
-Materialize|
-Nested Loop||  ()..=____eeeeiiiiiikkmmmnnnorssttttvvy
-Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
 Sort|
 -- query38
 Aggregate|
@@ -1263,18 +1254,9 @@ Sort|
 Sort|
 Sort|
 -- query82
-Custom Scan|inventory|      ((()))<==>ADN______aaaaddhhiiiinnnnnnnnooqqttttuuvvyy
-Custom Scan|item|           ''''''((((())))),,,::::::<===>AAADDNNNY[]______aacccccccdeeeeeeeefgiiiiiiiiimmmnnnnnnpprrrrrrrrrttttuuuuu{}
-Custom Scan|store_sales
+Custom Scan|
 Group|
-Hash Join||  ()..=_____aaadddddeeeeiiikkmnnnorssttttvvy
-Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
-Hash|
-Hash|
 Limit|
-Materialize|
-Nested Loop||  ()..=____eeeeiiiiiikkmmmnnnorssttttvvy
-Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
 Sort|
 -- query83
 Aggregate|
