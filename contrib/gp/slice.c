@@ -4118,6 +4118,10 @@ gp_slice_cte_subagg_candidate(Query *body)
 void gp_slice_cte_broadcast(Query *parse);
 bool		gp_bcast_busy = false;
 
+/* The machinery of the CTE bodies answers the wrapped body of a
+ * broadcast: the machine of the broadcast stays out of its planning */
+static bool gp_bcast_wrapped = false;
+
 /* The broadcast table of the previous statement, to drop */
 static char *gp_bcast_stale = NULL;
 
@@ -5262,7 +5266,7 @@ gp_slice_cte_broadcast(Query *parse)
 	bool		any = false;
 	StringInfoData ins;
 
-	if (gp_bcast_busy)
+	if (gp_bcast_busy || gp_bcast_wrapped)
 		return;
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
 		parse->cteList == NIL)
@@ -5370,16 +5374,12 @@ gp_slice_cte_broadcast(Query *parse)
 		ListCell   *lcq;
 
 		/*
-		 * The body of one arm alone is read whole by this session: a
-		 * body of a set operation rides the machinery of the unions and
-		 * the intersections, and the read of this machine would cost
-		 * the coordinator the whole body for nothing.  The plain wrapper
-		 * over a derived set operation is such a body too: its SQL rides
-		 * the machinery of the unions as it stands
+		 * A body that rides no arm of its own rides as the one arm, and
+		 * its SQL reads the machinery of the CTE bodies: the segments
+		 * answer the arms of the set operation, the set operation pairs
+		 * them here, and the read of this session costs the small set
+		 * alone
 		 */
-		if (armqs == NIL && (body->setOperations != NULL ||
-							 gp_slice_cte_body_setopish(body)))
-			goto bail;
 
 		gp_bcast_busy = false;
 		gp_bcast_distinct_ok = true;
@@ -5392,6 +5392,21 @@ gp_slice_cte_broadcast(Query *parse)
 			Query	   *q = (Query *) lfirst(lcq);
 
 			sql = pg_get_querydef(gp_slice_time_copy(q), false);
+			if (armqs == NIL)
+			{
+				/*
+				 * The body rides as the one arm: a set operation, or the
+				 * join of a table with one.  The machinery of the bodies
+				 * of the CTEs answers it whole: the segments answer the
+				 * arms of the set, the set operation pairs them here,
+				 * and the read of this session costs the small set
+				 * alone, where the read of the body whole would gather
+				 * every fact to this session and join it here
+				 */
+				sql = psprintf("WITH setbody AS MATERIALIZED (%s) "
+							   "SELECT * FROM setbody",
+							   sql);
+			}
 			{
 				/*
 				 * The rows of the arm ride into the memory of this
@@ -5400,6 +5415,7 @@ gp_slice_cte_broadcast(Query *parse)
 				 * rows than the machines keep turns the machinery away
 				 */
 				struct timeval t0, t1;
+				int			fired;
 
 				/*
 				 * The rows of the arm come back bounded: the machine keeps
@@ -5409,7 +5425,11 @@ gp_slice_cte_broadcast(Query *parse)
 				 * more than the join it spares
 				 */
 				gettimeofday(&t0, NULL);
-				if (SPI_execute(sql, true, 100001) != SPI_OK_SELECT)
+				if (armqs == NIL)
+					gp_bcast_wrapped = true;
+				fired = SPI_execute(sql, true, 100001);
+				gp_bcast_wrapped = false;
+				if (fired != SPI_OK_SELECT)
 					goto bail;
 				gettimeofday(&t1, NULL);
 				elog(LOG, "GP9PP arm rows=%d ms=%lld",
