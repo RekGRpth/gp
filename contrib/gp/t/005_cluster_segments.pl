@@ -19,7 +19,9 @@ gp.dispatch_ddl = off
 gp.max_segments = 2
 max_prepared_transactions = 2
 ");
-$node->start;
+# The start of the cluster on the sanitizer 32-bit runner has been seen
+# to outgrow the two minutes pg_ctl waits without the option
+$node->start(timeout => 300);
 $node->safe_psql('postgres', 'CREATE EXTENSION gp');
 $node->safe_psql('postgres', 'CREATE DATABASE other');
 $node->safe_psql('other', 'CREATE EXTENSION gp');
