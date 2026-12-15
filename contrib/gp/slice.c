@@ -18885,6 +18885,38 @@ gp_slice_selfjoin_avg_sql(StringInfo sql, GpPartialAvg *pa)
 }
 
 /*
+ * The policy of the first hash table of the branch, the tables of the
+ * subqueries of the branch among them: a body the FROM of which keeps its
+ * tables behind a derived table of its own (a union of the arms of a
+ * set operation, q75) names no relation of its own at the top level
+ */
+static bool
+gp_slice_branch_hash_policy(Query *query, GpPolicy *policy)
+{
+	ListCell   *lc;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION &&
+			gp_policy_get(rte->relid, policy) &&
+			!policy->replicated && policy->nbuckets > 0 &&
+			!gp_policy_has_coordinator(policy))
+			return true;
+	}
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			gp_slice_branch_hash_policy(rte->subquery, policy))
+			return true;
+	}
+	return false;
+}
+
+/*
  * The SQL of one branch of the body in the fragment: the partial aggregate
  * of the branch travels as a plan through gp.peer_query(), every segment
  * combines the groups the hash of the column the join pairs by assigns to
@@ -18944,17 +18976,7 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 	}
 
 	/* The policy of the first hash table of the branch moves the groups */
-	foreach_node(RangeTblEntry, rte, raw->rtable)
-	{
-		if (rte->rtekind == RTE_RELATION &&
-			gp_policy_get(rte->relid, &policy) &&
-			!policy.replicated && policy.nbuckets > 0 &&
-			!gp_policy_has_coordinator(&policy))
-		{
-			policy_ok = true;
-			break;
-		}
-	}
+	policy_ok = gp_slice_branch_hash_policy(raw, &policy);
 	if (!policy_ok)
 	{
 		return false;
