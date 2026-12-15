@@ -22,8 +22,8 @@ OBJS = \
 	state.o \
 	stats.o
 
-EXTENSION = gp
-DATA = gp--1.0.sql
+EXTENSION = gp gp_main
+DATA = gp--1.0.sql gp_main--1.0.sql
 PGFILEDESC = "gp - cluster of PostgreSQL servers"
 
 PG_CPPFLAGS = -I$(libpq_srcdir)

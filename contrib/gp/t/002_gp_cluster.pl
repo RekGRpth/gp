@@ -87,9 +87,13 @@ command_like([ $script, 'status' ],
 	'status of a running cluster');
 
 # The registration workers, not a racing local CREATE EXTENSION, install gp
-my $extension_functions = q{SELECT p.oid, p.proname FROM pg_proc p
-JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE n.nspname = 'gp' ORDER BY p.proname};
+# The segments carry the members of the shared extension gp only: the
+# functions of gp_main stay on the coordinator
+my $extension_functions = q{SELECT d.objid::int, p.proname FROM pg_depend d
+JOIN pg_proc p ON p.oid = d.objid
+WHERE d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+  AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'gp')
+ORDER BY p.proname};
 my ($expected_functions) = run_command([
 	'psql', '-X', '-A', '-t', '-h', 'localhost', '-p', $port,
 	'-d', 'postgres', '-c', $extension_functions]);

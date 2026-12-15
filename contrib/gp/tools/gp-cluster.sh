@@ -129,8 +129,21 @@ cmd_start()
 	done
 
 	psql_coordinator -c 'SET client_min_messages = warning' \
-		-c 'CREATE EXTENSION IF NOT EXISTS gp' ||
-		die "could not create extension gp on the coordinator"
+		-c 'CREATE EXTENSION IF NOT EXISTS gp' \
+		-c 'CREATE EXTENSION IF NOT EXISTS gp_main' ||
+		die "could not create extensions gp, gp_main on the coordinator"
+
+	# The loader loads the copy of gp.segments at the startup of the
+	# coordinator; until then the reads of gp.segments that the machinery
+	# makes are refused.  The poll repeats through the refusals and passes
+	# when the copy is loaded, empty or not
+	i=0
+	while ! psql_coordinator -c 'SELECT count(*) >= 0 FROM gp.cluster_segments()' >/dev/null 2>&1; do
+		i=$((i + 1))
+		[ "$i" -le 60 ] ||
+			die "the coordinator has not loaded the segments in 60 seconds, see the logs in $dir"
+		sleep 1
+	done
 
 	# The registration worker creates the extension with the coordinator's OIDs.
 	# Never race it with a local CREATE EXTENSION: those OIDs cannot decode plans.
@@ -144,7 +157,11 @@ cmd_start()
 			[ "$exists" = 1 ] && break
 			i=$((i + 1))
 			[ "$i" -le 60 ] ||
-				die "extension gp did not appear on $name, see $(node_dir "$name").log"
+				{ tail -20 "$(node_dir "$name").log" >&2 || true
+				  echo "=== coordinator state on timeout ===" >&2
+				  psql_coordinator -c "SELECT gp.extension_oids() IS NULL AS map_is_null, length(gp.extension_oids()) AS map_len" >&2 || true
+				  ls -la "$dir/coordinator-$(awk -v n=coordinator '$1 == n {print $2; exit}' "$nodes")/gp_extension_oids" >&2 2>&1 || echo "no map file" >&2
+				  die "extension gp did not appear on $name, see $(node_dir "$name").log"; }
 			sleep 1
 		done
 	done

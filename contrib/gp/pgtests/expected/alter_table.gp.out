@@ -4446,7 +4446,7 @@ ALTER TABLE temp_parted ATTACH PARTITION perm_part FOR VALUES IN (1);
 ERROR:  cannot attach a permanent relation as partition of temporary relation "temp_parted"
 DROP TABLE temp_parted, perm_part;
 ERROR:  cannot operate on objects of the coordinator and of the cluster at once
-DETAIL:  Temporary objects, objects of extension gp and objects that depend on a temporary one are on the coordinator only.
+DETAIL:  Temporary objects, objects of extension gp_main and objects that depend on a temporary one are on the coordinator only.
 HINT:  Use separate commands.
 -- check that the table being attached is not a typed table
 CREATE TYPE mytype AS (a int);

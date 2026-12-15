@@ -1,5 +1,6 @@
 CREATE EXTENSION gp;
-SELECT extnamespace::regnamespace FROM pg_extension WHERE extname = 'gp';
+CREATE EXTENSION gp_main;
+SELECT extnamespace::regnamespace FROM pg_extension WHERE extname IN ('gp', 'gp_main');
 
 -- Without a role the server works on its own
 SHOW gp.role;

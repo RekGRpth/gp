@@ -21,8 +21,10 @@ max_prepared_transactions = 2
 ");
 $node->start();
 $node->safe_psql('postgres', 'CREATE EXTENSION gp');
+$node->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 $node->safe_psql('postgres', 'CREATE DATABASE other');
 $node->safe_psql('other', 'CREATE EXTENSION gp');
+$node->safe_psql('other', 'CREATE EXTENSION gp_main');
 
 # The copy as a session of the database other sees it
 my $copy = "SELECT coalesce(string_agg(format('%s:%s:%s', segment_id, host, port), ' ' ORDER BY segment_id), '') FROM gp.cluster_segments()";
@@ -90,17 +92,26 @@ $node->poll_query_until('other', $copy,
   or die 'the copy is not loaded after a restart';
 pass('the copy is loaded again after a restart');
 
-$node->safe_psql('postgres', 'BEGIN; DROP EXTENSION gp; ROLLBACK');
+$node->safe_psql('postgres', 'BEGIN; DROP EXTENSION gp CASCADE; ROLLBACK');
 is($node->safe_psql('other', $copy),
 	'1:localhost:9001 2:localhost:9002',
 	'a rolled back DROP EXTENSION keeps the copy');
 
+# A drop of the shared functions keeps the copy; the configuration and
+# its table gp.segments belong to extension gp_main
 $node->safe_psql('postgres', 'DROP EXTENSION gp');
-$node->poll_query_until('other', $copy, '')
-  or die 'the copy keeps the segments of a dropped extension';
-pass('DROP EXTENSION in gp.database empties the copy');
+is($node->safe_psql('other', $copy),
+	'1:localhost:9001 2:localhost:9002',
+	'a drop of the shared functions keeps the copy');
+
+$node->safe_psql('postgres', 'DROP EXTENSION gp_main');
+is($node->safe_psql('postgres', "SELECT to_regclass('gp.segments') IS NULL"),
+	't', 'DROP EXTENSION gp_main drops the configuration');
+is($node->safe_psql('other', "SELECT to_regclass('gp.cluster_segments') IS NULL"),
+	't', 'DROP EXTENSION gp_main drops the reader');
 
 $node->safe_psql('postgres', 'CREATE EXTENSION gp');
+$node->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 $node->safe_psql('postgres',
 	"SELECT gp.register_segment(1, 'localhost', 9001)");
 $node->poll_query_until('other', $copy, '1:localhost:9001')

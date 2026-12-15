@@ -82,14 +82,14 @@ sub on_segments { my ($q) = @_; return join ' ', map { $_->safe_psql('postgres',
 		'the reload is for the superuser alone');
 }
 
-# A segment refuses: the cluster is configured on the coordinator only
+# A segment refuses: the functions of gp_main are not there at all
 {
 	my ($ret, $stdout, $stderr);
 	$ret = $segments[0]->psql('postgres',
 		"SELECT gp.alter_system('log_min_duration_statement', '1')",
 		stdout => \$stdout, stderr => \$stderr,
 		on_error_stop => 0, on_error_die => 0);
-	like($stderr, qr/configured on the coordinator only/,
+	like($stderr, qr/function gp\.alter_system\(unknown, unknown\) does not exist/,
 		'a segment refuses the set');
 }
 

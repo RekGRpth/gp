@@ -1,0 +1,6 @@
+# gp_main extension: the coordinator machinery of the cluster
+comment = 'the coordinator machinery of the cluster of PostgreSQL servers'
+default_version = '1.0'
+module_pathname = '$libdir/gp'
+relocatable = false
+schema = gp

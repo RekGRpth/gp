@@ -51,6 +51,7 @@ sub run { return $coordinator->safe_psql('postgres', shift); }
 		"shared_preload_libraries = 'gp'\ngp.role = 'coordinator'\n");
 	$off->start;
 	$off->safe_psql('postgres', 'CREATE EXTENSION gp');
+	$off->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 	my ($ret, $stdout, $stderr);
 	$ret = $off->psql('postgres', 'SELECT * FROM gp.log_tail(5)',
 		stdout => \$stdout, stderr => \$stderr,
