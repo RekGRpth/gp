@@ -1084,8 +1084,7 @@ Sort|
 -- query75
 Aggregate|
 Append|
-CTE Scan||  ()=_adery
-CTE Scan||  ()=_adery
+Custom Scan|
 Custom Scan|catalog_returns
 Custom Scan|catalog_sales
 Custom Scan|item|  ''()::=S_aabcceghioopprrrstty
@@ -1114,7 +1113,6 @@ Hash|
 Hash|
 Hash|
 Limit|
-Nested Loop||                    ((((((((((())))))))))),,.........../::::<====AAAADDDDNNNN____________________________aaaaaaaaaaaabbcccccccccccccccddddddddddeeeeeeeeeeeffggiiiiiiiiiiiiiiiiiillllmmmmnnnnnnnnooppppprrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrssssssssttttttuuuuuuuuuvvvvvyyyyyyyyyyyy
 Seq Scan|date_dim
 Seq Scan|date_dim
 Seq Scan|date_dim
