@@ -233,8 +233,16 @@ gp_segments_loader_main(Datum main_arg)
 		if (reload)
 			gp_segments_load();
 
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, -1L,
-						 wait_event);
+		/*
+		 * The wait keeps a timeout: a wake the latch misses (a pipe write
+		 * that fails under the load of the sanitizer runners) would park the
+		 * loader past the shutdown of the postmaster forever, for the
+		 * SIGTERM of the shutdown sets the interrupts and wakes the latch,
+		 * and a parked wait sees neither
+		 */
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT |
+						 WL_EXIT_ON_PM_DEATH,
+						 1000L, wait_event);
 	}
 }
 

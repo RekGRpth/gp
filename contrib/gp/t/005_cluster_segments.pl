@@ -19,11 +19,6 @@ gp.dispatch_ddl = off
 gp.max_segments = 2
 max_prepared_transactions = 2
 ");
-# The start of the cluster on the sanitizer 32-bit runner has been seen
-# to outgrow the two minutes pg_ctl waits without the option.  The start
-# of a node reads no timeout of its own and hands no --timeout to pg_ctl,
-# so the wait rides the environment
-local $ENV{PGCTLTIMEOUT} = 300;
 $node->start();
 $node->safe_psql('postgres', 'CREATE EXTENSION gp');
 $node->safe_psql('postgres', 'CREATE DATABASE other');
