@@ -41,6 +41,7 @@ gp.role = 'coordinator'
 " . $coordinator_conf);
 	$coordinator->start();
 	$coordinator->safe_psql('postgres', 'CREATE EXTENSION gp');
+	$coordinator->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 
 	my @segments;
 	foreach my $segment_id (1 .. $nsegments)

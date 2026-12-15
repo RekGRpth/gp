@@ -1,5 +1,5 @@
-# gp extension
-comment = 'cluster of PostgreSQL servers: a coordinator and segments'
+# gp extension: the SQL of the cluster that segments run
+comment = 'the SQL of the cluster of PostgreSQL servers that segments run'
 default_version = '1.0'
 module_pathname = '$libdir/gp'
 relocatable = false

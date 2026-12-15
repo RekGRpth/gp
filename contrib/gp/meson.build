@@ -40,6 +40,8 @@ contrib_targets += gp
 install_data(
   'gp.control',
   'gp--1.0.sql',
+  'gp_main.control',
+  'gp_main--1.0.sql',
   kwargs: contrib_data_args,
 )
 

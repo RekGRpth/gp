@@ -47,6 +47,7 @@ $node->append_conf('postgresql.conf',
 	"shared_preload_libraries = 'gp'\ngp.role = 'coordinator'\ngp.dispatch_ddl = off\n");
 $node->start;
 $node->safe_psql('postgres', 'CREATE EXTENSION gp');
+$node->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 
 # Run gp.register_segment() in postgres, return the error if any
 sub register
@@ -97,6 +98,7 @@ is(segments(), "1|localhost|9001\n2|localhost|9002",
 
 $node->safe_psql('postgres', 'CREATE DATABASE other');
 $node->safe_psql('other', 'CREATE EXTENSION gp');
+$node->safe_psql('other', 'CREATE EXTENSION gp_main');
 like(
 	register("3, 'localhost', 9003", dbname => 'other'),
 	qr/segments register in database "postgres" only/,

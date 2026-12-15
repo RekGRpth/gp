@@ -11,10 +11,13 @@
  * part of the outer statement.
  *
  * Only the statements listed in gp_ddl_dispatched() go to the segments.
- * Temporary objects and objects of extension gp stay on the coordinator,
- * where the configuration of the cluster is; the other extensions, which
- * must be installed on the segments, go as a whole: the segments run the
- * script of CREATE EXTENSION themselves, with the OIDs of the coordinator.
+ * Temporary objects and objects of extension gp_main stay on the
+ * coordinator, where the configuration of the cluster is; the other
+ * extensions, which must be installed on the segments, go as a whole:
+ * the segments run the script of CREATE EXTENSION themselves, with the
+ * OIDs of the coordinator.  The shared extension gp goes there the same
+ * way, and the plans the coordinator serializes for a segment name its
+ * objects by their OIDs on the segment too.
  * Roles, which all databases share, go from any database.
  * Statements that compute a column with a non-immutable expression are
  * refused, as each segment would compute its own values.
@@ -86,15 +89,15 @@ static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static int	dispatch_depth = 0;
 
 /*
- * Whether an object is a member of extension gp, which is on the coordinator
- * only, unlike the other extensions
+ * Whether an object is a member of extension gp_main, which is on the
+ * coordinator only, unlike the shared extension gp
  */
 static bool
-gp_is_member_of_gp(Oid classid, Oid objid)
+gp_is_member_of_main(Oid classid, Oid objid)
 {
 	Oid			ext = getExtensionOfObject(classid, objid);
 
-	return OidIsValid(ext) && ext == get_extension_oid("gp", true);
+	return OidIsValid(ext) && ext == get_extension_oid("gp_main", true);
 }
 
 static bool gp_schema_is_local(const char *name);
@@ -129,7 +132,7 @@ gp_relation_is_local(const RangeVar *rv)
 	relid = RangeVarGetRelid(rv, NoLock, true);
 	return OidIsValid(relid) &&
 		(get_rel_persistence(relid) == RELPERSISTENCE_TEMP ||
-		 gp_is_member_of_gp(RelationRelationId, relid));
+		 gp_is_member_of_main(RelationRelationId, relid));
 }
 
 static bool gp_view_is_local(const RangeVar *rv);
@@ -193,19 +196,19 @@ gp_object_depends_on_local(Oid classid, Oid objid)
 }
 
 /*
- * Whether a schema stays on the coordinator: a temporary one, one of
- * extension gp, or the schema of its control file, which CREATE EXTENSION
- * makes depend on the extension, but not a member of it.
+ * Whether a schema stays on the coordinator: a temporary one, or the one
+ * of extension gp_main.  The schema of the shared extension gp rides to
+ * the segments with it
  */
 static bool
 gp_schema_is_local(const char *name)
 {
 	Oid			nspid = get_namespace_oid(name, true);
-	Oid			gp = get_extension_oid("gp", true);
+	Oid			gp = get_extension_oid("gp_main", true);
 
 	return OidIsValid(nspid) &&
 		(isAnyTempNamespace(nspid) ||
-		 gp_is_member_of_gp(NamespaceRelationId, nspid) ||
+		 gp_is_member_of_main(NamespaceRelationId, nspid) ||
 		 (OidIsValid(gp) && get_extension_schema(gp) == nspid));
 }
 
@@ -274,7 +277,7 @@ gp_object_is_local(ObjectType type, Node *object)
 		case OBJECT_STATISTIC_EXT:
 			return gp_names_are_local(castNode(List, object));
 		case OBJECT_EXTENSION:
-			return strcmp(strVal(object), "gp") == 0;
+			return strcmp(strVal(object), "gp_main") == 0;
 		case OBJECT_TYPE:
 		case OBJECT_DOMAIN:
 			{
@@ -286,7 +289,7 @@ gp_object_is_local(ObjectType type, Node *object)
 					return true;
 				typid = LookupTypeNameOid(NULL, typname, true);
 				return OidIsValid(typid) &&
-					(gp_is_member_of_gp(TypeRelationId, typid) ||
+					(gp_is_member_of_main(TypeRelationId, typid) ||
 					 gp_object_depends_on_local(TypeRelationId, typid));
 			}
 		case OBJECT_FUNCTION:
@@ -300,7 +303,7 @@ gp_object_is_local(ObjectType type, Node *object)
 					return true;
 				funcid = LookupFuncWithArgs(type, owa, true);
 				return OidIsValid(funcid) &&
-					(gp_is_member_of_gp(ProcedureRelationId, funcid) ||
+					(gp_is_member_of_main(ProcedureRelationId, funcid) ||
 					 gp_object_depends_on_local(ProcedureRelationId, funcid));
 			}
 		default:
@@ -328,7 +331,7 @@ gp_objects_dispatched(ObjectType type, List *objects)
 		ereport(ERROR,
 				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				errmsg("cannot operate on objects of the coordinator and of the cluster at once"),
-				errdetail("Temporary objects, objects of extension gp and objects that depend on a temporary one are on the coordinator only."),
+				errdetail("Temporary objects, objects of extension gp_main and objects that depend on a temporary one are on the coordinator only."),
 				errhint("Use separate commands."));
 	return nlocal == 0;
 }
@@ -669,11 +672,14 @@ gp_ddl_dispatched_xact(Node *parsetree)
 			return gp_objects_dispatched(OBJECT_TABLE,
 										 ((TruncateStmt *) parsetree)->relations);
 		case T_CreateExtensionStmt:
-			return strcmp(((CreateExtensionStmt *) parsetree)->extname, "gp") != 0;
+			return strcmp(((CreateExtensionStmt *) parsetree)->extname,
+						  "gp_main") != 0;
 		case T_AlterExtensionStmt:
-			return strcmp(((AlterExtensionStmt *) parsetree)->extname, "gp") != 0;
+			return strcmp(((AlterExtensionStmt *) parsetree)->extname,
+						  "gp_main") != 0;
 		case T_AlterExtensionContentsStmt:
-			return strcmp(((AlterExtensionContentsStmt *) parsetree)->extname, "gp") != 0;
+			return strcmp(((AlterExtensionContentsStmt *) parsetree)->extname,
+						  "gp_main") != 0;
 		case T_CompositeTypeStmt:
 			return !gp_relation_is_local(((CompositeTypeStmt *) parsetree)->typevar);
 		case T_CreateEnumStmt:

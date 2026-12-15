@@ -4320,7 +4320,7 @@ SELECT count(*) FROM fp_fk_ro_tmp;
 
 DROP TABLE fp_fk_ro, fp_pk_ro, fp_fk_ro_tmp, fp_pk_ro_tmp;
 ERROR:  cannot operate on objects of the coordinator and of the cluster at once
-DETAIL:  Temporary objects, objects of extension gp and objects that depend on a temporary one are on the coordinator only.
+DETAIL:  Temporary objects, objects of extension gp_main and objects that depend on a temporary one are on the coordinator only.
 HINT:  Use separate commands.
 -- The row lock must use the command ID the check's snapshot was taken
 -- with.  An equality function that updates the referenced row advances the

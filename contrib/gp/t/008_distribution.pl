@@ -15,6 +15,7 @@ $node->append_conf('postgresql.conf',
 	"shared_preload_libraries = 'gp'\ngp.role = 'coordinator'\ngp.dispatch_ddl = off\n");
 $node->start;
 $node->safe_psql('postgres', 'CREATE EXTENSION gp');
+$node->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 
 # Without segments there is nothing to distribute over
 $node->safe_psql('postgres', 'CREATE TABLE t0 (a int)');

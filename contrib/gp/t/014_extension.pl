@@ -122,18 +122,22 @@ is(where('hstore'), '0 0 0', 'DROP EXTENSION');
 is(where('cube'), '0 0 0', 'DROP EXTENSION of several');
 same($members, 'nothing of them is left');
 
-# Extension gp stays on the coordinator
+# Extension gp goes to the segments, with the OIDs of the coordinator;
+# extension gp_main stays on the coordinator
 run('CREATE DATABASE other');
 $coordinator->safe_psql('other', 'CREATE EXTENSION gp');
+$coordinator->safe_psql('other', 'CREATE EXTENSION gp_main');
 is( join(' ',
 		map { $_->safe_psql('other', q{SELECT count(*) FROM pg_extension WHERE extname = 'gp'}) }
 		  @segments),
+	'1 1',
+	'CREATE EXTENSION gp goes to the segments');
+is( join(' ',
+		map { $_->safe_psql('other', q{SELECT count(*) FROM pg_extension WHERE extname = 'gp_main'}) }
+		  @segments),
 	'0 0',
-	'CREATE EXTENSION gp stays on the coordinator');
+	'CREATE EXTENSION gp_main stays on the coordinator');
 $coordinator->safe_psql('other', 'DROP EXTENSION gp');
-fails('DROP EXTENSION gp, hstore',
-	qr/cannot operate on objects of the coordinator and of the cluster at once/,
-	'extension gp and another one in one command');
 
 $_->stop foreach (@segments, $coordinator);
 

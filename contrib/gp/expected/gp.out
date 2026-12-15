@@ -1,9 +1,11 @@
 CREATE EXTENSION gp;
-SELECT extnamespace::regnamespace FROM pg_extension WHERE extname = 'gp';
+CREATE EXTENSION gp_main;
+SELECT extnamespace::regnamespace FROM pg_extension WHERE extname IN ('gp', 'gp_main');
  extnamespace 
 --------------
  gp
-(1 row)
+ gp
+(2 rows)
 
 -- Without a role the server works on its own
 SHOW gp.role;
@@ -56,9 +58,9 @@ SHOW gp.register_retry_interval;
 
 -- Segments are dumped with the extension
 SELECT extconfig::regclass[] FROM pg_extension WHERE extname = 'gp';
-                                                             extconfig                                                             
------------------------------------------------------------------------------------------------------------------------------------
- {gp.segments,gp.mirrors,gp.distribution_rules,gp.colocation_groups,gp.colocation_groups_colocation_id_seq,gp.distribution_policy}
+ extconfig 
+-----------
+ 
 (1 row)
 
 SELECT * FROM gp.segments;

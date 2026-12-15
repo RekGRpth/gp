@@ -362,11 +362,28 @@ gp_segments_get(GpSegment **segments)
 				errmsg("segments of the cluster are known on the coordinator only"));
 
 	*segments = palloc_array(GpSegment, gp_max_segments);
-	LWLockAcquire(&shared->lock, LW_SHARED);
-	loaded = shared->loaded;
-	nsegments = shared->nsegments;
-	memcpy(*segments, shared->segments, sizeof(GpSegment) * nsegments);
-	LWLockRelease(&shared->lock);
+
+	/*
+	 * The loader loads the copy at the startup of the coordinator, and a
+	 * read that the dispatch makes for a statement of the bootstrap races
+	 * with that first load: wait for the load instead of refusing it, the
+	 * way the loader itself waits on its latch, and refuse only after a
+	 * full second of waiting, for a loader that died of its own would
+	 * otherwise hold every read of the cluster forever
+	 */
+	for (int attempt = 0; attempt < 100; attempt++)
+	{
+		LWLockAcquire(&shared->lock, LW_SHARED);
+		loaded = shared->loaded;
+		nsegments = shared->nsegments;
+		memcpy(*segments, shared->segments, sizeof(GpSegment) * nsegments);
+		LWLockRelease(&shared->lock);
+
+		if (loaded)
+			break;
+
+		pg_usleep(10000L);
+	}
 
 	if (!loaded)
 		ereport(ERROR,

@@ -30,6 +30,7 @@ gp.segment_id = $segment_id
 gp.coordinator = 'host=${\$coordinator->host} port=${\$coordinator->port}'
 gp.host = '${\$node->host}'
 gp.register_retry_interval = 1
+max_prepared_transactions = 10
 ");
 	return $node;
 }
@@ -54,6 +55,7 @@ $seg1->wait_for_log(
 pass('a segment retries while the coordinator has no extension');
 
 $coordinator->safe_psql('postgres', 'CREATE EXTENSION gp');
+$coordinator->safe_psql('postgres', 'CREATE EXTENSION gp_main');
 $coordinator->poll_query_until('postgres',
 	'SELECT count(*) = 2 FROM gp.segments')
   or die 'segments did not register';
@@ -82,28 +84,22 @@ $coordinator->poll_query_until('postgres',
   or die 'segment 1 did not register again';
 pass('a restarted segment registers again');
 
-# The extension of the coordinator is recreated: a restarting segment
-# drops its copy with the OIDs of the older creation and creates it again
-# with the OIDs the coordinator has now
+# The extension of the coordinator is recreated: the drop and the create
+# dispatch to the segments, so their copies take the OIDs of the new
+# creation at once
 $coordinator->safe_psql('postgres', 'DROP EXTENSION gp');
 $coordinator->safe_psql('postgres', 'CREATE EXTENSION gp');
 my $coordinator_ext_oid = $coordinator->safe_psql('postgres',
 	'SELECT oid FROM pg_extension WHERE extname = \'gp\'');
-my $stale_ext_oid = $seg1->safe_psql('postgres',
-	'SELECT oid FROM pg_extension WHERE extname = \'gp\'');
-isnt($stale_ext_oid, $coordinator_ext_oid,
-	'the recreation left the segment with stale OIDs');
-$_->restart foreach @segments;
 foreach my $segment (@segments)
 {
 	$segment->poll_query_until('postgres',
 		"SELECT oid = $coordinator_ext_oid FROM pg_extension WHERE extname = 'gp'")
-	  or die 'the segment did not reconcile its extension';
+	  or die 'the segment did not follow the recreation';
 }
-pass('a restarting segment recreates its extension with the OIDs of the coordinator');
-is( $seg1->safe_psql('postgres', "SELECT 'gp.segments'::regclass::oid"),
-	$coordinator->safe_psql('postgres', "SELECT 'gp.segments'::regclass::oid"),
-	'the tables of the extension share the OIDs of the coordinator');
+pass('the dispatched recreation reaches the segments at once');
+is( $seg1->safe_psql('postgres', "SELECT to_regclass('gp.segments') IS NULL"), 't',
+	'the tables of gp_main stay off the segments');
 $coordinator->poll_query_until('postgres',
 	'SELECT count(*) = 2 FROM gp.segments')
   or die 'the reconciled segments did not register again';

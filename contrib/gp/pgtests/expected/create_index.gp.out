@@ -3488,7 +3488,7 @@ SELECT  b.relname,
 
 DROP TABLE concur_temp_tab_1, concur_temp_tab_2, reindex_temp_before;
 ERROR:  cannot operate on objects of the coordinator and of the cluster at once
-DETAIL:  Temporary objects, objects of extension gp and objects that depend on a temporary one are on the coordinator only.
+DETAIL:  Temporary objects, objects of extension gp_main and objects that depend on a temporary one are on the coordinator only.
 HINT:  Use separate commands.
 -- No OR-clause groupings should happen, and there should be no clause
 -- permutations in the filtering conditions we could see in the EXPLAIN.
