@@ -3282,6 +3282,8 @@ gp_slice_arm_partial_plan(Query *original, PlannedStmt *stmt)
 	}
 	if (plan == NULL || !IsA(plan, Agg))
 		return false;
+	elog(LOG, "Q98W5 plen=%d olen=%d",
+		 list_length(plan->targetlist), list_length(original->targetList));
 	if (list_length(plan->targetlist) != list_length(original->targetList))
 		return false;
 	{
@@ -3294,7 +3296,10 @@ gp_slice_arm_partial_plan(Query *original, PlannedStmt *stmt)
 			TargetEntry *otle = lfirst_node(TargetEntry, lo);
 
 			if (exprType((Node *) ptle->expr) != exprType((Node *) otle->expr))
+			{
+				elog(LOG, "Q98W5 typemis");
 				return false;
+			}
 		}
 	}
 	return gp_slice_join_partial(original, stmt, plan, parent, sort_above,
@@ -7284,6 +7289,10 @@ gp_slice_join_load_policies(Query *parse, List *tables)
 		if (table->synthetic)
 			continue;
 		rte = rt_fetch(table->rti, table->query->rtable);
+		elog(LOG, "Q98P rti=%d relid=%u ok=%d", table->rti,
+			 rte->relid,
+			 rte->rtekind == RTE_RELATION &&
+			 gp_policy_get(rte->relid, &table->policy));
 		if (rte->rtekind != RTE_RELATION ||
 			!gp_policy_get(rte->relid, &table->policy))
 			return false;
@@ -12477,8 +12486,11 @@ gp_slice_join_query(Query *parse)
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
 		return NULL;
-	if (parse->hasWindowFuncs ||
-		parse->setOperations != NULL ||
+	/*
+	 * A window of the query rides above the slice: the machinery answers
+	 * the grouped rows of the join whole, and the window reads them whole
+	 */
+	if (parse->setOperations != NULL ||
 		parse->groupingSets != NIL || parse->rowMarks != NIL ||
 		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok &&
 		 !gp_bcast_distinct_ok))
@@ -13941,6 +13953,8 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	 */
 	dedup_ok = gp_bcast_distinct_ok || !original->hasAggs;
 	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+							(original->hasWindowFuncs &&
+							 IsA(plan, WindowAgg)) ||
 							(dedup_ok &&
 							 (IsA(plan, Unique) || IsA(plan, Group) ||
 							  (IsA(plan, Agg) &&
@@ -13953,10 +13967,15 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	}
 	if (plan == NULL)
 		return false;
+	elog(LOG, "Q98W5 landed tag=%d sortabove=%d win=%d",
+		 (int) nodeTag(plan), sort_above, (int) original->hasWindowFuncs);
 
 	/* Non-aggregate plans without a final Sort keep their ordering here */
 	if (original->sortClause != NIL && !sort_above && !original->hasAggs)
+	{
+		elog(LOG, "Q98W5 sortmiss");
 		return false;
+	}
 
 		/*
 	 * An aggregate above the join reads the plan positions with the types
@@ -13964,29 +13983,43 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	 * grouping over an expression delivers the expression, not its
 	 * argument), so the types must agree position by position
 	 */
-	if (list_length(plan->targetlist) != list_length(original->targetList))
-		return false;
+	if (!original->hasWindowFuncs)
 	{
-		ListCell   *lt;
-		ListCell   *lo;
-
-		forboth(lt, plan->targetlist, lo, original->targetList)
+		if (list_length(plan->targetlist) !=
+			list_length(original->targetList))
+			return false;
 		{
-			TargetEntry *ptle = lfirst_node(TargetEntry, lt);
-			TargetEntry *otle = lfirst_node(TargetEntry, lo);
+			ListCell   *lt;
+			ListCell   *lo;
 
-			if (exprType((Node *) ptle->expr) != exprType((Node *) otle->expr))
-				return false;
+			forboth(lt, plan->targetlist, lo, original->targetList)
+			{
+				TargetEntry *ptle = lfirst_node(TargetEntry, lt);
+				TargetEntry *otle = lfirst_node(TargetEntry, lo);
+
+				if (exprType((Node *) ptle->expr) !=
+					exprType((Node *) otle->expr))
+					return false;
+			}
 		}
 	}
 
 locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	if (!gp_slice_join_from(original, &tables, &conds))
+	{
+		elog(LOG, "Q98J joinfrom");
 		return false;
+	}
 	if (!gp_slice_join_sublinks(original, &tables, &conds))
+	{
+		elog(LOG, "Q98J sublinks");
 		return false;
+	}
 	if (!gp_slice_join_load_policies(original, tables))
+	{
+		elog(LOG, "Q98J policies");
 		return false;
+	}
 
 	/*
 	 * A join of tables that sit by the ranges or the values of their keys
@@ -14001,7 +14034,12 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		if (!table->policy.replicated &&
 			(table->policy.nbuckets <= 0 ||
 			 gp_policy_has_coordinator(&table->policy)))
+		{
+			elog(LOG, "Q98W4 badtable rti=%d repl=%d nbuckets=%d",
+				 table->rti, (int) table->policy.replicated,
+				 table->policy.nbuckets);
 			return false;
+		}
 	}
 	probes_keyed = gp_slice_join_probes_keyed(tables, conds);
 	colocated = gp_slice_join_colocated(original, tables, conds);
@@ -14015,6 +14053,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	 * whole, so over libpq the slices of joins that need a motion are
 	 * refused, and the coordinator answers
 	 */
+	elog(LOG, "Q98V coloc=%d keyed=%d locus=%d",
+		 (int) colocated, (int) probes_keyed, (int) locus.kind);
 	if (!colocated &&
 		(locus.kind == GP_LOCUS_COORDINATOR ||
 		 locus.kind == GP_LOCUS_ONE_SEGMENT || original->hasSubLinks))
@@ -14029,7 +14069,10 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			 */
 			if (!original->hasSubLinks ||
 				!gp_slice_join_probe_motion(original, tables, conds, false))
+			{
+				elog(LOG, "Q98W3 probemotion");
 				return false;
+			}
 		}
 		else
 		{
@@ -14059,13 +14102,19 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 												 &kept_rows, keep_rti,
 												 keep_attno);
 			if (!motion_ok)
+			{
+				elog(LOG, "Q98W3 motionfailed");
 				return false;
+			}
 		}
 
 		motion = true;
 	}
 	else if (!probes_keyed)
+	{
+		elog(LOG, "Q98W3 probeskeyed");
 		return false;
+	}
 	else if (gp_slice_join_type_of(original) == JOIN_FULL &&
 			 locus.kind == GP_LOCUS_ONE_SEGMENT && !locus.replicated)
 	{
@@ -14083,7 +14132,10 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		 * A join that is not colocated answers wrong without its motion,
 		 * whatever the locus of the plan of the coordinator
 		 */
+	{
+		elog(LOG, "Q98W3 colocated locus=%d", locus.kind);
 		return false;
+	}
 	foreach(lc, tables)
 	{
 		GpJoinTable *table = lfirst(lc);
@@ -14096,8 +14148,13 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	if (replicated && gp_slice_union_rides_distributed(original, tables))
 		replicated = false;
 
-	/* The columns the segments return are the target list of the plan */
-	if (list_length(plan->targetlist) != list_length(original->targetList))
+	/* The columns the segments return are the target list of the plan.
+	 * A window of the query rides above the slice: its entries live in
+	 * the target list of the query and have no column of the plan of the
+	 * join, and the check of the positions reads the rest
+	 */
+	if (!original->hasWindowFuncs &&
+		list_length(plan->targetlist) != list_length(original->targetList))
 		return false;
 
 	/* An aggregate over the join can be partial even when it is not by a key */
