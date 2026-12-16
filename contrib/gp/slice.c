@@ -20260,7 +20260,7 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	from = gp_slice_selfjoin_from(parse, &rtable, &depth);
 	foreach(lc, from->fromlist)
 		gp_slice_selfjoin_leaves(lfirst(lc), &refs, &quals);
-	if (refs == NIL || list_length(refs) < 2)
+	if (refs == NIL)
 		{
 			return false;
 		}
@@ -20287,6 +20287,14 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 	}
 	if (from->quals != NULL)
 		quals = lappend(quals, from->quals);
+
+	/*
+	 * The aggregate of the query rides above the join of two answers and
+	 * more: one reference with an aggregate of its own is the shape other
+	 * machineries place, and the machinery of the pairs reads nothing of it
+	 */
+	if (parse->hasAggs && list_length(refs) < 2)
+		return false;
 
 	/*
 	 * The columns the references pair by: every equality pairs the same
@@ -20731,7 +20739,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			parent = plan;
 		plan = plan->lefttree;
 	}
-		if (plan == NULL)
+	if (plan == NULL)
 		{
 			return false;
 		}
@@ -20774,6 +20782,7 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 		Query	   *sqlq;
 		PlannedStmt *psub;
 		PlannedStmt sub;
+		Plan	   *agg;
 		double		est;
 		StringInfoData sql;
 
@@ -20811,24 +20820,33 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			 */
 			sqlq = cand;
 		}
+		agg = sub.planTree;
 		{
-			Plan	   *scan = sub.planTree;
+			Plan	   *walk = agg;
 
-			/* The plan of the branch ends in the scan of the slice */
-			while (scan != NULL && !IsA(scan, CustomScan))
+			/*
+			 * The plan of the body roots in the grouping, and the scan of
+			 * the slice rides under the chain of unary nodes the planner
+			 * folds above it, sorts of a grouping among them.  The
+			 * grouping node of a body without aggregates rides only under
+			 * a join of two answers and more: a lone answer with a
+			 * grouping of its own is the shape other machineries place
+			 */
+			if (!IsA(agg, Agg) &&
+				(!IsA(agg, Group) || list_length(ctes) < 2))
 			{
-				if (scan->righttree != NULL)
-				{
-					scan = NULL;
-					break;
-				}
-				scan = scan->lefttree;
-			}
-			if (scan == NULL ||
-				((CustomScan *) scan)->methods != &gp_slice_plan_methods)
 				return false;
-			est = sub.planTree->plan_rows;
+			}
+			while (walk != NULL && !IsA(walk, CustomScan) &&
+				   walk->righttree == NULL)
+				walk = walk->lefttree;
+			if (walk == NULL || !IsA(walk, CustomScan) ||
+				((CustomScan *) walk)->methods != &gp_slice_plan_methods)
+			{
+				return false;
+			}
 		}
+		est = ((Agg *) agg)->plan.plan_rows;
 		if (est < 100000)
 			est = 100000;
 		initStringInfo(&sql);
