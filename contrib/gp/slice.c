@@ -2398,6 +2398,9 @@ gp_slice_grouping_plan(Query *original, PlannedStmt *stmt)
 	return true;
 }
 
+/* Whether the DISTINCT of an arm of a set operation rides in its slice */
+static bool gp_slice_arm_distinct_ok = false;
+
 /* A UNION ALL leaf reads one distributed table and nothing else */
 static bool
 gp_slice_union_leaf(Query *query)
@@ -2448,12 +2451,45 @@ gp_slice_union_tree(Query *parse, Node *node)
 Query *
 gp_slice_union_query(Query *parse)
 {
+	bool		above = false;
+
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT ||
-		parse->setOperations == NULL || parse->hasAggs ||
 		parse->hasWindowFuncs || parse->hasSubLinks || parse->hasTargetSRFs ||
 		parse->hasRowSecurity || parse->cteList != NIL ||
 		parse->groupClause != NIL || parse->groupingSets != NIL ||
-		parse->distinctClause != NIL || parse->rowMarks != NIL)
+		parse->rowMarks != NIL)
+		return NULL;
+	if (parse->setOperations == NULL)
+	{
+		RangeTblEntry *rte;
+
+		/*
+		 * The operation rides in the only subquery of the FROM, and an
+		 * aggregate of the query reads the whole answer of it: the
+		 * machinery lifts the operation here, the aggregate of the
+		 * coordinator reads the pairs whole
+		 */
+		if (parse->jointree == NULL || !IsA(parse->jointree, FromExpr) ||
+			list_length(parse->jointree->fromlist) != 1 ||
+			parse->jointree->quals != NULL ||
+			!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+			return NULL;
+		rte = rt_fetch(linitial_node(RangeTblRef,
+									 parse->jointree->fromlist)->rtindex,
+					   parse->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->subquery->setOperations == NULL)
+			return NULL;
+		parse = rte->subquery;
+		above = true;
+	}
+	if (above && !parse->hasAggs)
+		return NULL;
+	if (parse->hasWindowFuncs || parse->hasSubLinks || parse->hasTargetSRFs ||
+		parse->hasRowSecurity || parse->groupClause != NIL ||
+		parse->groupingSets != NIL || parse->rowMarks != NIL)
+		return NULL;
+	if (!above && (parse->hasAggs || parse->distinctClause != NIL))
 		return NULL;
 	if (!gp_slice_union_tree(parse, parse->setOperations))
 		return NULL;
@@ -2643,11 +2679,20 @@ gp_slice_union_branches_of(Query *query, bool union_all,
 				sliceable = sliceable || branch->raw != NULL;
 			}
 		}
-		if (branch->raw == NULL && !rte->subquery->hasSubLinks &&
-			(gp_slice_agg_query(rte->subquery) != NULL ||
-			 gp_slice_join_query(rte->subquery) != NULL))
+		if (branch->raw == NULL && !rte->subquery->hasSubLinks)
 		{
-			branch->raw = gp_slice_query_copy(rte->subquery);
+			branch->raw = gp_slice_agg_query(rte->subquery);
+			if (branch->raw == NULL)
+			{
+				/*
+				 * The distinct of the arm rides in its slice: the set
+				 * operation above the arms deduplicates the rows the
+				 * segments answer anyway
+				 */
+				gp_slice_arm_distinct_ok = rte->subquery->distinctClause != NIL;
+				branch->raw = gp_slice_join_query(rte->subquery);
+				gp_slice_arm_distinct_ok = false;
+			}
 			sliceable = sliceable || branch->raw != NULL;
 		}
 
@@ -2700,7 +2745,14 @@ gp_slice_union_branches_query(Query *parse)
 	if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
 		rte->subquery->setOperations == NULL)
 		return NIL;
-	return gp_slice_union_branches_of(rte->subquery, true,
+
+	/*
+	 * The planner flattens a UNION ALL of the subquery into an appendrel,
+	 * and keeps the SetOp nodes of an INTERSECT or an EXCEPT: the walks of
+	 * the two shapes read the leaves of their own trees
+	 */
+	return gp_slice_union_branches_of(rte->subquery,
+									  gp_slice_setop_all_union(rte->subquery->setOperations),
 									  parse->cteList, 2);
 }
 
@@ -3200,8 +3252,6 @@ gp_slice_plan_has_aggref(Plan *plan)
  * slice: the concatenation of the distinct shares of the segments keeps
  * the rows two segments answer alike
  */
-static bool gp_slice_arm_distinct_ok = false;
-
 /*
  * The lift of the gate of the DISTINCT for the body of a broadcast: the
  * segments answer the rows of the join with the duplicates of their
@@ -3332,11 +3382,10 @@ gp_slice_setop_append_apply(List *branches, PlannedStmt *stmt, Append *append,
 }
 
 /*
- * The SetOp tree of an INTERSECT or an EXCEPT mirrors the tree of the
- * set operations of the query: the branches are the inputs of the SetOp
- * nodes, below their sorts.  A hashed SetOp keeps no sorts under its
- * inputs, so the slot of every branch is written through the parent
- * chain of the plan, never through a copy of a pointer
+ * The apply of the branches along the tree of the set operations of the
+ * query: the plan mirrors the tree one to one, and the slot of every
+ * branch is written through the parent chain of the plan, never through
+ * a copy of a pointer
  */
 static bool
 gp_slice_setop_tree_apply(Query *parse, Node *node, Plan **slot,
@@ -3364,6 +3413,53 @@ gp_slice_setop_tree_apply(Query *parse, Node *node, Plan **slot,
 								  ((SetOperationStmt *) node)->rarg,
 								  &((SetOp *) *slot)->plan.righttree, stmt,
 								  branches, pos, base);
+}
+
+
+static bool
+gp_slice_setop_plan_slots(Plan **slot, List **slots)
+{
+	if (*slot == NULL)
+		return false;
+	if (IsA(*slot, SetOp))
+		return gp_slice_setop_plan_slots(&((SetOp *) *slot)->plan.lefttree,
+										 slots) &&
+			gp_slice_setop_plan_slots(&((SetOp *) *slot)->plan.righttree,
+									  slots);
+	*slots = lappend(*slots, slot);
+	return true;
+}
+
+/*
+ * The branches answer the leaves of the plan of the set operation: a
+ * branch the machinery claims has its plan replaced by the slice, and
+ * a branch it does not claim keeps the plan of the coordinator.  The
+ * leaves of the plan and the branches pair in the order of the walk
+ */
+static bool
+gp_slice_setop_branches_apply(Query *parse, Plan *plan, PlannedStmt *stmt,
+							  List *branches)
+{
+	List	   *slots = NIL;
+	ListCell   *lc;
+	int			pos = 0;
+	bool		replaced = false;
+
+	if (!gp_slice_setop_plan_slots(&plan, &slots))
+		return false;
+	if (list_length(slots) != list_length(branches))
+		return false;
+	foreach(lc, slots)
+	{
+		GpUnionBranch *branch = list_nth(branches, pos);
+
+		if (branch->raw != NULL)
+			replaced |= gp_slice_setop_branch_apply(branch->raw, stmt,
+													(Plan **) lfirst(lc),
+													branch->leaf_rti);
+		pos++;
+	}
+	return replaced;
 }
 
 /*
@@ -3542,7 +3638,6 @@ bool
 gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 {
 	Plan	   *plan;
-	int			pos = 0;
 
 	if (parse->setOperations != NULL)
 	{
@@ -3554,7 +3649,9 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 		 */
 		plan = stmt->planTree;
 		while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
-								IsA(plan, Result)))
+								IsA(plan, Result) ||
+								(parse->hasAggs && IsA(plan, Agg) &&
+								 plan->righttree == NULL)))
 			plan = plan->lefttree;
 		if (plan == NULL)
 			return false;
@@ -3562,8 +3659,7 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 			return gp_slice_setop_append_apply(branches, stmt,
 											   (Append *) plan, 0);
 		if (IsA(plan, SetOp))
-			return gp_slice_setop_tree_apply(parse, parse->setOperations,
-											 &plan, stmt, branches, &pos, 0);
+			return gp_slice_setop_branches_apply(parse, plan, stmt, branches);
 		return false;
 	}
 
@@ -3588,6 +3684,25 @@ gp_slice_union_branches_plan(Query *parse, List *branches, PlannedStmt *stmt)
 											  0, list_length(parse->rtable)))
 				return true;
 			return gp_slice_from_union_apply(parse, branches, stmt);
+		}
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			rte->subquery->setOperations != NULL)
+		{
+			/*
+			 * The planner folds the subquery of the FROM and keeps the
+			 * SetOp nodes of an INTERSECT or an EXCEPT: an aggregate of
+			 * the query rides above the SetOp, the slices of the branches
+			 * pair under it
+			 */
+			plan = stmt->planTree;
+			while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+									IsA(plan, Result) ||
+									(parse->hasAggs && IsA(plan, Agg) &&
+									 plan->righttree == NULL)))
+				plan = plan->lefttree;
+			if (plan == NULL || !IsA(plan, SetOp))
+				return false;
+			return gp_slice_setop_branches_apply(parse, plan, stmt, branches);
 		}
 		return false;
 	}
