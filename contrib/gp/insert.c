@@ -1072,6 +1072,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 			cte_ctemulti = gp_slice_ctemulti_query(parse);
 		if (grouping_original == NULL)
 			initplan_cands = gp_slice_initplan_query(parse);
+
 	}
 	if (parse->commandType == CMD_INSERT)
 		insert_original = copyObject(parse);
@@ -1129,6 +1130,8 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		replaced = gp_slice_union_plan(union_original, stmt);
 	if (!replaced && window_original != NULL)
 		replaced = gp_slice_window_plan(window_original, stmt);
+	if (!replaced && cte_ctemulti != NULL)
+		replaced = gp_slice_ctemulti_plan(cte_ctemulti, stmt);
 	if (!replaced && cte_original != NULL)
 		replaced = gp_slice_cte_plan(cte_original, stmt);
 	if (!replaced && distinct_original != NULL)
@@ -1160,8 +1163,6 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 		replaced = gp_slice_sublink_plan(parse, sublink_cands, stmt);
 	if (!replaced && cte_selfjoin != NULL)
 		replaced = gp_slice_cte_selfjoin_plan(cte_selfjoin, stmt);
-	if (!replaced && cte_ctemulti != NULL)
-		replaced = gp_slice_ctemulti_plan(cte_ctemulti, stmt);
 	if (!replaced && cte_slices != NIL)
 		replaced = gp_slice_cte_slices_plan(parse, cte_slices, stmt);
 
