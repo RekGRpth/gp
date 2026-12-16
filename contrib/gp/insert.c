@@ -1077,11 +1077,15 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (parse->commandType == CMD_INSERT)
 		insert_original = copyObject(parse);
 
-	/* A GpSlice is distributed itself, not a branch of a parallel Gather */
+	/* A GpSlice is distributed itself, not a branch of a parallel Gather.
+	 * The pairs of CTE answers stay out of the list: their detection rides
+	 * on shapes other machineries read too, and the plan the machinery of
+	 * the pairs replaces carries no branch of a parallel Gather of its own
+	 */
 	if (union_original != NULL || union_branches != NIL ||
 		union_arms != NIL || rollup_cand != NULL ||
 		sublink_cands != NIL ||
-		cte_slices != NIL || cte_selfjoin != NULL || cte_ctemulti != NULL ||
+		cte_slices != NIL || cte_selfjoin != NULL ||
 		window_original != NULL || cte_original != NULL ||
 		distinct_original != NULL || grouping_original != NULL ||
 		cte_join_original != NULL || initplan_cands != NIL)
