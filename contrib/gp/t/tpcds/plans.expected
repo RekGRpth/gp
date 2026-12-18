@@ -1,4 +1,4 @@
--- query
+-- query01
 Aggregate|
 Aggregate|
 CTE Scan|
@@ -14,7 +14,7 @@ Limit|
 Nested Loop||  ()..=____cceeekkooorrrrrssssssttttt
 Sort|
 Sort|
--- query
+-- query02
 Aggregate|
 CTE Scan|
 CTE Scan|
@@ -31,7 +31,7 @@ Seq Scan|date_dim|  ()=_adery
 Seq Scan|date_dim|  ()=_adery
 Seq Scan|gp_bcast__
 Sort|
--- query
+-- query03
 Aggregate|
 Custom Scan|item|  ()=__aacdfiimntu
 Custom Scan|store_sales
@@ -42,7 +42,7 @@ Limit|
 Nested Loop||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
 Seq Scan|date_dim|  ()=_dmoy
 Sort|
--- query
+-- query04
 Aggregate|
 Aggregate|
 Aggregate|
@@ -71,7 +71,7 @@ Seq Scan|date_dim
 Seq Scan|date_dim
 Seq Scan|date_dim
 Sort|
--- query
+-- query05
 Aggregate|
 Aggregate|
 Aggregate|
@@ -89,7 +89,7 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query06
 Aggregate|
 Aggregate||  (())*=>cnotu
 Custom Scan|customer
@@ -115,17 +115,17 @@ Sort|
 Sort|
 Sort|
 Unique|
--- query
+-- query07
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query08
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query09
 Aggregate|
 Aggregate|
 Aggregate|
@@ -157,7 +157,7 @@ Custom Scan|
 Custom Scan|
 Custom Scan|
 Seq Scan|reason|  ()=__aeknorrss
--- query
+-- query10
 Aggregate|
 Aggregate|
 Custom Scan|customer
@@ -174,7 +174,7 @@ Seq Scan|customer_demographics
 Seq Scan|gp_any__
 Seq Scan|gp_any__
 Sort|
--- query
+-- query11
 Aggregate|
 Aggregate|
 Append|
@@ -195,17 +195,17 @@ Limit|
 Seq Scan|date_dim
 Seq Scan|date_dim
 Sort|
--- query
+-- query12
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
 Sort|
 WindowAgg|
--- query
+-- query13
 Aggregate|
 Custom Scan|
--- query
+-- query14
 Aggregate|
 Aggregate|
 Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
@@ -222,12 +222,12 @@ Custom Scan|
 Limit|
 Sort|
 Sort|
--- query
+-- query15
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query16
 Aggregate|
 Custom Scan|catalog_returns
 Custom Scan|catalog_sales
@@ -247,12 +247,12 @@ Seq Scan|call_center|        """"""""""''((())),,,,::::=ACCCCCNWWWWWY[]_aaaaaccc
 Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
 Sort|
 Sort|
--- query
+-- query17
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query18
 Aggregate|
 Custom Scan|catalog_sales
 Custom Scan|customer_address|   ''(()),,,,,,::=AAAACGILMMNNNOTTY[]_aaabccehprstt{}
@@ -276,28 +276,28 @@ Seq Scan|customer_demographics|      ''''((()))::::==ADFNP___aaaaabbcccccddddeee
 Seq Scan|date_dim|  ()=_adery
 Sort|
 Sort|
--- query
+-- query19
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query20
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
 Sort|
 WindowAgg|
--- query
+-- query21
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query22
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query23
 Aggregate|
 Aggregate|
 Aggregate||     (((())))*...>IP____aceeeeefiiikllmmmnnnopqrrsssssttttuux
@@ -328,7 +328,7 @@ Hash|
 Limit|
 Seq Scan|date_dim|      ((()))==ADN__addemoryy
 Seq Scan|date_dim|      ((()))==ADN__addemoryy
--- query
+-- query24
 Aggregate|
 Aggregate|
 Aggregate||   ((()))..>IP_aaacdeeeiilllmnnnopprssssttux
@@ -336,17 +336,17 @@ CTE Scan|
 CTE Scan||  ''()::=_aaaabccehiilmnoopqrrru
 Custom Scan|
 Sort|
--- query
+-- query25
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query26
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query27
 Aggregate|
 Custom Scan|item
 Custom Scan|store_sales
@@ -361,15 +361,15 @@ Seq Scan|customer_demographics|          ''''''(((())))::::::===AADDMNNSW_____aa
 Seq Scan|date_dim|  ()=_adery
 Sort|
 Sort|
--- query
+-- query28
 Custom Scan|
 Limit|
--- query
+-- query29
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query30
 Aggregate|
 Aggregate|
 CTE Scan|
@@ -385,14 +385,14 @@ Nested Loop||  ()..=______aaaacccccddddddeeeeekkmmnoorrrrrrrsssssssstttuuu
 Sort|
 Sort|
 Sort|
--- query
+-- query31
 Custom Scan|
 Sort|
--- query
+-- query32
 Aggregate|
 Custom Scan|
 Limit|
--- query
+-- query33
 Aggregate|
 Aggregate|
 Aggregate|
@@ -409,10 +409,10 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query34
 Custom Scan|
 Sort|
--- query
+-- query35
 Aggregate|
 Aggregate|
 Aggregate|
@@ -431,7 +431,7 @@ Seq Scan|customer_demographics
 Seq Scan|gp_any__
 Seq Scan|gp_any__
 Sort|
--- query
+-- query36
 Aggregate|
 Custom Scan|item
 Custom Scan|store_sales
@@ -446,12 +446,12 @@ Seq Scan|date_dim|  ()=_adery
 Sort|
 Sort|
 WindowAgg|
--- query
+-- query37
 Custom Scan|
 Group|
 Limit|
 Sort|
--- query
+-- query38
 Aggregate|
 Custom Scan|
 Custom Scan|
@@ -465,7 +465,7 @@ Sort|
 Unique|
 Unique|
 Unique|
--- query
+-- query39
 Aggregate||                                                       """"""""""""''''''''''''''''''((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))),,,,,,,,,,,,,,,................./::::::::::::::::::::::::>AAAAACCCCCDDDDDEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEHHHHHHHHHHLLLLLLLLLLLNNNNNNNNNNNNNNNNNNSSSSSSSSSSTTTTTUUUWWWWW_______________aaaaaaaaaaaaaaaaabbbbbbbbbcccccccccccccccccccccccccccccdddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllllllllmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnooppppppqqqrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrsssssssssssssssssssssssssttttttttttttttttttuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvvvvvvvvvvvvvvvvvvvvvvvvvv
 CTE Scan||  ()=_dmoy
 CTE Scan||  ()=_dmoy
@@ -473,19 +473,19 @@ Custom Scan|
 Hash Join||      ((()))....==ADN________aaeeeeeehhiiiiiiiikkkkmmnnnnoorrssssssttuuvvvvwwww
 Hash|
 Sort|
--- query
+-- query40
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query41
 Aggregate|
 Custom Scan|item|                                                                                                                                                                                                                                    ''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))).//::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::=========================================================AAAAAAAAAAAAAAAAAAAAAAAAAAABBBCCCDDDDDDDDDDDDDDDDDDDDDDDDDDDEGLMMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOPPRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRTTWWWW__________________________________________________________aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeefffffgggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkklllllllllllllllllllllllllllllllllllmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppqrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrssssssssssssssssssssssssssssssssssssssssssssstttttttttttttttttttttttttttttttttttttuuuuuuuuuuuuuuuuuuuuuuuuuvwxxxyyyyyyyyyyyyyyyzzzzzzzzzzzzzzzzz
 Custom Scan|item|           ((((()))))<==>>AADDNNPS_____aaaaabccddeffiiiilmmnnnprttuuux
 Limit|
 Sort|
 Unique|
--- query
+-- query42
 Aggregate|
 Custom Scan|item|  ()=__aadegiimnr
 Custom Scan|store_sales
@@ -497,7 +497,7 @@ Limit|
 Seq Scan|date_dim|      ((()))==ADN__addemoryy
 Sort|
 Sort|
--- query
+-- query43
 Aggregate|
 Custom Scan|store_sales
 Custom Scan|store|  ''()-::=__ceeffgimmnorssttu
@@ -508,7 +508,7 @@ Limit|
 Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
 Seq Scan|date_dim|  ()=_adery
 Sort|
--- query
+-- query44
 Aggregate|
 Aggregate|
 Aggregate||              ""''((((((((()))))))))*,,..::::>ACDEEEEEEHHILLLNNNNPSSTUW___aaaaabcccccdeeeeeegiiiiiiiiiikllllmmmmmmmnnnnnnnnopppqrrrrrrrrsssttttuuuuuuuvx
@@ -535,12 +535,12 @@ Subquery Scan|
 Subquery Scan|
 WindowAgg|
 WindowAgg|
--- query
+-- query45
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query46
 Aggregate|
 Custom Scan|customer
 Custom Scan|customer_address
@@ -559,7 +559,7 @@ Seq Scan|date_dim|        ''''((((())))),,,::::==AAADNNNYY[[]]__adddeeeeeggiinno
 Seq Scan|household_demographics|      ((()))==OR____cccdddeeehhhilnnoopttuuv
 Sort|
 Sort|
--- query
+-- query47
 Aggregate|
 CTE Scan|
 CTE Scan|
@@ -584,10 +584,10 @@ Sort|
 Sort|
 WindowAgg|
 WindowAgg|
--- query
+-- query48
 Aggregate|
 Custom Scan|
--- query
+-- query49
 Aggregate|
 Aggregate|
 Aggregate|
@@ -617,12 +617,12 @@ WindowAgg|
 WindowAgg|
 WindowAgg|
 WindowAgg|
--- query
+-- query50
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query51
 Aggregate|
 Aggregate|
 CTE Scan|
@@ -645,7 +645,7 @@ Subquery Scan||  ()..>__aabcceeeeiillmmorstttuuuuvvwyy
 WindowAgg|
 WindowAgg|
 WindowAgg|
--- query
+-- query52
 Aggregate|
 Custom Scan|item|  ()=__aadegiimnr
 Custom Scan|store_sales
@@ -657,11 +657,11 @@ Limit|
 Seq Scan|date_dim|      ((()))==ADN__addemoryy
 Sort|
 Sort|
--- query
+-- query53
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query54
 Aggregate|
 Aggregate|
 Custom Scan|store
@@ -684,12 +684,12 @@ Sort|
 Subquery Scan|
 Unique|
 Unique|
--- query
+-- query55
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query56
 Aggregate|
 Aggregate|
 Aggregate|
@@ -706,7 +706,7 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query57
 Aggregate|
 CTE Scan|
 CTE Scan|
@@ -731,7 +731,7 @@ Sort|
 Sort|
 WindowAgg|
 WindowAgg|
--- query
+-- query58
 Aggregate|
 Aggregate|
 Aggregate|
@@ -774,7 +774,7 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query59
 Aggregate|
 CTE Scan|
 CTE Scan|
@@ -795,7 +795,7 @@ Limit|
 Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
--- query
+-- query60
 Aggregate|
 Aggregate|
 Aggregate|
@@ -812,16 +812,16 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query61
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query62
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query63
 Aggregate|
 Custom Scan|item|                                     """"""""""""""""########''''''''''''((((((((((((((())))))))))))))),,,,,,,,,,,,,,,,-::::::::::::======AAAAAAAAAABCDDDDEMMNNNNNNNNNNORWYYYYYY[[[[[[]]]]]]______aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbccccccccccccccccccccccccddddeeeeeeeeeeeeeeeeeeeefffgggggggggggghhhhhhhhhhhhiiiiiiiiiiiiiiiiikklllllllllllllllllllllllmmmmmmmmmmmmmnnnnnnnnnnnooooooooooooooooooooopppppppppppppppprrrrrrrrrrrrrrrrrrrrrrrrrrrrssssssssssssssssssssttttttttttuuuvxxyy{{{{{{}}}}}}
 Custom Scan|store
@@ -836,7 +836,7 @@ Seq Scan|date_dim|   ''(()),,,,,,,,,,,::=ANY[]__deeeghimnnoqrstt{}
 Sort|
 Subquery Scan||               ''((((()))))-...../::::>>ACDEEEEEEHHLLLNNNNSSTUW_______aaaaaaaabcceeeeeeggghhhiilllllllmmmmmmmmmmnnnnnooopppprrsssssssssstttttttuuuvvvyyy
 WindowAgg|
--- query
+-- query64
 Aggregate|
 Aggregate||    ''(((())))*..::>__accceeeeiikmmmmmnnorrssssssttuuu
 CTE Scan|
@@ -889,11 +889,11 @@ Seq Scan|income_band
 Seq Scan|promotion
 Sort|
 Sort|
--- query
+-- query65
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query66
 Aggregate|
 Aggregate|
 Aggregate|
@@ -928,7 +928,7 @@ Seq Scan|warehouse
 Sort|
 Sort|
 Sort|
--- query
+-- query67
 Aggregate|
 Custom Scan|item
 Custom Scan|store
@@ -945,7 +945,7 @@ Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
 Subquery Scan|
 WindowAgg|
--- query
+-- query68
 Aggregate|
 Custom Scan|customer
 Custom Scan|customer_address
@@ -964,7 +964,7 @@ Seq Scan|date_dim|           ''((((())))),,::<===>AAADDNNNY[]___adddddeeegimmnoo
 Seq Scan|household_demographics|      ((()))==OR____cccdddeeehhhilnnoopttuuv
 Sort|
 Sort|
--- query
+-- query69
 Aggregate|
 Aggregate|
 Custom Scan|catalog_sales
@@ -991,7 +991,7 @@ Seq Scan|date_dim|          (((())))<===>AADDNN___adddemmooryyy
 Seq Scan|date_dim|          (((())))<===>AADDNN___adddemmooryyy
 Seq Scan|gp_any__
 Sort|
--- query
+-- query70
 Aggregate|
 Aggregate|
 Custom Scan|store
@@ -1020,19 +1020,19 @@ Subquery Scan|
 Unique|
 WindowAgg|
 WindowAgg|
--- query
+-- query71
 Aggregate|
 Custom Scan|
 Sort|
--- query
+-- query72
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query73
 Custom Scan|
 Sort|
--- query
+-- query74
 Aggregate|
 Aggregate|
 Append|
@@ -1054,7 +1054,7 @@ Seq Scan|date_dim|   ''(()),::=ANY[]_adeeeginrrty{}
 Seq Scan|date_dim|   ''(()),::=ANY[]_adeeeginrrty{}
 Sort|
 Sort|
--- query
+-- query75
 Aggregate|
 Append|
 Custom Scan|
@@ -1092,7 +1092,7 @@ Seq Scan|date_dim
 Sort|
 Sort|
 Unique|
--- query
+-- query76
 Aggregate|
 Append|
 Custom Scan|
@@ -1100,7 +1100,7 @@ Custom Scan|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query77
 Aggregate|
 Aggregate|
 Aggregate|
@@ -1157,7 +1157,7 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query78
 Aggregate|
 Aggregate|
 Aggregate|
@@ -1185,11 +1185,11 @@ Seq Scan|date_dim
 Seq Scan|date_dim
 Seq Scan|date_dim
 Sort|
--- query
+-- query79
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query80
 Aggregate|
 Aggregate|
 Aggregate|
@@ -1206,7 +1206,7 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query81
 Aggregate|
 Aggregate|
 CTE Scan|
@@ -1224,12 +1224,12 @@ Nested Loop||        (((((())))))*.....=>ADN______aaaaacccccccceeeegllnnoorrrrrr
 Sort|
 Sort|
 Sort|
--- query
+-- query82
 Custom Scan|
 Group|
 Limit|
 Sort|
--- query
+-- query83
 Aggregate|
 Aggregate|
 Aggregate|
@@ -1278,16 +1278,16 @@ Sort|
 Sort|
 Sort|
 Sort|
--- query
+-- query84
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query85
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query86
 Aggregate|
 Custom Scan|item
 Custom Scan|web_sales
@@ -1300,7 +1300,7 @@ Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
 Sort|
 WindowAgg|
--- query
+-- query87
 Aggregate|
 Custom Scan|
 Custom Scan|
@@ -1313,34 +1313,34 @@ Sort|
 Unique|
 Unique|
 Unique|
--- query
+-- query88
 Custom Scan|
--- query
+-- query89
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query90
 Aggregate|
 Aggregate|
 Custom Scan|
 Custom Scan|
 Limit|
 Result|
--- query
+-- query91
 Aggregate|
 Custom Scan|
 Sort|
--- query
-Aggregate|
-Custom Scan|
-Limit|
-Sort|
--- query
+-- query92
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query93
+Aggregate|
+Custom Scan|
+Limit|
+Sort|
+-- query94
 Aggregate|
 Custom Scan|customer_address|  ''()::=KO_aaabccehprstt
 Custom Scan|web_returns
@@ -1358,7 +1358,7 @@ Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
 Seq Scan|web_site|  ''()::=__aaabbcceehimmnnoppprrwy
 Sort|
 Sort|
--- query
+-- query95
 Aggregate|
 CTE Scan|
 CTE Scan|
@@ -1385,12 +1385,12 @@ Seq Scan|date_dim|      ''''((()))----::::<==>ADN__aaaaddddddeeeetttt
 Seq Scan|web_site|  ''()::=__aaabbcceehimmnnoppprrwy
 Sort|
 Sort|
--- query
+-- query96
 Aggregate|
 Custom Scan|
 Limit|
 Sort|
--- query
+-- query97
 Aggregate|
 Custom Scan|
 Custom Scan|catalog_sales
@@ -1406,13 +1406,13 @@ Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
 Sort|
--- query
+-- query98
 Aggregate|
 Custom Scan|
 Sort|
 Sort|
 WindowAgg|
--- query
+-- query99
 Aggregate|
 Custom Scan|
 Limit|
