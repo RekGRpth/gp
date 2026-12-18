@@ -5210,7 +5210,7 @@ gp_bcast_sublink_of(Node *node, void *ctename_void)
 		}
 	}
 	return expression_tree_walker(node, gp_bcast_sublink_of,
-								  (void *) ctename);
+								  unconstify(char *, ctename));
 }
 
 /* Whether the query holds a sublink whose subselect reads the CTE named */
@@ -5220,12 +5220,12 @@ gp_bcast_query_sublink_of(Query *query, const char *ctename)
 	ListCell   *lc;
 
 	if (gp_bcast_sublink_of((Node *) query->jointree->quals,
-							(void *) ctename) ||
+							unconstify(char *, ctename)) ||
 		gp_bcast_sublink_of((Node *) query->targetList,
-							(void *) ctename))
+							unconstify(char *, ctename)))
 		return true;
 	if (query->setOperations != NULL &&
-		gp_bcast_sublink_of(query->setOperations, (void *) ctename))
+		gp_bcast_sublink_of(query->setOperations, unconstify(char *, ctename)))
 		return true;
 
 	/*
@@ -5307,7 +5307,7 @@ gp_bcast_sublink_cte_read(Node *node, const char *ctename)
 								ctename))
 		return true;
 	return expression_tree_walker(node, gp_bcast_sublink_cte_read,
-								  (void *) ctename);
+								  unconstify(char *, ctename));
 }
 
 /*
@@ -11597,14 +11597,14 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 	}
 	if (plan == NULL || (!IsA(plan, NestLoop) && !IsA(plan, HashJoin) &&
 						 !IsA(plan, MergeJoin)))
-	return false;;
+	return false;
 	join = (Join *) plan;
 	if (join->jointype != JOIN_INNER && join->jointype != JOIN_LEFT &&
 		join->jointype != JOIN_RIGHT)
 	return false;
 	/* Non-aggregate plans without a final Sort keep their ordering here */
 	if (original->sortClause != NIL && !sort_above)
-	return false;
+		return false;
 	/*
 	 * One side is the scan of the CTE, the other is the gather of the
 	 * table.  The build side of a hash join hangs under its Hash
@@ -11630,7 +11630,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 			cte_kept = join->jointype == JOIN_RIGHT;
 		}
 		else
-		return false;
+			return false;
 	}
 
 	/* The gather scans the table of the query, not another relation */
@@ -11647,27 +11647,27 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 		}
 	}
 	if (planrti == 0)
-	return false;
+		return false;
 	/* The subplan of the CTE is the aggregate over the gather, as before */
 	cteplanid = ((CteScan *) ctescan)->ctePlanId;
 	if (cteplanid <= 0 || cteplanid > list_length(stmt->subplans))
-	return false;
+		return false;
 	subplan = list_nth(stmt->subplans, cteplanid - 1);
 	plan = subplan;
 	while (plan != NULL && !IsA(plan, Agg))
 	{
 		if (plan->righttree != NULL)
-		return false;
+			return false;
 		plan = plan->lefttree;
 	}
 	if (plan == NULL)
-	return false;
+		return false;
 	agg = (Agg *) plan;
 	below = agg->plan.lefttree;
 	while (below != NULL && (IsA(below, Sort) || IsA(below, IncrementalSort)))
 		below = below->lefttree;
 	if (below == NULL || !gp_is_gather(below))
-	return false;
+		return false;
 	/*
 	 * The quals of the scan of the CTE hold the Params of the init plans,
 	 * and their columns are the columns of the answer of the CTE
@@ -11678,7 +11678,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 		TargetEntry *tle = linitial(((CteScan *) ctescan)->scan.plan.targetlist);
 
 		if (tle == NULL || !IsA(tle->expr, Var))
-		return false;
+			return false;
 		cteglobal = ((Var *) tle->expr)->varno;
 	}
 
@@ -11686,12 +11686,12 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 	cte = linitial_node(CommonTableExpr, original->cteList);
 	ctequery = castNode(Query, cte->ctequery);
 	if (!gp_slice_cte_join_leaves(original, &sides))
-	return false;
+		return false;
 	if (sides.tableti != planrti)
-	return false;
+		return false;
 	rte = rt_fetch(sides.tableti, original->rtable);
 	if (!gp_policy_get(rte->relid, &policy))
-	return false;
+		return false;
 	ctetable.rti = linitial_node(RangeTblRef,
 								 ((FromExpr *) ctequery->jointree)->fromlist)->rtindex;
 	rte = rt_fetch(ctetable.rti, ctequery->rtable);
@@ -11711,7 +11711,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 			gp_slice_cte_join_pairs(((JoinExpr *) lfirst(lc))->quals, &sides,
 									ctequery, &pairs);
 	if (!gp_slice_cte_join_keys(ctequery, pairs, &tablekeys, &groupkeys))
-	return false;
+		return false;
 	nkeys = list_length(ctequery->groupClause);
 
 	/*
@@ -11724,12 +11724,12 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 		Var		   *var;
 
 		if (!IsA(tle->expr, Var) || ((Var *) tle->expr)->varattno <= 0)
-		return false;
+			return false;
 		var = (Var *) tle->expr;
 
 		/* The plan groups by the same column the analysis found */
 		if (var->varattno != groupkeys[i])
-		return false;
+			return false;
 	}
 
 	/*
@@ -11741,7 +11741,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 	if (original->hasSubLinks)
 	{
 		if (gp_slice_cte_join_has_subplan(stmt->planTree))
-		return false;
+			return false;
 		foreach_node(SubPlan, ip, stmt->planTree->initPlan)
 		{
 			Plan	   *sub;
@@ -11766,7 +11766,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 		gp_slice_cte_join_param_count(stmt->planTree, &nparams);
 		gp_slice_cte_join_param_count_exprs((Node *) ctequal, &nqual);
 		if (nqual == 0 || nparams != nqual)
-		return false;
+			return false;
 		/* The columns the filter names must come out of the join */
 		ctx.join = &join->plan;
 		ctx.cterti = cteglobal;
@@ -11774,12 +11774,12 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 		ctequalm = (List *) gp_slice_cte_join_qual_var((Node *) copyObject(ctequal),
 													   &ctx);
 		if (!ctx.ok)
-		return false;
+			return false;
 		/* The segments answer the join without the sublinks of the query */
 		original->jointree->quals = gp_slice_cte_join_strip(
 			original->jointree->quals);
 		if (gp_slice_cte_join_has_sublink((Node *) original, NULL))
-		return false;
+			return false;
 	}
 
 	/*
@@ -11849,7 +11849,7 @@ gp_slice_cte_join_plan(Query *original, PlannedStmt *stmt)
 
 	/* The columns the segments return are the target list of the join */
 	if (list_length(join->plan.targetlist) != list_length(original->targetList))
-	return false;
+		return false;
 	{
 		CustomScan *cscan = gp_slice_make(&join->plan, original, false, true,
 										  original->sortClause);
@@ -13686,7 +13686,7 @@ gp_slice_cte_referenced(Query *query, const char *ctename)
 			return true;
 	}
 	return query_tree_walker(query, gp_slice_cte_ref_walker,
-							 (void *) ctename, 0);
+							 unconstify(char *, ctename), 0);
 }
 
 /*
@@ -16018,8 +16018,8 @@ gp_partial_func(const char *name, Oid argtype)
 {
 	Oid			funcoid;
 
-	funcoid = LookupFuncName(list_make2(makeString((char *) "pg_catalog"),
-										makeString((char *) name)),
+	funcoid = LookupFuncName(list_make2(makeString("pg_catalog"),
+										makeString(unconstify(char *, name))),
 							 1, &argtype, true);
 	return funcoid;
 }
