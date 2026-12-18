@@ -6487,6 +6487,7 @@ gp_bcast_cte_materialize(Query *parse, CommonTableExpr *the_cte,
 
 		gp_bcast_busy = false;
 		gp_bcast_distinct_ok = true;
+
 		SPI_connect();
 		initStringInfo(&ins);
 		appendStringInfo(&ins, "INSERT INTO %s SELECT * FROM (VALUES ",
@@ -19043,14 +19044,6 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 	agg = (Agg *) plan;
 	if (agg->numCols != list_length(original->groupClause))
 		return false;
-	/*
-	 * An aggregate that rides the aggregate of a derived table keeps to
-	 * the coordinator for now: the split of the nested form answers the
-	 * shapes of one platform's planner only, and the plans of the other
-	 * platforms the CI builds carry the bodies whole.  The gate returns
-	 * the split when the shapes agree everywhere
-	 */
-	return false;
 
 	/* The whole state zeroes: below_seen and allow_distinct carry no
 	 * entry of their own, and the stack must not answer for them */
