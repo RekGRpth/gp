@@ -1504,7 +1504,7 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 				entries[i]->in_xact ? "" : "BEGIN; ",
 				snapshots, sql);
 		else
-			commands[i] = entries[i]->in_xact ? (char *) sql :
+			commands[i] = entries[i]->in_xact ? unconstify(char *, sql) :
 				psprintf("%s; %s", gp_xact_begin(), sql);
 		entries[i]->in_xact = true;
 	}
@@ -1542,7 +1542,7 @@ gp_copy_open(const char *sql, int only, GpSegment **segments)
 	results = palloc0_array(PGresult *, nsegments);
 	for (int i = 0; i < nsegments; i++)
 	{
-		commands[i] = entries[i]->in_xact ? NULL : (char *) gp_xact_begin();
+		commands[i] = entries[i]->in_xact ? NULL : unconstify(char *, gp_xact_begin());
 		entries[i]->in_xact = true;
 	}
 	ndispatched++;
@@ -1552,7 +1552,7 @@ gp_copy_open(const char *sql, int only, GpSegment **segments)
 
 	for (int i = 0; i < nsegments; i++)
 	{
-		commands[i] = (char *) sql;
+		commands[i] = unconstify(char *, sql);
 		entries[i]->busy = PQsendQuery(entries[i]->conn, sql);
 	}
 	for (int i = 0; i < nsegments; i++)
@@ -1687,7 +1687,7 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
 				commands[i] = NULL;
 				continue;
 			}
-			commands[i] = (char *) gp_xact_begin();
+			commands[i] = unconstify(char *, gp_xact_begin());
 			entries[i]->in_xact = true;
 			begin = true;
 		}
@@ -2083,7 +2083,7 @@ gp_dispatch_same(const GpSegment *segments, GpConnection **entries,
 	PGresult  **results;
 
 	for (int i = 0; i < nsegments; i++)
-		commands[i] = (char *) sql;
+		commands[i] = unconstify(char *, sql);
 	results = gp_dispatch(segments, entries, nsegments, commands, what);
 	for (int i = 0; i < nsegments; i++)
 		PQclear(results[i]);
@@ -2153,7 +2153,7 @@ gp_dispatch_nonxact(const char *sql, const char *oids, const char *undo,
 							 "setting the parameters of the command");
 
 		for (int i = 0; i < nsegments; i++)
-			commands[i] = (char *) sql;
+			commands[i] = unconstify(char *, sql);
 		results = gp_dispatch_wait(entries, nsegments, commands);
 
 		for (int i = 0; i < nsegments; i++)
@@ -2173,7 +2173,7 @@ gp_dispatch_nonxact(const char *sql, const char *oids, const char *undo,
 					if (results[i] != NULL &&
 						PQresultStatus(results[i]) == PGRES_COMMAND_OK)
 					{
-						undos[i] = (char *) undo;
+						undos[i] = unconstify(char *, undo);
 						any = true;
 					}
 				if (any)
