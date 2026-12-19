@@ -612,6 +612,37 @@ SELECT i, 'AAAAAAAA' || lpad(i::text, 8, '0'),
        'United States', -6.00, (rnd(i, 233) % 800) / 100.0
 FROM generate_series(1, 50) i;
 
+-- The probes of query23 answer rows: customer 1 becomes the one best
+-- customer (its store sales top every other share), item 1 becomes a
+-- frequent item (eight sales of one date pass the count of the
+-- having), and customer 1 buys item 1 in the July of 2000 on the
+-- catalog and the web.  The random shares alone leave the answer of
+-- the query empty, and an empty answer compares an empty answer with
+-- itself
+INSERT INTO store_sales
+    (ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_ticket_number,
+     ss_quantity, ss_list_price, ss_sales_price, ss_ext_sales_price)
+SELECT 913, 1, 1 + i, i, 1, 10.00, 10.00, 10.00
+FROM generate_series(1, 8) i;
+
+INSERT INTO store_sales
+    (ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_ticket_number,
+     ss_quantity, ss_list_price, ss_sales_price, ss_ext_sales_price)
+VALUES (914, 1, 1, 9001, 100, 500.00, 500.00, 50000.00),
+       (915, 1, 1, 9002, 100, 500.00, 500.00, 50000.00),
+       (916, 1, 1, 9003, 100, 500.00, 500.00, 50000.00);
+
+INSERT INTO catalog_sales
+    (cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk, cs_order_number,
+     cs_quantity, cs_list_price, cs_sales_price, cs_ext_sales_price)
+VALUES (913, 1, 1, 1, 2, 500.00, 500.00, 1000.00),
+       (914, 1, 1, 2, 3, 500.00, 500.00, 1500.00);
+
+INSERT INTO web_sales
+    (ws_sold_date_sk, ws_bill_customer_sk, ws_item_sk, ws_order_number,
+     ws_quantity, ws_list_price, ws_sales_price, ws_ext_sales_price)
+VALUES (913, 1, 1, 1, 1, 700.00, 700.00, 700.00);
+
 ANALYZE store_sales; ANALYZE store_returns; ANALYZE catalog_sales;
 ANALYZE web_returns; ANALYZE catalog_returns; ANALYZE inventory;
 ANALYZE web_sales; ANALYZE customer; ANALYZE customer_address;

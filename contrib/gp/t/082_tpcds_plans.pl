@@ -287,13 +287,21 @@ my $actual = '';
 my $n = 0;
 foreach my $q (@queries)
 {
-	my $rows = run('EXPLAIN (FORMAT JSON, COSTS OFF) '
-				   . slurp_file("$dir/$q.sql"));
-	# The plan rides in one row of JSON: the walk sorts the children
-	# of the hash joins and the characters of their conditions, and
-	# loses the numbers of the names of the replicas
-	my $plan = JSON::PP->new->decode($rows)->[0]{Plan};
-	my @desc = sort { $a cmp $b } plan_descriptors($plan);
+	# The queries run in parts the way 056 runs them: the file of a
+	# query carries several statements, and the answer of a part rides
+	# into the psql output after the JSON of its explain once the data
+	# of the query answers rows
+	my @desc;
+	foreach my $chunk (grep { /\S/ } split(/;/, slurp_file("$dir/$q.sql")))
+	{
+		my $rows = run('EXPLAIN (FORMAT JSON, COSTS OFF) ' . $chunk);
+		# The plan rides in one row of JSON: the walk sorts the children
+		# of the hash joins and the characters of their conditions, and
+		# loses the numbers of the names of the replicas
+		my $plan = JSON::PP->new->decode($rows)->[0]{Plan};
+		push(@desc, plan_descriptors($plan));
+	}
+	@desc = sort { $a cmp $b } @desc;
 	$actual .= "-- $q\n" . plans_canonical(join("\n", @desc)) . "\n";
 	$n++;
 }
