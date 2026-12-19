@@ -19026,8 +19026,77 @@ gp_slice_join_resno_walk(Node *node, GpResnoWalk *walk)
 	return expression_tree_walker(node, gp_slice_join_resno_walk, walk);
 }
 
-/* A partitioned join feeds the same partial aggregate as a single table */
 /* The walk of the aggregates of a body for the nested ones */
+typedef struct GpNestedAggWalk
+{
+	List	   *rtable;
+	bool		nested;
+	List	   *rtis;			/* the range tables of the derived tables found */
+} GpNestedAggWalk;
+
+static bool
+gp_slice_nested_agg_walker(Node *node, void *context)
+{
+	GpNestedAggWalk *walk = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+		return false;
+	if (IsA(node, Aggref))
+	{
+		ListCell   *la;
+
+		/* count(*) carries no argument at all */
+		foreach(la, ((Aggref *) node)->args)
+		{
+			List	   *vars = pull_var_clause(lfirst(la),
+											   PVC_INCLUDE_PLACEHOLDERS);
+			ListCell   *lv;
+
+			foreach(lv, vars)
+			{
+				Var		   *var = lfirst(lv);
+				RangeTblEntry *rte;
+
+				if (!IsA(var, Var) || var->varno <= 0 ||
+					var->varno > list_length(walk->rtable))
+					continue;
+				rte = rt_fetch(var->varno, walk->rtable);
+				if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+					rte->subquery->hasAggs)
+				{
+					walk->nested = true;
+					if (!list_member_int(walk->rtis, var->varno))
+						walk->rtis = lappend_int(walk->rtis, var->varno);
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_nested_agg_walker, context);
+}
+
+/*
+ * Whether an aggregate of the body rides the aggregates of a derived
+ * table (the max of query23 rides the sums of the customers)
+ */
+static bool
+gp_slice_join_nested_aggs(Query *original)
+{
+	GpNestedAggWalk walk;
+
+	walk.rtable = original->rtable;
+	walk.nested = false;
+	walk.rtis = NIL;
+	(void) gp_slice_nested_agg_walker((Node *) original->targetList, &walk);
+	if (!walk.nested)
+		(void) gp_slice_nested_agg_walker(original->havingQual, &walk);
+	return walk.nested;
+}
+
+/* A partitioned join feeds the same partial aggregate as a single table */
 static bool
 gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 					  Plan *parent, bool sort_above, bool motion)
@@ -19043,6 +19112,16 @@ gp_slice_join_partial(Query *original, PlannedStmt *stmt, Plan *plan,
 		return false;
 	agg = (Agg *) plan;
 	if (agg->numCols != list_length(original->groupClause))
+		return false;
+
+	/*
+	 * An aggregate riding the aggregates of a derived table keeps no
+	 * combine of the inner grouping in this path: the coordinator would
+	 * answer the outer aggregate over the partials of the segments.  The
+	 * split of the nested shapes waits for its gate, so the machine
+	 * refuses and the coordinator answers the body whole
+	 */
+	if (gp_slice_join_nested_aggs(original))
 		return false;
 
 	/* The whole state zeroes: below_seen and allow_distinct carry no
