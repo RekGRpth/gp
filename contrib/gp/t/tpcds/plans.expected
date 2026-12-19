@@ -301,39 +301,30 @@ Sort|
 Aggregate|
 Aggregate|
 Aggregate|
-Aggregate||     (((())))*...>IP____aceeeeefiiikllmmmnnnopqrrsssssttttuux
-Aggregate||  ((())).>__ceeefiimmnnnqrssssttttuu
+Aggregate||       (((((())))))**....::>IP________aaaaaccceeeeeeeeiiiilllllmmnnnnoooppqrrrrrssssssssssssstttttuuuxy
+Aggregate||  (())*>cnotu
 Append|
 CTE Scan|
-CTE Scan|
-CTE Scan|
-CTE Scan|
-CTE Scan|
 Custom Scan|
 Custom Scan|
-Custom Scan|catalog_sales
 Custom Scan|customer
+Custom Scan|customer
+Custom Scan|item
 Custom Scan|store_sales
-Custom Scan|web_sales
-Hash Join||  ()..=_________abbbcccceeeeeeikklllmmmooorrrsssssssssssttttuuuww
-Hash Join||  ()..=________aaaabddddddeeeeeikkllmosssssstttww
-Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
-Hash Join||  ()..=________aaabbcccccceeeeegikkllllmmmoooorrrssssssssssstttttuuu
-Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
-Hash Join||  ()..=_______abeeeeeeefiiikklmmmnqrssssssssttttuww
-Hash Join||  ()..=______aaacceeeeeefgiiikkllmmmnoqrsssssssstttttu
-Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
-Hash|
-Hash|
-Hash|
+Custom Scan|store_sales
+Custom Scan|store_sales
+Hash Join||  ()..=_________aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash Join||  ()..=______acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
 Hash|
 Hash|
 Hash|
 Hash|
 Hash|
 Limit|
-Seq Scan|date_dim|      ((()))==ADN__addemoryy
-Seq Scan|date_dim|      ((()))==ADN__addemoryy
+Seq Scan|date_dim|   ''(()),,,::=ANY[]_adeeeginrrty{}
 Seq Scan|date_dim|   ''(()),,,::=ANY[]_adeeeginrrty{}
 -- query
 Aggregate|
