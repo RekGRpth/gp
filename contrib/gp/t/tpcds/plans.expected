@@ -208,6 +208,9 @@ Custom Scan|
 -- query
 Aggregate|
 Aggregate|
+Aggregate|
+Aggregate||   ((()))..>IP____aaaccdeeeghiiiillmnnooprrrsstttuxyy
+Aggregate||   ((()))..>IP____aaaccdeeeghiiiillmnnooprrrsstttuxyy
 Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
 Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
 Aggregate||   ((())).>IP___aaccdeegiiillmnnooprrsttuxy
@@ -215,11 +218,26 @@ Append|
 CTE Scan|
 CTE Scan|
 CTE Scan|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+CTE Scan|
+Custom Scan|
+Custom Scan|
+Custom Scan|
 Custom Scan|
 Custom Scan|
 Custom Scan|
 Custom Scan|
 Limit|
+Limit|
+Materialize|
+Merge Join|
+Seq Scan|date_dim|          (((())))===AADDNN___addddemmooryy
+Seq Scan|date_dim|          (((())))===AADDNN___addddemmooryy
+Sort|
+Sort|
+Sort|
 Sort|
 Sort|
 -- query
@@ -301,38 +319,75 @@ Sort|
 Aggregate|
 Aggregate|
 Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate|
+Aggregate||       (((((())))))**....::>IP________aaaaaccceeeeeeeeiiiilllllmmnnnnoooppqrrrrrssssssssssssstttttuuuxy
 Aggregate||       (((((())))))**....::>IP________aaaaaccceeeeeeeeiiiilllllmmnnnnoooppqrrrrrssssssssssssstttttuuuxy
 Aggregate||  (())*>cnotu
+Aggregate||  (())*>cnotu
 Append|
+Append|
+CTE Scan|
 CTE Scan|
 Custom Scan|
 Custom Scan|
+Custom Scan|
+Custom Scan|
 Custom Scan|customer
 Custom Scan|customer
+Custom Scan|customer
+Custom Scan|customer
+Custom Scan|item
 Custom Scan|item
 Custom Scan|store_sales
 Custom Scan|store_sales
 Custom Scan|store_sales
+Custom Scan|store_sales
+Custom Scan|store_sales
+Custom Scan|store_sales
+Hash Join||  ()..=_________aaaaddddddeeeeeikkllmoorsssssssstttt
 Hash Join||  ()..=_________aaaaddddddeeeeeikkllmoorsssssssstttt
 Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
+Hash Join||  ()..=_______acccceeeeekklmmmoooorrrrssssssssssttttuuu
 Hash Join||  ()..=_______acccceeeeekklmmmoooorrrrssssssssssttttuuu
 Hash Join||  ()..=______acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash Join||  ()..=______acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
 Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
 Hash|
 Hash|
 Hash|
 Hash|
 Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Hash|
+Limit|
 Limit|
 Seq Scan|date_dim|   ''(()),,,::=ANY[]_adeeeginrrty{}
 Seq Scan|date_dim|   ''(()),,,::=ANY[]_adeeeginrrty{}
+Seq Scan|date_dim|   ''(()),,,::=ANY[]_adeeeginrrty{}
+Seq Scan|date_dim|   ''(()),,,::=ANY[]_adeeeginrrty{}
+Sort|
 -- query
 Aggregate|
 Aggregate|
+Aggregate|
+Aggregate|
+Aggregate||   ((()))..>IP_aaacdeeeiilllmnnnopprssssttux
 Aggregate||   ((()))..>IP_aaacdeeeiilllmnnnopprssssttux
 CTE Scan|
+CTE Scan|
 CTE Scan||  ''()::=_aaaabccehiilmnoopqrrru
+CTE Scan||  ''()::=_aabcceehhilllooprrss
 Custom Scan|
+Custom Scan|
+Sort|
 Sort|
 -- query
 Aggregate|
@@ -465,11 +520,18 @@ Unique|
 Unique|
 -- query
 Aggregate||                                                       """"""""""""''''''''''''''''''((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))),,,,,,,,,,,,,,,................./::::::::::::::::::::::::>AAAAACCCCCDDDDDEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEHHHHHHHHHHLLLLLLLLLLLNNNNNNNNNNNNNNNNNNSSSSSSSSSSTTTTTUUUWWWWW_______________aaaaaaaaaaaaaaaaabbbbbbbbbcccccccccccccccccccccccccccccdddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllllllllmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnooppppppqqqrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrsssssssssssssssssssssssssttttttttttttttttttuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvvvvvvvvvvvvvvvvvvvvvvvvvv
+Aggregate||                                                       """"""""""""''''''''''''''''''((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))),,,,,,,,,,,,,,,................./::::::::::::::::::::::::>AAAAACCCCCDDDDDEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEHHHHHHHHHHLLLLLLLLLLLNNNNNNNNNNNNNNNNNNSSSSSSSSSSTTTTTUUUWWWWW_______________aaaaaaaaaaaaaaaaabbbbbbbbbcccccccccccccccccccccccccccccdddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllllllllmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnooppppppqqqrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrsssssssssssssssssssssssssttttttttttttttttttuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvvvvvvvvvvvvvvvvvvvvvvvvvv
+CTE Scan||      ((())).=>ADN_cdmoovy
+CTE Scan||  ()=_dmoy
 CTE Scan||  ()=_dmoy
 CTE Scan||  ()=_dmoy
 Custom Scan|
+Custom Scan|
+Hash Join||      ((()))....==ADN________aaeeeeeehhiiiiiiiikkkkmmnnnnoorrssssssttuuvvvvwwww
 Hash Join||      ((()))....==ADN________aaeeeeeehhiiiiiiiikkkkmmnnnnoorrssssssttuuvvvvwwww
 Hash|
+Hash|
+Sort|
 Sort|
 -- query
 Aggregate|
@@ -850,12 +912,12 @@ Custom Scan|store_returns
 Custom Scan|store_sales
 Hash Join||  ()..=______aaaccddddeeeefikklmorrssssssttttu
 Hash Join||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
-Hash Join||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
 Hash Join||  ()..=______aaccddddeeefhiikkmooprrssssstttttu
-Hash Join||  ()..=______cceeeeiiikkmmnorrrrsssssssttttuu
 Hash Join||  ()..=_____aaaaccccdddddeeekkmnorrrrrsssssttuu
 Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
+Hash Join||  ()..=_____ccccccddddeeeekkmmmnooorrrsssttuu|  ()..<>____aaaaaaccccddddiillmmrrssssttttttuu
 Hash Join||  ()..=_____cccddddeeeehhhkkmmmnooorrrsssttuu
+Hash Join||  ()..=_____eeeeeiiiikkmmmnorrrrssssstttttu
 Hash|
 Hash|
 Hash|
@@ -865,16 +927,17 @@ Hash|
 Hash|
 Hash|
 Incremental Sort|
+Materialize|
 Nested Loop||              ((((((()))))))........::::<====AAADDDNNN______aacccccccccceeeeeeeeeeiiiikkmmmmnnnnoooopprrrrssssssssssssssttttttttttttxxzz
-Nested Loop||      ((()))....<=>ADN_________aaaaaaacccccccddddddddeeeeiikklllmmmmooorrrssssssssssstttttttuu
 Nested Loop||      ((()))....==ADN___________aabbcceeeeeeeeeeeeeiiiiiikkkkllmmmmmnnnooorrrrrrrrssssssssssssssstttttttttttuuu
 Nested Loop||  ()..=______aaadddddeeeekklloorssssssssttt
+Nested Loop||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
+Nested Loop||  ()..=______acceeeeiiikklmmorssssssssstttu
 Nested Loop||  ()..=_____aaaaacdddddeeekklorrrssssssssst
+Nested Loop||  ()..=_____acccddddeeeekklmmooorssssssst
 Nested Loop||  ()..=_____addddeeeehhhkklmmooorssssssst
 Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
 Nested Loop||  ()..=_____aeeikklmmmnoooooooopppprrrrssssssstt
-Nested Loop||  ()..=_____ccccccddddeeeekkmmmnooorrrsssttuu
-Nested Loop||  ()..=_____eeeeeiiiikkmmmnorrrrssssstttttu
 Seq Scan|customer_demographics
 Seq Scan|customer_demographics
 Seq Scan|date_dim
