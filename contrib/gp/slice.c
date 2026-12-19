@@ -2871,7 +2871,7 @@ gp_slice_cteprobe_replica_probe(Query *probe)
  * stand, and the segments filter the local rows against the local
  * answers
  */
-static bool	gp_slice_cteprobe_gate = false;
+static bool	gp_slice_cteprobe_gate = true;
 static bool
 gp_slice_cteprobe_replica_analyze(Query *braw)
 {
@@ -3130,11 +3130,11 @@ gp_slice_union_branches_of(Query *query, bool union_all,
 		 */
 		/*
 		 * The probes ride the replicated tables the reads of the CTEs
-		 * land in.  The path stands until the plans of every platform
-		 * the CI builds answer the probe shapes the same way: the 32-bit
-		 * and the Mode B builds carried the replicas where the 64-bit
-		 * plans kept the slices, and the locus tests expect the slices.
-		 * The gate returns the path when the shapes agree everywhere
+		 * land in.  The gate of this path stood closed over the era of
+		 * the broadcast line: the replicas its materialization built on
+		 * some platforms carried the plans the locus tests read, and
+		 * the line is gone since.  The proof of the bodies rides the
+		 * plan phase, and the analyze reads the parse alone
 		 */
 		if (gp_slice_cteprobe_gate && branch->raw == NULL &&
 			rte->subquery->hasSubLinks && outer_ctes != NIL)
