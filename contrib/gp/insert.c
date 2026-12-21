@@ -992,7 +992,10 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	int			saved_parallel_workers = max_parallel_workers_per_gather;
 
 	if (IsUnderPostmaster)
+	{
 		gp_check_modifications(parse, true);
+		gp_stmt_ident_set(query_string);
+	}
 	gp_autoanalyze_check();
 
 	/*

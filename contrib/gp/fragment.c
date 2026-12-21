@@ -20,6 +20,7 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "common/hashfn.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include <limits.h>
@@ -35,11 +36,12 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 
 #include "gp.h"
 
 /* The statement snapshots of the last attached map of this backend */
-static GpSnapshots *gp_fragment_current_snapshots = NULL;
+static GpSnapshots * gp_fragment_current_snapshots = NULL;
 
 #define GP_FRAGMENT_MAX_SNAPSHOTS 1024
 
@@ -248,4 +250,58 @@ gp_fragment_plan_nosort(const char *sql)
 	}
 	PG_END_TRY();
 	return nodeToString(stmt);
+}
+
+/*
+ * The identity of the statement whose definitions wrap here: the hash of
+ * the text of the statement and the moment of its planning.  The keys of
+ * the spooled answers of the definitions ride on it, so the executions of
+ * one definition of one statement meet one key.
+ */
+static char gp_stmt_ident[33];
+
+void
+gp_stmt_ident_set(const char *query_string)
+{
+	uint64		h;
+
+	/*
+	 * A planning that nests in the machinery of a statement — the probe
+	 * queries of a broadcast reach the hook while one already runs —
+	 * belongs to the statement it nests in: the identity of the statement
+	 * stands
+	 */
+	if (gp_bcast_busy)
+		return;
+	if (query_string != NULL)
+		h = hash_any_extended((const unsigned char *) query_string,
+							  (int) strlen(query_string), 0);
+	else
+		h = (uint64) GetCurrentTimestamp();
+	h = hash_any_extended((const unsigned char *) &h, sizeof(h),
+						  (uint64) GetCurrentTimestamp());
+	snprintf(gp_stmt_ident, sizeof(gp_stmt_ident), "%016" PRIx64, h);
+}
+
+/*
+ * Wrap the serialized plan of a definition fragment for its pull: the
+ * prefix names the key of the spooled answer — the identity of the
+ * statement and the canonical SQL of the definition, which is the deparse
+ * the fragment was planned from, one text for every reader of the
+ * definition.  The peer spools the answer under the key, and a repeated
+ * execution of one definition of one statement reads it.  Without the
+ * spool, or without an identity — a definition built by a planning that
+ * named no statement — the serialization rides alone
+ */
+char *
+gp_def_wrap(const char *canonical_sql, const char *serialized)
+{
+	uint64		h;
+
+	if (!gp_def_spool || gp_stmt_ident[0] == '\0')
+		return pstrdup(serialized);
+	h = hash_any_extended((const unsigned char *) canonical_sql,
+						  (int) strlen(canonical_sql),
+						  (uint64) strtoull(gp_stmt_ident, NULL, 16));
+	return psprintf("gpdef:%016" PRIx64 ":%s", h, serialized);
 }

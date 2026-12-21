@@ -114,6 +114,7 @@ int			gp_row_segment = 0;
 bool		gp_autoanalyze = false;
 bool		gp_read_unowned = false;
 bool		gp_local_routing = false;
+bool		gp_def_spool = true;
 static int	gp_requester_segment = 0;
 char	   *gp_database = NULL;
 int			gp_max_segments = 64;
@@ -161,6 +162,22 @@ _PG_init(void)
 							NULL,
 							NULL,
 							NULL);
+
+	DefineCustomBoolVariable("gp.def_spool",
+							 "Spool the answers of the definitions on the segments.",
+							 "The answer of a definition fragment spools in "
+							 "gp_def_spool under the data directory, keyed by "
+							 "the statement and the canonical SQL of the "
+							 "definition; a repeated execution of one "
+							 "definition reads its answer instead of "
+							 "computing it.",
+							 &gp_def_spool,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	DefineCustomIntVariable("gp.requester_segment",
 							"Segment for which a motion connection returns rows.",
@@ -435,12 +452,12 @@ gp_segment_extension(PGconn *conn)
 		oids = pstrdup(PQgetvalue(res, 0, 0));
 
 		/*
-		 * The schema of the control file depends on the extension but is
-		 * not a member of it: DROP EXTENSION leaves it on the coordinator,
-		 * and a recreate of the extension there records no OID of it.  A
-		 * segment without the schema takes the OID of the schema of the
-		 * coordinator, so the replay of a fresh segment agrees with the
-		 * replay of a recreated one
+		 * The schema of the control file depends on the extension but is not
+		 * a member of it: DROP EXTENSION leaves it on the coordinator, and a
+		 * recreate of the extension there records no OID of it.  A segment
+		 * without the schema takes the OID of the schema of the coordinator,
+		 * so the replay of a fresh segment agrees with the replay of a
+		 * recreated one
 		 */
 		if (gp_oids_extension_oid(oids, NamespaceRelationId) == InvalidOid &&
 			!PQgetisnull(res, 0, 1))
@@ -455,9 +472,9 @@ gp_segment_extension(PGconn *conn)
 		/*
 		 * The extension is here already.  Its OIDs must be the ones the
 		 * coordinator has now: a recreate of the extension there left the
-		 * copy of the segment with the OIDs of the older creation, so it
-		 * is dropped and created again with the list of the coordinator,
-		 * in one transaction: a failure puts the old copy back
+		 * copy of the segment with the OIDs of the older creation, so it is
+		 * dropped and created again with the list of the coordinator, in one
+		 * transaction: a failure puts the old copy back
 		 */
 		extoid = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc,
 							   1, &isnull);
@@ -582,9 +599,9 @@ gp_segment_id_fn(PG_FUNCTION_ARGS)
 {
 	/*
 	 * The row a gather of the coordinator hands out came from one segment,
-	 * and the gather names it in gp_row_segment while the row is the
-	 * answer; the rest of the time the function is the segment this server
-	 * is, which is 0 on the coordinator
+	 * and the gather names it in gp_row_segment while the row is the answer;
+	 * the rest of the time the function is the segment this server is, which
+	 * is 0 on the coordinator
 	 */
 	PG_RETURN_INT32(gp_row_segment != 0 ? gp_row_segment : gp_segment_id);
 }

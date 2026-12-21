@@ -45,7 +45,12 @@
  */
 #include "postgres.h"
 
+#include <fcntl.h>
 #include <math.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "catalog/pg_type_d.h"
 #include "executor/executor.h"
@@ -68,12 +73,14 @@
 #include "optimizer/restrictinfo.h"
 #include "access/table.h"
 #include "parser/parse_func.h"
+#include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
 
@@ -988,6 +995,554 @@ gp_peer_query_rows(PG_FUNCTION_ARGS)
 	return (Datum) 0;
 }
 
+/*
+ * The spool of the answers of the definitions.  A definition without the
+ * columns its rows move by answers the same rows to every reader of one
+ * statement: the fragment carries the key of its answer — the identity of
+ * the statement and the canonical SQL of the definition — and the first
+ * execution of the definition on a segment spools its answer in a file
+ * under the data directory, which the later executions of one definition
+ * of one statement read instead of computing.  The files are plain POSIX
+ * files: the layer of the virtual file descriptors shares its numbers
+ * with the spill files of the tuplestores, whose lifecycles do not
+ * coincide with the ones of the spool.
+ */
+
+#define GP_DEF_SPOOL_MAGIC "GPDF"
+#define GP_DEF_SPOOL_TTL 600	/* an answer lives past its statement this
+								 * long */
+#define GP_DEF_SPOOL_MAX_BYTES (32UL << 20) /* an answer over this is not
+											 * worth spooling */
+#define GP_DEF_SPOOL_WAIT_MS 15000	/* how long a reader waits for the writer
+									 * of an answer */
+#define GP_DEF_SPOOL_BUFSZ 65536
+
+typedef struct GpSpoolRead
+{
+	int			fd;
+	char	   *buf;
+	Size		len;
+	Size		pos;
+	bool		eof;
+	bool		error;
+}			GpSpoolRead;
+
+/* The path of a file of the spool */
+static void
+gp_def_spool_path(const char *key, const char *suffix, char *path)
+{
+	snprintf(path, MAXPGPATH, "%s/gp_def_spool/%s%s", DataDir, key,
+			 suffix != NULL ? suffix : "");
+}
+
+/* Make room for n bytes at the read position; false at the end of the file */
+static bool
+gp_def_spool_need(GpSpoolRead * r, Size n)
+{
+	ssize_t		nw;
+
+	if (r->len - r->pos >= n)
+		return true;
+	if (r->pos > 0)
+	{
+		memmove(r->buf, r->buf + r->pos, r->len - r->pos);
+		r->len -= r->pos;
+		r->pos = 0;
+	}
+	if (n > GP_DEF_SPOOL_BUFSZ)
+		return false;
+	while (r->len < n)
+	{
+		nw = read(r->fd, r->buf + r->len, GP_DEF_SPOOL_BUFSZ - r->len);
+		if (nw < 0)
+		{
+			r->error = true;
+			return false;
+		}
+		if (nw == 0)
+		{
+			r->eof = true;
+			return false;
+		}
+		r->len += (Size) nw;
+	}
+	return true;
+}
+
+static bool
+gp_def_spool_int32(GpSpoolRead * r, int32 *v)
+{
+	if (!gp_def_spool_need(r, 4))
+		return false;
+	memcpy(v, r->buf + r->pos, 4);
+	r->pos += 4;
+	return true;
+}
+
+/* Read n bytes of a value, whatever chunks they arrive in */
+static bool
+gp_def_spool_bytes(GpSpoolRead * r, StringInfo dst, int n)
+{
+	while (n > 0)
+	{
+		Size		take;
+		ssize_t		nw;
+
+		if (r->len == r->pos)
+		{
+			if (r->eof || r->error)
+				return false;
+			nw = read(r->fd, r->buf, GP_DEF_SPOOL_BUFSZ);
+			if (nw <= 0)
+			{
+				r->eof = true;
+				r->error = nw < 0;
+				return false;
+			}
+			r->len = (Size) nw;
+			r->pos = 0;
+		}
+		take = Min((Size) n, r->len - r->pos);
+		appendBinaryStringInfo(dst, r->buf + r->pos, (int) take);
+		r->pos += take;
+		n -= (int) take;
+	}
+	return true;
+}
+
+static void
+gp_def_spool_put_int32(StringInfo buf, int32 v)
+{
+	appendBinaryStringInfo(buf, (const char *) &v, 4);
+}
+
+/* Write the buffer whole; the write of a spool file does not stop halfway */
+static bool
+gp_def_spool_flush(int fd, StringInfo buf)
+{
+	Size		done = 0;
+
+	while (done < buf->len)
+	{
+		ssize_t		n = write(fd, buf->data + done, buf->len - done);
+
+		if (n <= 0)
+			return false;
+		done += (Size) n;
+	}
+	resetStringInfo(buf);
+	return true;
+}
+
+/*
+ * The holder of a claim is alive or dead: the claim names the process of
+ * its holder, and a dead one has left its claim behind
+ */
+static bool
+gp_def_spool_holder_dead(const char *key)
+{
+	char		path[MAXPGPATH];
+	char		buf[32];
+	int			fd;
+	int			pid = 0;
+	ssize_t		n;
+
+	gp_def_spool_path(key, ".claim", path);
+	fd = open(path, O_RDONLY | PG_BINARY, 0);
+	if (fd < 0)
+		return true;			/* the claim is gone: nobody holds it */
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	pid = atoi(buf);
+	if (pid <= 0)
+		return false;
+	return kill(pid, 0) != 0 && errno == ESRCH;
+}
+
+/* Claim the computation of one answer, or find it claimed by the living */
+static bool
+gp_def_spool_claim(const char *key)
+{
+	char		path[MAXPGPATH];
+	char		buf[32];
+	int			fd;
+	int			len;
+
+	gp_def_spool_path(key, ".claim", path);
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY, 0600);
+	if (fd < 0)
+		return false;
+	len = snprintf(buf, sizeof(buf), "%d", MyProcPid);
+	if (write(fd, buf, len) != len)
+	{
+		close(fd);
+		unlink(path);
+		return false;
+	}
+	close(fd);
+	return true;
+}
+
+/* Give the claim back: one unlink, and only of the claim this process holds */
+static void
+gp_def_spool_release(const char *key)
+{
+	char		path[MAXPGPATH];
+
+	gp_def_spool_path(key, ".claim", path);
+	unlink(path);
+}
+
+/*
+ * Make the directory of the spool, and once in a backend, sweep the
+ * answers the statements have abandoned: the files the TTL has outlived
+ * and the claims of the processes that have died
+ */
+static void
+gp_def_spool_ensure(void)
+{
+	static bool swept = false;
+	char		path[MAXPGPATH];
+	DIR		   *dir;
+	struct dirent *de;
+	time_t		now = time(NULL);
+
+	snprintf(path, sizeof(path), "%s/gp_def_spool", DataDir);
+	mkdir(path, 0700);
+	if (swept)
+		return;
+	swept = true;
+	dir = AllocateDir(path);
+	if (dir == NULL)
+		return;
+	while ((de = ReadDir(dir, path)) != NULL)
+	{
+		struct stat st;
+		char		full[MAXPGPATH];
+		size_t		namelen = strlen(de->d_name);
+
+		snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+		if (namelen > 6 && strcmp(de->d_name + namelen - 6, ".claim") == 0)
+		{
+			/* A claim dies with its holder */
+			int			pid = 0;
+
+			{
+				char		buf[32];
+				int			fd = open(full, O_RDONLY | PG_BINARY, 0);
+
+				if (fd >= 0)
+				{
+					ssize_t		n = read(fd, buf, sizeof(buf) - 1);
+
+					close(fd);
+					if (n > 0)
+					{
+						buf[n] = '\0';
+						pid = atoi(buf);
+					}
+				}
+			}
+			if (pid <= 0 || (kill(pid, 0) != 0 && errno == ESRCH))
+				unlink(full);
+			continue;
+		}
+		if (stat(full, &st) == 0 && st.st_mtime < now - GP_DEF_SPOOL_TTL)
+			unlink(full);
+	}
+	FreeDir(dir);
+}
+
+/*
+ * Read one answer into the store.  The header names the columns of the
+ * answer; anything that does not match them, or a file that ends in the
+ * middle of a row, leaves the answer unread: the caller computes it
+ */
+static bool
+gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
+{
+	GpSpoolRead r;
+	FmgrInfo   *recvfns;
+	Oid		   *ioparam;
+	Datum	   *values;
+	bool	   *isnull;
+	MemoryContext rowcxt;
+	MemoryContext oldcontext;
+	StringInfoData buf;
+	char		path[MAXPGPATH];
+	int32		natts = 0;
+	bool		ok = false;
+	int			i;
+
+	for (i = 0; i < tupdesc->natts; i++)
+		if (TupleDescAttr(tupdesc, i)->attisdropped)
+			return false;
+
+	gp_def_spool_path(key, NULL, path);
+	r.fd = open(path, O_RDONLY | PG_BINARY, 0);
+	if (r.fd < 0)
+		return false;
+	r.buf = palloc(GP_DEF_SPOOL_BUFSZ);
+	r.len = r.pos = 0;
+	r.eof = r.error = false;
+
+	recvfns = palloc0_array(FmgrInfo, tupdesc->natts);
+	ioparam = palloc_array(Oid, tupdesc->natts);
+	values = palloc_array(Datum, tupdesc->natts);
+	isnull = palloc_array(bool, tupdesc->natts);
+	initStringInfo(&buf);
+	rowcxt = AllocSetContextCreate(CurrentMemoryContext, "gp_def_spool row",
+								   ALLOCSET_SMALL_SIZES);
+	oldcontext = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		if (!gp_def_spool_need(&r, 8) ||
+			memcmp(r.buf + r.pos, GP_DEF_SPOOL_MAGIC, 4) != 0)
+			goto fail;
+		r.pos += 4;
+		memcpy(&natts, r.buf + r.pos, 4);
+		r.pos += 4;
+		if (natts != tupdesc->natts)
+			goto fail;
+		for (i = 0; i < natts; i++)
+		{
+			int32		typoid;
+			int32		typmod;
+			Oid			recvfn;
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+			if (!gp_def_spool_int32(&r, &typoid) ||
+				!gp_def_spool_int32(&r, &typmod) ||
+				typoid != (int32) att->atttypid || typmod != att->atttypmod)
+				goto fail;
+			getTypeBinaryInputInfo(att->atttypid, &recvfn, &ioparam[i]);
+			fmgr_info(recvfn, &recvfns[i]);
+		}
+
+		oldcontext = MemoryContextSwitchTo(rowcxt);
+		for (;;)
+		{
+			if (!gp_def_spool_need(&r, 4))
+			{
+				if (r.eof && r.pos == r.len)
+					break;		/* the clean end of the file */
+				goto fail;		/* cut short, or an I/O failure */
+			}
+			MemoryContextReset(rowcxt);
+			for (i = 0; i < natts; i++)
+			{
+				int32		len;
+
+				if (!gp_def_spool_int32(&r, &len))
+					goto fail;
+				if (len < 0)
+				{
+					values[i] = (Datum) 0;
+					isnull[i] = true;
+					continue;
+				}
+				resetStringInfo(&buf);
+				if (!gp_def_spool_bytes(&r, &buf, len))
+					goto fail;
+				appendStringInfoChar(&buf, '\0');
+				buf.len = len;
+				buf.cursor = 0;
+				values[i] = ReceiveFunctionCall(&recvfns[i], &buf, ioparam[i],
+												TupleDescAttr(tupdesc, i)->atttypmod);
+				isnull[i] = false;
+			}
+			MemoryContextSwitchTo(oldcontext);
+			tuplestore_putvalues(store, tupdesc, values, isnull);
+			CHECK_FOR_INTERRUPTS();
+		}
+		ok = true;
+fail:	;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcontext);
+		MemoryContextDelete(rowcxt);
+		close(r.fd);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (!ok)
+		MemoryContextSwitchTo(oldcontext);
+	MemoryContextDelete(rowcxt);
+	close(r.fd);
+	return ok;
+}
+
+/* Wait for the answer a claim of the living is computing, or give up */
+static bool
+gp_def_spool_wait_read(Tuplestorestate *store, TupleDesc tupdesc,
+					   const char *key)
+{
+	TimestampTz deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+													   GP_DEF_SPOOL_WAIT_MS);
+
+	for (;;)
+	{
+		if (gp_def_spool_read(store, tupdesc, key))
+			return true;
+		if (gp_def_spool_holder_dead(key))
+		{
+			gp_def_spool_release(key);
+			return false;
+		}
+		if (GetCurrentTimestamp() >= deadline)
+			return false;
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(20000);
+	}
+}
+
+/*
+ * Spool one answer: the columns, then the rows in the binary send form.
+ * An answer past the size of the spool writes nothing: the tmp file dies
+ * before it could be renamed into place
+ */
+static bool
+gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
+{
+	FmgrInfo   *sendfns;
+	TupleTableSlot *slot;
+	MemoryContext rowcxt;
+	MemoryContext oldcontext;
+	StringInfoData out;
+	char		path[MAXPGPATH];
+	char		tmp[MAXPGPATH];
+	Size		bytes = 0;
+	int			fd = -1;
+	bool		ok = false;
+	bool		too_big = false;
+	int			i;
+
+	for (i = 0; i < tupdesc->natts; i++)
+		if (TupleDescAttr(tupdesc, i)->attisdropped)
+			return false;
+
+	gp_def_spool_path(key, NULL, path);
+	snprintf(tmp, MAXPGPATH, "%s.tmp", path);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY, 0600);
+	if (fd < 0)
+		return false;
+
+	sendfns = palloc0_array(FmgrInfo, tupdesc->natts);
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		Oid			sendfn;
+		bool		typisvarlena;
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+		getTypeBinaryOutputInfo(att->atttypid, &sendfn, &typisvarlena);
+		fmgr_info(sendfn, &sendfns[i]);
+	}
+	slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsMinimalTuple);
+	initStringInfo(&out);
+	rowcxt = AllocSetContextCreate(CurrentMemoryContext, "gp_def_spool row",
+								   ALLOCSET_SMALL_SIZES);
+	oldcontext = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		appendBinaryStringInfo(&out, GP_DEF_SPOOL_MAGIC, 4);
+		gp_def_spool_put_int32(&out, tupdesc->natts);
+		for (i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+			gp_def_spool_put_int32(&out, (int32) att->atttypid);
+			gp_def_spool_put_int32(&out, att->atttypmod);
+		}
+		bytes = out.len;
+
+		oldcontext = MemoryContextSwitchTo(rowcxt);
+		while (tuplestore_gettupleslot(store, true, false, slot))
+		{
+			slot_getallattrs(slot);
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				if (slot->tts_isnull[i])
+				{
+					gp_def_spool_put_int32(&out, -1);
+					bytes += 4;
+					continue;
+				}
+				{
+					bytea	   *b = SendFunctionCall(&sendfns[i],
+													 slot->tts_values[i]);
+					int			len = VARSIZE_ANY_EXHDR(b);
+
+					gp_def_spool_put_int32(&out, len);
+					appendBinaryStringInfo(&out, VARDATA_ANY(b), len);
+					bytes += 4 + len;
+				}
+			}
+			if (out.len >= GP_DEF_SPOOL_BUFSZ / 2)
+			{
+				if (!gp_def_spool_flush(fd, &out))
+					goto fail;
+			}
+			if (bytes > GP_DEF_SPOOL_MAX_BYTES)
+			{
+				too_big = true;
+				break;
+			}
+			CHECK_FOR_INTERRUPTS();
+
+			/*
+			 * The slot may hold a tuple the tuplestore read into this
+			 * context: it goes before the context does, or the next row would
+			 * free it twice
+			 */
+			ExecClearTuple(slot);
+			MemoryContextReset(rowcxt);
+		}
+		if (too_big)
+			goto fail;
+		if (!gp_def_spool_flush(fd, &out))
+			goto fail;
+		ok = close(fd) == 0;
+		fd = -1;
+		if (ok && rename(tmp, path) != 0)
+			ok = false;
+		if (!ok)
+			unlink(tmp);
+		goto done;
+fail:
+		ok = false;
+		if (fd >= 0)
+		{
+			close(fd);
+			fd = -1;
+		}
+		unlink(tmp);
+done:	;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcontext);
+		MemoryContextDelete(rowcxt);
+		if (fd >= 0)
+			close(fd);
+		unlink(tmp);
+		tuplestore_rescan(store);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	MemoryContextSwitchTo(oldcontext);
+	MemoryContextDelete(rowcxt);
+	tuplestore_rescan(store);
+	ExecDropSingleTupleTableSlot(slot);
+	return ok;
+}
+
 PG_FUNCTION_INFO_V1(gp_fragment_exec);
 
 Datum
@@ -995,11 +1550,15 @@ gp_fragment_exec(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	PlannedStmt *stmt;
-	QueryDesc   *query;
+	QueryDesc  *query;
 	DestReceiver *dest;
 	Tuplestorestate *store;
 	TupleDesc	tupdesc;
 	MemoryContext oldcontext;
+	char	   *arg;
+	char	   *key = NULL;
+	char	   *serialized;
+	bool		claimed = false;
 
 	/* The pulls of the peers write the calls; none runs by hand */
 	if (gp_role != GP_ROLE_SEGMENT)
@@ -1023,7 +1582,24 @@ gp_fragment_exec(PG_FUNCTION_ARGS)
 
 	INJECTION_POINT("gp-interconnect-fragment", NULL);
 
-	stmt = (PlannedStmt *) stringToNode(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	arg = text_to_cstring(PG_GETARG_TEXT_PP(0));
+
+	/*
+	 * The fragment carries the key of the answer it answers when the
+	 * definition it plans answers the same rows to every reader: the answer
+	 * spools, and the repeated executions of one definition of one statement
+	 * read it
+	 */
+	serialized = arg;
+	if (strlen(arg) > 23 && strncmp(arg, "gpdef:", 6) == 0 &&
+		arg[22] == ':' && strspn(arg + 6, "0123456789abcdef") == 16)
+	{
+		arg[22] = '\0';
+		key = arg + 6;
+		serialized = arg + 23;
+	}
+
+	stmt = (PlannedStmt *) stringToNode(serialized);
 	if (!IsA(stmt, PlannedStmt) || stmt->commandType != CMD_SELECT)
 		ereport(ERROR,
 				errcode(ERRCODE_DATA_CORRUPTED),
@@ -1041,19 +1617,52 @@ gp_fragment_exec(PG_FUNCTION_ARGS)
 	store = tuplestore_begin_heap(true, false, work_mem);
 	MemoryContextSwitchTo(oldcontext);
 
+	/*
+	 * The answer of the statement waits in the files of the segment: the
+	 * first execution of the definition computed it and wrote it, the later
+	 * ones read it
+	 */
+	if (key != NULL && gp_def_spool)
+	{
+		gp_def_spool_ensure();
+		if (gp_def_spool_read(store, tupdesc, key))
+			goto spooled;
+		claimed = gp_def_spool_claim(key);
+		if (!claimed && gp_def_spool_wait_read(store, tupdesc, key))
+			goto spooled;
+	}
+
 	dest = CreateTuplestoreDestReceiver();
 	SetTuplestoreDestReceiverParams(dest, store,
 									rsinfo->econtext->ecxt_per_query_memory,
 									true, NULL, NULL);
-	query = CreateQueryDesc(stmt, "gp.fragment_exec", GetActiveSnapshot(),
-							NULL, dest, NULL, NULL, 0);
-	ExecutorStart(query, 0);
-	INJECTION_POINT("gp-interconnect-reader", NULL);
-	ExecutorRun(query, ForwardScanDirection, 0L);
-	ExecutorFinish(query);
-	ExecutorEnd(query);
-	FreeQueryDesc(query);
+	PG_TRY();
+	{
+		query = CreateQueryDesc(stmt, "gp.fragment_exec", GetActiveSnapshot(),
+								NULL, dest, NULL, NULL, 0);
+		ExecutorStart(query, 0);
+		INJECTION_POINT("gp-interconnect-reader", NULL);
+		ExecutorRun(query, ForwardScanDirection, 0L);
+		ExecutorFinish(query);
+		ExecutorEnd(query);
+		FreeQueryDesc(query);
+		if (claimed)
+			(void) gp_def_spool_write(store, tupdesc, key);
+	}
+	PG_FINALLY();
+	{
+		if (claimed)
+			gp_def_spool_release(key);
+	}
+	PG_END_TRY();
 
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = store;
+	rsinfo->setDesc = tupdesc;
+
+	return (Datum) 0;
+
+spooled:
 	rsinfo->returnMode = SFRM_Materialize;
 	rsinfo->setResult = store;
 	rsinfo->setDesc = tupdesc;
