@@ -1676,10 +1676,18 @@ gp_slice_cte_pullup_mutator(Node *node, GpCtePullupContext *context)
  * columns of the aggregate append to it as expressions over them, and the
  * condition rides into the HAVING, whose expressions may read the results
  * of the aggregates.  TPC-DS q39 reads its inv so.  The flattened query
- * answers NULL when the wrapper carries anything else
+ * answers NULL when the wrapper carries anything else.
+ *
+ * The wrapper whose every entry is one plain aggregate over the columns
+ * of the aggregate flattens too: the answer is one aggregate over the
+ * whole answer of the query of the aggregate (the max of query23 and of
+ * its shape B reads the sums of the customers so).  The caller keeps the
+ * planned aggregates of the wrapper above the combine of the split, for
+ * the answer of the CTE keeps its columns, and learns of such a wrapper
+ * by the flag
  */
 static Query *
-gp_slice_cte_body_pullup(Query *body)
+gp_slice_cte_body_pullup(Query *body, bool *wrapagg)
 {
 	GpCtePullupContext context;
 	RangeTblRef *ref;
@@ -1690,6 +1698,7 @@ gp_slice_cte_body_pullup(Query *body)
 	Index		rti;
 	int			arity;
 
+	*wrapagg = false;
 	if (!IsA(body->jointree, FromExpr) ||
 		list_length(body->jointree->fromlist) != 1 ||
 		!IsA(linitial(body->jointree->fromlist), RangeTblRef))
@@ -1714,10 +1723,68 @@ gp_slice_cte_body_pullup(Query *body)
 	/* The wrapper itself carries no machinery of its own */
 	if (body->setOperations != NULL || body->distinctClause != NIL ||
 		body->groupingSets != NIL || body->hasWindowFuncs ||
-		body->hasSubLinks || body->cteList != NIL || body->hasAggs ||
+		body->hasSubLinks || body->cteList != NIL ||
 		body->groupClause != NIL || body->sortClause != NIL ||
 		body->limitCount != NULL || body->limitOffset != NULL)
 		return NULL;
+
+	arity = 0;
+	foreach(lc, sub->targetList)
+		if (!lfirst_node(TargetEntry, lc)->resjunk)
+			arity++;
+
+	/*
+	 * The wrapper of the plain aggregates: a condition over the results of
+	 * the aggregates has no fold of its own, and every entry of the answer
+	 * is one aggregate whose every argument names one column of the
+	 * aggregate in its order
+	 */
+	if (body->hasAggs)
+	{
+		int			nagg = 0;
+
+		if (body->jointree->quals != NULL)
+			return NULL;
+		foreach(lc, body->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+			Aggref	   *aggref;
+			ListCell   *la;
+
+			if (tle->resjunk)
+				continue;
+			if (!IsA(tle->expr, Aggref))
+				return NULL;
+			aggref = (Aggref *) tle->expr;
+			if (aggref->aggdistinct != NIL || aggref->aggorder != NIL ||
+				aggref->aggfilter != NULL || aggref->aggstar ||
+				aggref->args == NIL)
+				return NULL;
+			foreach(la, aggref->args)
+			{
+				Node	   *arg = lfirst(la);
+				Var		   *var;
+
+				/*
+				 * The parse names the args of an aggregate by the entries
+				 * of a list of its own: the argument stands in the entry
+				 */
+				if (arg != NULL && IsA(arg, TargetEntry))
+					arg = (Node *) ((TargetEntry *) arg)->expr;
+				if (!IsA(arg, Var))
+					return NULL;
+				var = (Var *) arg;
+				if (var->varno != rti || var->varlevelsup != 0 ||
+					var->varattno <= 0 || var->varattno > arity)
+					return NULL;
+			}
+			nagg++;
+		}
+		if (nagg == 0)
+			return NULL;
+		*wrapagg = true;
+		return copyObject(sub);
+	}
 
 	/*
 	 * The columns of the answer stand in the order of the columns of the
@@ -1726,10 +1793,6 @@ gp_slice_cte_body_pullup(Query *body)
 	 * columns of the aggregate (the cov of TPC-DS q39 reads its stdev and
 	 * its mean so)
 	 */
-	arity = 0;
-	foreach(lc, sub->targetList)
-		if (!lfirst_node(TargetEntry, lc)->resjunk)
-			arity++;
 	foreach(lc, body->targetList)
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
@@ -1859,6 +1922,7 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 	bool		replicated = false;
 	bool		motion = false;
 	bool		replanned = false;
+	bool		wrapagg = false;
 	GpLocus		locus;
 
 	/*
@@ -1883,7 +1947,7 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 	 * too, at the replacement below
 	 */
 	{
-		Query	   *flat = gp_slice_cte_body_pullup(original);
+		Query	   *flat = gp_slice_cte_body_pullup(original, &wrapagg);
 
 		if (flat != NULL)
 		{
@@ -2048,6 +2112,86 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 						gp_slice_cte_sort_vars((Node *) sub.planTree->targetlist,
 											   &cscan);
 			}
+		}
+
+		/*
+		 * The aggregates of a wrapper of the plain aggregates ride above
+		 * the combine: the chain of their planned nodes leaves the plan of
+		 * the body whole, down to the first aggregate, and every variable
+		 * of the chain names a column of the combine by the place of the
+		 * column.  The answer of the CTE keeps its columns (the max of
+		 * query23 keeps its tpcds_cmax), and the reader sees the whole
+		 * answer as before.  A chain of another form stays behind: the
+		 * coordinator answers the body whole
+		 */
+		if (wrapagg)
+		{
+			Plan	   *orig = list_nth(stmt->subplans, cteplanid - 1);
+			Plan	   *chain = orig;
+			Plan	   *combine = sub.planTree;
+			Agg		   *wagg;
+			ListCell   *lt;
+			ListCell   *la;
+
+			while (chain != NULL && !IsA(chain, Agg))
+			{
+				if (chain->righttree != NULL ||
+					!(IsA(chain, Sort) || IsA(chain, IncrementalSort)))
+					return false;
+				chain = chain->lefttree;
+			}
+			if (chain == NULL)
+				return false;
+			wagg = (Agg *) chain;
+			if (wagg->numCols != 0 || wagg->plan.qual != NULL)
+				return false;
+			while (combine != NULL && !IsA(combine, Agg))
+			{
+				if (combine->righttree != NULL)
+					return false;
+				combine = combine->lefttree;
+			}
+			if (combine == NULL)
+				return false;
+			foreach(lt, wagg->plan.targetlist)
+			{
+				TargetEntry *tle = lfirst_node(TargetEntry, lt);
+				Aggref	   *aggref;
+
+				if (!IsA(tle->expr, Aggref))
+					return false;
+				aggref = (Aggref *) tle->expr;
+				if (aggref->aggdistinct != NIL || aggref->aggorder != NIL ||
+					aggref->aggfilter != NULL)
+					return false;
+				foreach(la, aggref->args)
+				{
+					Node	   *arg = lfirst(la);
+					Var		   *var;
+					TargetEntry *ctle;
+
+					/*
+					 * The parse names the args of an aggregate by the
+					 * entries of a list of its own: the argument stands in
+					 * the entry
+					 */
+					if (arg != NULL && IsA(arg, TargetEntry))
+						arg = (Node *) ((TargetEntry *) arg)->expr;
+					if (!IsA(arg, Var))
+						return false;
+					var = (Var *) arg;
+					if (var->varno != OUTER_VAR || var->varlevelsup != 0 ||
+						var->varattno <= 0 ||
+						var->varattno > list_length(combine->targetlist))
+						return false;
+					ctle = list_nth(combine->targetlist, var->varattno - 1);
+					if (exprType((Node *) ctle->expr) != var->vartype ||
+						exprTypmod((Node *) ctle->expr) != var->vartypmod)
+						return false;
+				}
+			}
+			wagg->plan.lefttree = sub.planTree;
+			sub.planTree = orig;
 		}
 		lfirst(list_nth_cell(stmt->subplans, cteplanid - 1)) = sub.planTree;
 		return true;
