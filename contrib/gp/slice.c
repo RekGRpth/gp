@@ -20853,6 +20853,15 @@ gp_slice_selfjoin_branch_sql(Query *raw, List *pairposs, List *colnames,
 	planned = gp_fragment_plan_nosort(marker.data);
 
 	/*
+	 * A definition without the columns its rows move by answers the same
+	 * rows to every reader: the peer spools the answer under the key of
+	 * the canonical SQL, and the repeated executions of one definition of
+	 * one statement read it
+	 */
+	if (pairposs == NIL)
+		planned = gp_def_wrap(marker.data, planned);
+
+	/*
 	 * The combine query of every segment over the partials of all of them:
 	 * the columns of the answer of the branch, the groups whose hash of the
 	 * pairing column lands on the segment

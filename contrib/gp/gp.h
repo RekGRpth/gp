@@ -77,6 +77,8 @@ extern bool gp_autoanalyze;
 extern bool gp_read_unowned;
 /* The coordinator inserts the rows of its own share of a table itself */
 extern bool gp_local_routing;
+/* Spool the answers of the definition fragments on the segments */
+extern bool gp_def_spool;
 extern char *gp_database;
 extern int	gp_max_segments;
 extern int	gp_default_distribution;
@@ -245,6 +247,8 @@ extern int	gp_copy_open(const char *sql, int only, GpSegment **segments);
 extern void gp_copy_send(int segment_id, const char *data, int len);
 extern void gp_copy_close(void);
 typedef struct GpQuery GpQuery;
+extern void gp_stmt_ident_set(const char *query_string);
+extern char *gp_def_wrap(const char *canonical_sql, const char *serialized);
 extern GpQuery *gp_query_start(const char *sql, int only,
 							   GpSnapshots *snapshots, const char *setup);
 extern PGresult *gp_query_next(GpQuery *query);
