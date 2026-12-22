@@ -272,27 +272,8 @@ Limit|
 Sort|
 -- query
 Aggregate|
-Custom Scan|catalog_sales
-Custom Scan|customer_address|   ''(()),,,,,,::=AAAACGILMMNNNOTTY[]_aaabccehprstt{}
-Custom Scan|customer|   ''(()),,,,,::=ANY[]__bceeghhiimnnorrttt{}
-Custom Scan|item
-Hash Join||  ()..=_______aaaaaaccddddddeeeegikklllmoosssssstttt
-Hash Join||  ()..=______aaaacccccddddddeeeeekkmmnoorrrrrrrsssssssstttuuu
-Hash Join||  ()..=______aaabcccccceeeegikkllllmmmoooorrrssssssssttttuuu
-Hash Join||  ()..=______aaabcccccddddeeegikkllllmmooossssst
-Hash Join||  ()..=_____aaacceeeegiiiikkllmmmossssstttt
-Hash Join||  ()..=_____ccccccddddeeeekkmmmnooorrrsssttuu
-Hash|
-Hash|
-Hash|
-Hash|
-Hash|
-Hash|
+Custom Scan|
 Limit|
-Seq Scan|customer_demographics
-Seq Scan|customer_demographics|      ''''((()))::::==ADFNP___aaaaabbcccccddddeeeghhiimnnopprrrrrsstttuuy
-Seq Scan|date_dim|  ()=_adery
-Sort|
 Sort|
 -- query
 Aggregate|
@@ -311,7 +292,6 @@ Custom Scan|
 Limit|
 Sort|
 -- query
-Aggregate|
 Custom Scan|
 Limit|
 Sort|
@@ -400,19 +380,8 @@ Custom Scan|
 Limit|
 Sort|
 -- query
-Aggregate|
-Custom Scan|item
-Custom Scan|store_sales
-Custom Scan|store|   ''(()),,,,,::=ANNNNNNNTTTTTTY[]_aabcehprsstt{}
-Hash Join||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
-Hash|
+Custom Scan|
 Limit|
-Nested Loop||  ()..=_______aaaaddddddeeeeeikkllmoorsssssssstttt
-Nested Loop||  ()..=______aaccccddddeeeeeeghikklmmmmoooooprrrsssssssssttu
-Nested Loop||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
-Seq Scan|customer_demographics|          ''''''(((())))::::::===AADDMNNSW_____aaaaaaaaabbbccccccccddddddeeeeghhhiilmnnnooppprrrrrrssssttttttuuuy
-Seq Scan|date_dim|  ()=_adery
-Sort|
 Sort|
 -- query
 Custom Scan|
@@ -485,20 +454,9 @@ Seq Scan|gp_any__
 Seq Scan|gp_any__
 Sort|
 -- query
-Aggregate|
-Custom Scan|item
-Custom Scan|store_sales
-Custom Scan|store|   ''(()),,,,,,,::=ANNNNNNNNNTTTTTTTTY[]_aabcehprsstt{}
-Hash Join||  ()..=______aaadddddeeeekklloorssssssssttt
-Hash Join||  ()..=_____aeeeeeiiiikklmmmorssssssstttt
-Hash|
-Hash|
+Custom Scan|
 Limit|
-Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
-Seq Scan|date_dim|  ()=_adery
 Sort|
-Sort|
-WindowAgg|
 -- query
 Custom Scan|
 Group|
@@ -648,9 +606,6 @@ WindowAgg|
 Aggregate|
 Custom Scan|
 -- query
-Aggregate|
-Aggregate|
-Aggregate|
 Append|
 Custom Scan|
 Custom Scan|
@@ -658,25 +613,10 @@ Custom Scan|
 Incremental Sort|
 Limit|
 Sort|
-Sort|
-Sort|
-Sort|
-Sort|
-Sort|
-Sort|
-Subquery Scan|
-Subquery Scan|
-Subquery Scan|
 Subquery Scan||      ((()))..<<==OR__aaaaaacccceeggkkllnnnnoorrrrrrtttuuy
 Subquery Scan||      ((()))..<<==OR__aabbcceeeekknnnnrrrrrrtuuwwy
 Subquery Scan||      ((()))..<<==OR__aacceeeekknnnnoorrrrrrrrsstttuuy
 Unique|
-WindowAgg|
-WindowAgg|
-WindowAgg|
-WindowAgg|
-WindowAgg|
-WindowAgg|
 -- query
 Aggregate|
 Custom Scan|
@@ -1002,34 +942,9 @@ Seq Scan|date_dim|          (((())))<===>AADDNN___adddemmooryyy
 Seq Scan|gp_any__
 Sort|
 -- query
-Aggregate|
-Aggregate|
-Custom Scan|store
-Custom Scan|store
-Custom Scan|store_sales
-Custom Scan|store_sales
-Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
-Hash Join||  ()..=______aaadddddeeeekklloorssssssssttt
-Hash|
-Hash|
-Incremental Sort|
+Custom Scan|
 Limit|
-Materialize|
-Materialize|
-Materialize|
-Nested Loop||  ()..=_______aeeeeekkloooorrrrssssssssssstttt
-Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
-Nested Loop||  ()..=__aaeeemoprssssstttttt
-Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
-Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
-Sort|
-Sort|
-Sort|
-Subquery Scan|
-Unique|
-WindowAgg|
-WindowAgg|
 -- query
 Aggregate|
 Custom Scan|
@@ -1298,18 +1213,9 @@ Custom Scan|
 Limit|
 Sort|
 -- query
-Aggregate|
-Custom Scan|item
-Custom Scan|web_sales
-Hash Join||  ()..=______aaabdddddeeeekkllossssssttww
-Hash Join||  ()..=_____abeeeeeiiiikklmmmssssstttww
-Hash|
-Hash|
+Custom Scan|
 Limit|
-Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
-Sort|
-WindowAgg|
 -- query
 Aggregate|
 Custom Scan|

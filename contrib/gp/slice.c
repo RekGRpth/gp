@@ -12917,6 +12917,32 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 		*single_segment = true;
 		return true;
 	}
+
+	/*
+	 * A query the partial machinery cannot split — grouping sets, or a
+	 * window riding above the join — still leaves the coordinator when
+	 * every table comes whole to one segment: the segment replays the
+	 * joins, the grouping and the windows of the query whole, and the
+	 * coordinator reads the finished rows.  The broadcast costs the whole
+	 * of every table on one server, so only the shapes nothing smarter
+	 * answers take it, and only when the tables fit the move
+	 */
+	if ((original->groupingSets != NIL || original->hasWindowFuncs) &&
+		gp_slice_join_motion_affordable(original, tables, conds))
+	{
+		stay = linitial(tables);
+		foreach(lc, tables)
+		{
+			move = lfirst(lc);
+
+			if (move->policy.replicated)
+				continue;
+			if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
+				return false;
+		}
+		*single_segment = true;
+		return true;
+	}
 	redistributing = false;
 	if (!outer_same)
 	{
@@ -13916,16 +13942,31 @@ gp_slice_join_query(Query *parse)
 	List	   *tables = NIL;
 	List	   *conds = NIL;
 	bool		nested = false;
+	bool		whole = false;
 	ListCell   *lc;
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
 		return NULL;
 	/*
+	 * A query the partial machinery cannot split — grouping sets, or a
+	 * window riding above a join — passes when the plan can move every
+	 * table of every level whole to one segment: the walk of the plan
+	 * decides, and the checks the sublinks of the probes need keep out
+	 */
+	whole = (parse->groupingSets != NIL ||
+			 (parse->hasWindowFuncs && !parse->hasAggs)) &&
+		parse->setOperations == NULL &&
+		!parse->hasTargetSRFs &&
+		!parse->hasRowSecurity &&
+		parse->rowMarks == NIL &&
+		!gp_dispatch_in_xact();
+	/*
 	 * A window of the query rides above the slice: the machinery answers
 	 * the grouped rows of the join whole, and the window reads them whole
 	 */
 	if (parse->setOperations != NULL ||
-		parse->groupingSets != NIL || parse->rowMarks != NIL ||
+		parse->rowMarks != NIL ||
+		(!whole && parse->groupingSets != NIL) ||
 		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok &&
 		 !gp_bcast_distinct_ok))
 		return NULL;
@@ -13944,7 +13985,7 @@ gp_slice_join_query(Query *parse)
 		return NULL;
 	if (!gp_slice_join_from(parse, &tables, &conds))
 		return NULL;
-	if (!gp_slice_join_sublinks(parse, &tables, &conds))
+	if (!whole && !gp_slice_join_sublinks(parse, &tables, &conds))
 		return NULL;
 	if (list_length(tables) < 2)
 		return NULL;
@@ -13962,6 +14003,10 @@ gp_slice_join_query(Query *parse)
 			break;
 		}
 	}
+
+	/* The tables of every level of a whole query move to one segment */
+	if (whole)
+		return gp_slice_query_copy(parse);
 
 	/*
 	 * Large derived joins wait for a cost bound on their nested Motion.  A
@@ -15347,6 +15392,108 @@ gp_slice_join_derived_global(Query *parse)
 }
 
 /*
+ * The sublinks of an expression ride to the walk of the single-segment
+ * slice: the walker answers a sublink with itself, so the walk descends
+ * into its subselect as a level of its own
+ */
+static bool
+gp_slice_single_links(Node *node, void *context)
+{
+	List	  **subs = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		*subs = lappend(*subs, node);
+		return false;
+	}
+	return expression_tree_walker(node, gp_slice_single_links, context);
+}
+
+/* The sublinks of the tree of the joins of a level, and of its quals */
+static void
+gp_slice_single_jointree(Node *node, List **subs)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return;
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+			gp_slice_single_jointree(lfirst(lc), subs);
+		(void) gp_slice_single_links(((FromExpr *) node)->quals, subs);
+		return;
+	}
+	if (IsA(node, JoinExpr))
+	{
+		gp_slice_single_jointree(((JoinExpr *) node)->larg, subs);
+		gp_slice_single_jointree(((JoinExpr *) node)->rarg, subs);
+		(void) gp_slice_single_links(((JoinExpr *) node)->quals, subs);
+		return;
+	}
+	(void) gp_slice_single_links(node, subs);
+}
+
+/*
+ * The single-segment slice replays the whole query on one segment, and
+ * every table of every level of it must be whole on that segment: the
+ * walk turns every base table of every level into a pull of its whole
+ * rows from the peers, and the subselects of the sublinks walk as levels
+ * of their own.  A level with a CTE, a row lock or a row security keeps
+ * no such walk
+ */
+static bool
+gp_slice_single_walk(Query *parse, GpJoinTable *stay)
+{
+	List	   *subs = NIL;
+	ListCell   *lc;
+
+	if (parse->cteList != NIL || parse->hasRowSecurity ||
+		parse->rowMarks != NIL)
+		return false;
+
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		GpJoinTable move;
+
+		if (rte->rtekind == RTE_SUBQUERY)
+		{
+			if (rte->subquery == NULL ||
+				!gp_slice_single_walk(rte->subquery, stay))
+				return false;
+			continue;
+		}
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		memset(&move, 0, sizeof(move));
+		move.rti = foreach_current_index(lc) + 1;
+		move.query = parse;
+		if (!gp_slice_join_load_policies(parse, list_make1(&move)))
+			return false;
+		if (move.policy.replicated)
+			continue;
+		if (!gp_slice_redistribute_rte(parse, stay, &move, true, 0, 0))
+			return false;
+	}
+
+	(void) gp_slice_single_links((Node *) parse->targetList, &subs);
+	gp_slice_single_jointree((Node *) parse->jointree, &subs);
+	(void) gp_slice_single_links(parse->havingQual, &subs);
+	foreach(lc, subs)
+	{
+		SubLink   *sub = lfirst(lc);
+
+		if (!IsA(sub->subselect, Query) ||
+			!gp_slice_single_walk((Query *) sub->subselect, stay))
+			return false;
+	}
+	return true;
+}
+
+/*
  * Replace the whole plan of a colocated join with a scan that runs it on
  * the segments, keeping the sort and the limit of the query here
  */
@@ -15364,6 +15511,8 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	bool		dedup_ok;
 	bool		probes_keyed;
 	bool		colocated;
+	bool		whole = false;
+	GpJoinTable whole_stay;
 	GpJoinTable *agg_stay = NULL;
 	GpLocus	locus;
 	List	   *tables = NIL;
@@ -15437,48 +15586,80 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	{
 		return false;
 	}
-	if (!gp_slice_join_sublinks(original, &tables, &conds))
-	{
-		return false;
-	}
-	if (!gp_slice_join_load_policies(original, tables))
-	{
-		return false;
-	}
 
 	/*
-	 * A join of tables that sit by the ranges or the values of their keys
-	 * is answered by the coordinator: the rules of the join ride the hash
-	 * of the keys, and such tables keep no rows by it.  The gathers bring
-	 * every row here, and the join pairs them whole
+	 * A query the partial machinery cannot split — grouping sets, or a
+	 * window riding above a join — still leaves the coordinator when every
+	 * table of every level comes whole to one segment: the segment replays
+	 * the joins, the grouping sets, the windows and the sublinks of the
+	 * query whole, and the coordinator reads the finished rows.  The move
+	 * costs the whole of every table on one server, so only the shapes
+	 * nothing smarter answers take it, and only when the tables fit the
+	 * move.  A query the path below answers with a motion keeps out: a
+	 * failed slice after the rewrite would leak its pulls into the plan of
+	 * the coordinator
 	 */
-	foreach(lc, tables)
+	memset(&whole_stay, 0, sizeof(whole_stay));
+	whole_stay.policy.replicated = true;
+	whole = (original->groupingSets != NIL ||
+			 (original->hasWindowFuncs && !original->hasAggs)) &&
+		original->setOperations == NULL &&
+		!original->hasTargetSRFs &&
+		(original->sortClause == NIL || sort_above) &&
+		gp_slice_join_load_policies(original, tables) &&
+		gp_slice_join_motion_affordable(original, tables, conds) &&
+		!gp_slice_union_rides_distributed(original, tables) &&
+		gp_slice_single_walk(original, &whole_stay);
+	if (whole)
 	{
-		GpJoinTable *table = lfirst(lc);
-
-		if (!table->policy.replicated &&
-			(table->policy.nbuckets <= 0 ||
-			 gp_policy_has_coordinator(&table->policy)))
+		motion = true;
+		single_segment = true;
+		replicated = true;
+	}
+	else
+	{
+		if (!gp_slice_join_sublinks(original, &tables, &conds))
 		{
 			return false;
 		}
-	}
-	probes_keyed = gp_slice_join_probes_keyed(tables, conds);
-	colocated = gp_slice_join_colocated(original, tables, conds);
+		if (!gp_slice_join_load_policies(original, tables))
+		{
+			return false;
+		}
 
-	/*
-	 * Over libpq the fragment deparses the query and the segment replays it
-	 * over its local tables: a join that needs a broadcast or a
-	 * redistribution would read a part of a foreign table and answer with
-	 * the pairs that happen to share a segment.  Only a colocated join
-	 * (every hashed table of one group, joined by the whole key) is locally
-	 * whole, so over libpq the slices of joins that need a motion are
-	 * refused, and the coordinator answers
-	 */
-	if (!colocated &&
-		(locus.kind == GP_LOCUS_COORDINATOR ||
-		 locus.kind == GP_LOCUS_ONE_SEGMENT || original->hasSubLinks))
-	{
+		/*
+		 * A join of tables that sit by the ranges or the values of their
+		 * keys is answered by the coordinator: the rules of the join ride
+		 * the hash of the keys, and such tables keep no rows by it.  The
+		 * gathers bring every row here, and the join pairs them whole
+		 */
+		foreach(lc, tables)
+		{
+			GpJoinTable *table = lfirst(lc);
+
+			if (!table->policy.replicated &&
+				(table->policy.nbuckets <= 0 ||
+				 gp_policy_has_coordinator(&table->policy)))
+			{
+				return false;
+			}
+		}
+		probes_keyed = gp_slice_join_probes_keyed(tables, conds);
+		colocated = gp_slice_join_colocated(original, tables, conds);
+
+		/*
+		 * Over libpq the fragment deparses the query and the segment
+		 * replays it over its local tables: a join that needs a broadcast
+		 * or a redistribution would read a part of a foreign table and
+		 * answer with the pairs that happen to share a segment.  Only a
+		 * colocated join (every hashed table of one group, joined by the
+		 * whole key) is locally whole, so over libpq the slices of joins
+		 * that need a motion are refused, and the coordinator answers
+		 */
+		if (!colocated &&
+			(locus.kind == GP_LOCUS_COORDINATOR ||
+			 locus.kind == GP_LOCUS_ONE_SEGMENT || original->hasSubLinks))
+		{
 		if (!probes_keyed)
 		{
 			/*
@@ -15543,14 +15724,15 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			return false;
 		motion = true;
 	}
-	else if (!colocated)
+		else if (!colocated)
 
-		/*
-		 * A join that is not colocated answers wrong without its motion,
-		 * whatever the locus of the plan of the coordinator
-		 */
-	{
-		return false;
+			/*
+			 * A join that is not colocated answers wrong without its
+			 * motion, whatever the locus of the plan of the coordinator
+			 */
+		{
+			return false;
+		}
 	}
 	foreach(lc, tables)
 	{
@@ -15727,12 +15909,72 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		}
 		if ((saw_outer && outer_replicated && !replicated) ||
 			original->jointree->fromlist == NIL ||
-			(!gp_slice_cteprobe_rides &&
+			(!whole &&
+			 !gp_slice_cteprobe_rides &&
 			 gp_slice_join_initplan_distributed(stmt)) ||
-			gp_slice_join_derived_global(original))
+			(!whole && gp_slice_join_derived_global(original)))
 			return false;
 	}
 
+	if (whole)
+	{
+		Plan	   *hook = NULL;
+		Plan	   *top = stmt->planTree;
+		Plan	   *src = stmt->planTree;
+
+		/*
+		 * The fragment answers the query whole: the windows of the query
+		 * ride in it, and the window nodes of the plan go with the plan
+		 * they read.  The sort and the limit of the query stay: the
+		 * fragment answers unsorted and unlimited, and the columns of its
+		 * answer are the columns of the query the sort and the limit read
+		 */
+		while (top != NULL && (IsA(top, Sort) || IsA(top, Limit) ||
+							   IsA(top, IncrementalSort)))
+		{
+			if (IsA(top, IncrementalSort))
+			{
+				Sort	   *full = makeNode(Sort);
+
+				*full = ((IncrementalSort *) top)->sort;
+				full->plan.type = T_Sort;
+				full->plan.lefttree = top->lefttree;
+				if (hook != NULL)
+					hook->lefttree = (Plan *) full;
+				else
+					stmt->planTree = (Plan *) full;
+				top = (Plan *) full;
+			}
+			hook = top;
+			top = top->lefttree;
+		}
+		cscan = gp_slice_make(src, original, replicated, motion,
+							  original->sortClause);
+
+		/*
+		 * The copy of the target list of the query in the scan names the
+		 * columns of the answer by their expressions, and a window of the
+		 * query cannot be read: the plan carries no window node for the
+		 * deparse to name it by.  The expression of a window entry rides
+		 * to a typed null: the type of the column keeps, and no plan above
+		 * reads the expression again
+		 */
+		foreach(lc, cscan->custom_scan_tlist)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+			if (IsA(tle->expr, WindowFunc))
+				tle->expr = (Expr *) makeConst(exprType((Node *) tle->expr),
+											   exprTypmod((Node *) tle->expr),
+											   exprCollation((Node *) tle->expr),
+											   -1, (Datum) 0, true, false);
+		}
+		if (hook == NULL)
+			stmt->planTree = &cscan->scan.plan;
+		else
+			hook->lefttree = &cscan->scan.plan;
+		return true;
+	}
 	cscan = gp_slice_make(plan, original, replicated, motion, original->sortClause);
 
 	if (parent == NULL)
