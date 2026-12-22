@@ -1564,6 +1564,70 @@ done:	;
 	return ok;
 }
 
+/*
+ * Read the spooled answer of a definition of the statement by its key.
+ * The caller names the columns of the answer, the way a pull names them
+ * for gp.fragment_exec; the file is the one the first execution of the
+ * definition wrote under the data directory.  A key of another
+ * statement, or a file that fails its header, answers nothing: the
+ * machinery of the caller computes the definition instead
+ */
+PG_FUNCTION_INFO_V1(gp_spool_scan);
+
+Datum
+gp_spool_scan(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	Tuplestorestate *store;
+	TupleDesc	tupdesc;
+	MemoryContext oldcontext;
+	char	   *key;
+	bool		ok;
+
+	if (gp_role != GP_ROLE_SEGMENT)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("gp.spool_scan runs on a segment only"));
+
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) ||
+		!(rsinfo->allowedModes & SFRM_Materialize))
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("set-valued function called in context that cannot accept a set"));
+	if (rsinfo->expectedDesc == NULL)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("gp.spool_scan needs the columns of its answer"));
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("the key of the spooled answer is required"));
+
+	key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	if (strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16)
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("the key of the spooled answer is malformed"));
+
+	oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	tupdesc = CreateTupleDescCopy(rsinfo->expectedDesc);
+	store = tuplestore_begin_heap(true, false, work_mem);
+	MemoryContextSwitchTo(oldcontext);
+
+	gp_def_spool_ensure();
+	ok = gp_def_spool_read(store, tupdesc, key, GP_DEF_SPOOL_PEER);
+	if (!ok)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("no spooled answer under the key given"));
+
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = store;
+	rsinfo->setDesc = tupdesc;
+
+	return (Datum) 0;
+}
+
 PG_FUNCTION_INFO_V1(gp_fragment_exec);
 
 Datum

@@ -96,6 +96,15 @@ RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'gp_fragment_exec'
 LANGUAGE C VOLATILE;
 
+-- Read the spooled answer of a definition of the statement back by its
+-- key: the file the first execution of the definition wrote under the
+-- data directory.  The columns of the answer are named by the caller, the
+-- way a pull names them for gp.fragment_exec
+CREATE FUNCTION gp.spool_scan(key text)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME', 'gp_spool_scan'
+LANGUAGE C VOLATILE;
+
 -- Attach the exported snapshots of a distributed statement to this backend,
 -- so a fragment dispatched over libpq reads the same state as its nested
 -- motions.  The coordinator's dispatcher calls this on the segments in the

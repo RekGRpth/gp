@@ -897,58 +897,7 @@ Sort|
 Subquery Scan||               ''((((()))))-...../::::>>ACDEEEEEEHHLLLNNNNSSTUW_______aaaaaaaabcceeeeeeggghhhiilllllllmmmmmmmmmmnnnnnooopppprrsssssssssstttttttuuuvvvyyy
 WindowAgg|
 -- query
-Aggregate|
-Aggregate||    ''(((())))*..::>__accceeeeiikmmmmmnnorrssssssttuuu
-CTE Scan|
-CTE Scan||  ()=aersy
-CTE Scan||  ()=aersy
 Custom Scan|
-Custom Scan|customer
-Custom Scan|customer_address
-Custom Scan|customer_address
-Custom Scan|item|                   ''''''''''((((((())))))),,,,,::::::::::<<=====>>AAAAADDDDNNNNNY[]_________aaaabbccccccccccccccceeeeeeeeeeeeeeghhiiiiiiiiiiiiiiikllllmmmmmnnnnnnnnnnnooopppppprrrrrrrrrrrrrrrrrrrsstttttuuuuuuuuuwy{}
-Custom Scan|store
-Custom Scan|store_returns
-Custom Scan|store_sales
-Hash Join||  ()..=______aaaccddddeeeefikklmorrssssssttttu
-Hash Join||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
-Hash Join||  ()..=______aaccddddeeefhiikkmooprrssssstttttu
-Hash Join||  ()..=_____aaaaccccdddddeeekkmnorrrrrsssssttuu
-Hash Join||  ()..=_____acccceeeeekklmmmoooorrrrssssssssssttttuuu
-Hash Join||  ()..=_____ccccccddddeeeekkmmmnooorrrsssttuu|  ()..<>____aaaaaaccccddddiillmmrrssssttttttuu
-Hash Join||  ()..=_____cccddddeeeehhhkkmmmnooorrrsssttuu
-Hash Join||  ()..=_____eeeeeiiiikkmmmnorrrrssssstttttu
-Hash|
-Hash|
-Hash|
-Hash|
-Hash|
-Hash|
-Hash|
-Hash|
-Incremental Sort|
-Materialize|
-Nested Loop||              ((((((()))))))........::::<====AAADDDNNN______aacccccccccceeeeeeeeeeiiiikkmmmmnnnnoooopprrrrssssssssssssssttttttttttttxxzz
-Nested Loop||      ((()))....==ADN___________aabbcceeeeeeeeeeeeeiiiiiikkkkllmmmmmnnnooorrrrrrrrssssssssssssssstttttttttttuuu
-Nested Loop||  ()..=______aaadddddeeeekklloorssssssssttt
-Nested Loop||  ()..=______aabbbbccddddeehhiiiikkmmnnnnooss
-Nested Loop||  ()..=______acceeeeiiikklmmorssssssssstttu
-Nested Loop||  ()..=_____aaaaacdddddeeekklorrrssssssssst
-Nested Loop||  ()..=_____acccddddeeeekklmmooorssssssst
-Nested Loop||  ()..=_____addddeeeehhhkklmmooorssssssst
-Nested Loop||  ()..=_____aeeeeekkloooorrrrssssssssssstttt
-Nested Loop||  ()..=_____aeeikklmmmnoooooooopppprrrrssssssstt
-Seq Scan|customer_demographics
-Seq Scan|customer_demographics
-Seq Scan|date_dim
-Seq Scan|date_dim
-Seq Scan|date_dim
-Seq Scan|household_demographics
-Seq Scan|household_demographics
-Seq Scan|income_band
-Seq Scan|income_band
-Seq Scan|promotion
-Sort|
 Sort|
 -- query
 Custom Scan|
