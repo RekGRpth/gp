@@ -488,21 +488,67 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	PG_END_TRY();
 }
 
+/*
+ * The spool of the answers of the definitions.  A definition without the
+ * columns its rows move by answers the same rows to every reader of one
+ * statement: the fragment carries the key of its answer — the identity of
+ * the statement and the canonical SQL of the definition — and the first
+ * execution of the definition on a segment spools its answer in a file
+ * under the data directory, which the later executions of one definition
+ * of one statement read instead of computing.  The files are plain POSIX
+ * files: the layer of the virtual file descriptors shares its numbers
+ * with the spill files of the tuplestores, whose lifecycles do not
+ * coincide with the ones of the spool.
+ */
+
+#define GP_DEF_SPOOL_MAGIC "GPD2"
+#define GP_DEF_SPOOL_MAXTUP (1 << 28)	/* a row of an answer is never this big */
+#define GP_DEF_SPOOL_PEER ""			/* the answer of one segment */
+#define GP_DEF_SPOOL_PULL ".pull"		/* the answer a puller gathered from
+										 * every segment */
+#define GP_DEF_SPOOL_TTL 600	/* an answer lives past its statement this
+								 * long */
+#define GP_DEF_SPOOL_MAX_BYTES (32UL << 20) /* an answer over this is not
+											 * worth spooling */
+#define GP_DEF_SPOOL_WAIT_MS 15000	/* how long a reader waits for the writer
+									 * of an answer */
+#define GP_DEF_SPOOL_BUFSZ 65536
+
+typedef struct GpSpoolRead
+{
+	int			fd;
+	char	   *buf;
+	Size		len;
+	Size		pos;
+	bool		eof;
+	bool		error;
+}			GpSpoolRead;
+
+static void gp_def_spool_ensure(void);
+static bool gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc,
+							  const char *key, const char *suffix);
+static bool gp_def_spool_claim(const char *key, const char *suffix);
+static bool gp_def_spool_wait_read(Tuplestorestate *store, TupleDesc tupdesc,
+								   const char *key, const char *suffix);
+static bool gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc,
+							   const char *key, const char *suffix);
+static void gp_def_spool_release(const char *key, const char *suffix);
+
 /* Ask every segment, this one included, for the rows of the fragment */
 static void
-gp_motion_fetch(Tuplestorestate *store, TupleDesc tupdesc,
-				const char *serialized)
+gp_motion_fetch_run(Tuplestorestate *store, TupleDesc tupdesc,
+					const char *serialized, const char *db)
 {
 	const char *coord_keywords[] = {"dbname", "dbname", "application_name",
 	NULL};
 	const char *coord_values[3];
-	char	   *db;
 	GpSnapshots *snapshots = gp_fragment_snapshots();
 	PGconn	   *conn;
 	PGresult   *segments;
 
-	/* The segments of the cluster, asked of the coordinator */
-	db = get_database_name(MyDatabaseId);
+	/* The addresses of the segments of the cluster, asked of the
+	 * coordinator */
+	coord_values[0] = gp_coordinator_conninfo();
 	coord_values[0] = gp_coordinator_conninfo();
 	coord_values[1] = gp_database;
 	coord_values[2] = "gp motion";
@@ -576,6 +622,54 @@ gp_motion_fetch(Tuplestorestate *store, TupleDesc tupdesc,
 
 	PQclear(segments);
 	libpqsrv_disconnect(conn);
+}
+
+/*
+ * Ask every segment, this one included, for the rows of the fragment.
+ * A fragment that carries the key of a spooled definition answers the
+ * same rows to every puller of one statement: the first puller of one
+ * definition on a segment pulls the rows of every peer and spools them
+ * under the key, and the later pullers of one definition read the file
+ * instead of pulling half a million rows over the wire again
+ */
+static void
+gp_motion_fetch(Tuplestorestate *store, TupleDesc tupdesc,
+				const char *serialized)
+{
+	char		key[17] = "";
+	bool		claimed = false;
+	char	   *db;
+
+	if (gp_def_spool && strlen(serialized) > 23 &&
+		strncmp(serialized, "gpdef:", 6) == 0 && serialized[22] == ':' &&
+		strspn(serialized + 6, "0123456789abcdef") == 16)
+		strlcpy(key, serialized + 6, sizeof(key));
+
+	if (gp_def_spool && key[0] != '\0')
+	{
+		gp_def_spool_ensure();
+		if (gp_def_spool_read(store, tupdesc, key, GP_DEF_SPOOL_PULL))
+			return;
+		claimed = gp_def_spool_claim(key, GP_DEF_SPOOL_PULL);
+		if (!claimed && gp_def_spool_wait_read(store, tupdesc, key,
+											   GP_DEF_SPOOL_PULL))
+			return;
+	}
+
+	db = get_database_name(MyDatabaseId);
+	PG_TRY();
+	{
+		gp_motion_fetch_run(store, tupdesc, serialized, db);
+		if (claimed)
+			(void) gp_def_spool_write(store, tupdesc, key, GP_DEF_SPOOL_PULL);
+	}
+	PG_FINALLY();
+	{
+		if (claimed)
+			gp_def_spool_release(key, GP_DEF_SPOOL_PULL);
+	}
+	PG_END_TRY();
+	pfree(db);
 }
 
 static TupleTableSlot *
@@ -996,38 +1090,6 @@ gp_peer_query_rows(PG_FUNCTION_ARGS)
 	return (Datum) 0;
 }
 
-/*
- * The spool of the answers of the definitions.  A definition without the
- * columns its rows move by answers the same rows to every reader of one
- * statement: the fragment carries the key of its answer — the identity of
- * the statement and the canonical SQL of the definition — and the first
- * execution of the definition on a segment spools its answer in a file
- * under the data directory, which the later executions of one definition
- * of one statement read instead of computing.  The files are plain POSIX
- * files: the layer of the virtual file descriptors shares its numbers
- * with the spill files of the tuplestores, whose lifecycles do not
- * coincide with the ones of the spool.
- */
-
-#define GP_DEF_SPOOL_MAGIC "GPD2"
-#define GP_DEF_SPOOL_MAXTUP (1 << 28)	/* a row of an answer is never this big */
-#define GP_DEF_SPOOL_TTL 600	/* an answer lives past its statement this
-								 * long */
-#define GP_DEF_SPOOL_MAX_BYTES (32UL << 20) /* an answer over this is not
-											 * worth spooling */
-#define GP_DEF_SPOOL_WAIT_MS 15000	/* how long a reader waits for the writer
-									 * of an answer */
-#define GP_DEF_SPOOL_BUFSZ 65536
-
-typedef struct GpSpoolRead
-{
-	int			fd;
-	char	   *buf;
-	Size		len;
-	Size		pos;
-	bool		eof;
-	bool		error;
-}			GpSpoolRead;
 
 /* The path of a file of the spool */
 static void
@@ -1137,12 +1199,20 @@ gp_def_spool_flush(int fd, StringInfo buf)
 	return true;
 }
 
+/* The path of the claim of one answer */
+static void
+gp_def_spool_claim_path(const char *key, const char *suffix, char *path)
+{
+	gp_def_spool_path(key, suffix, path);
+	strlcat(path, ".claim", MAXPGPATH);
+}
+
 /*
  * The holder of a claim is alive or dead: the claim names the process of
  * its holder, and a dead one has left its claim behind
  */
 static bool
-gp_def_spool_holder_dead(const char *key)
+gp_def_spool_holder_dead(const char *key, const char *suffix)
 {
 	char		path[MAXPGPATH];
 	char		buf[32];
@@ -1150,7 +1220,7 @@ gp_def_spool_holder_dead(const char *key)
 	int			pid = 0;
 	ssize_t		n;
 
-	gp_def_spool_path(key, ".claim", path);
+	gp_def_spool_claim_path(key, suffix, path);
 	fd = open(path, O_RDONLY | PG_BINARY, 0);
 	if (fd < 0)
 		return true;			/* the claim is gone: nobody holds it */
@@ -1167,14 +1237,14 @@ gp_def_spool_holder_dead(const char *key)
 
 /* Claim the computation of one answer, or find it claimed by the living */
 static bool
-gp_def_spool_claim(const char *key)
+gp_def_spool_claim(const char *key, const char *suffix)
 {
 	char		path[MAXPGPATH];
 	char		buf[32];
 	int			fd;
 	int			len;
 
-	gp_def_spool_path(key, ".claim", path);
+	gp_def_spool_claim_path(key, suffix, path);
 	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY, 0600);
 	if (fd < 0)
 		return false;
@@ -1191,11 +1261,11 @@ gp_def_spool_claim(const char *key)
 
 /* Give the claim back: one unlink, and only of the claim this process holds */
 static void
-gp_def_spool_release(const char *key)
+gp_def_spool_release(const char *key, const char *suffix)
 {
 	char		path[MAXPGPATH];
 
-	gp_def_spool_path(key, ".claim", path);
+	gp_def_spool_claim_path(key, suffix, path);
 	unlink(path);
 }
 
@@ -1268,7 +1338,8 @@ gp_def_spool_ensure(void)
  * of a row, leaves the answer unread: the caller computes it
  */
 static bool
-gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
+gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key,
+				  const char *suffix)
 {
 	GpSpoolRead r;
 	TupleTableSlot *slot;
@@ -1283,7 +1354,7 @@ gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 		if (TupleDescAttr(tupdesc, i)->attisdropped)
 			return false;
 
-	gp_def_spool_path(key, NULL, path);
+	gp_def_spool_path(key, suffix, path);
 	r.fd = open(path, O_RDONLY | PG_BINARY, 0);
 	if (r.fd < 0)
 		return false;
@@ -1361,18 +1432,18 @@ fail:	;
 /* Wait for the answer a claim of the living is computing, or give up */
 static bool
 gp_def_spool_wait_read(Tuplestorestate *store, TupleDesc tupdesc,
-					   const char *key)
+					   const char *key, const char *suffix)
 {
 	TimestampTz deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 													   GP_DEF_SPOOL_WAIT_MS);
 
 	for (;;)
 	{
-		if (gp_def_spool_read(store, tupdesc, key))
+		if (gp_def_spool_read(store, tupdesc, key, suffix))
 			return true;
-		if (gp_def_spool_holder_dead(key))
+		if (gp_def_spool_holder_dead(key, suffix))
 		{
-			gp_def_spool_release(key);
+			gp_def_spool_release(key, suffix);
 			return false;
 		}
 		if (GetCurrentTimestamp() >= deadline)
@@ -1391,7 +1462,8 @@ gp_def_spool_wait_read(Tuplestorestate *store, TupleDesc tupdesc,
  * place
  */
 static bool
-gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
+gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key,
+				   const char *suffix)
 {
 	TupleTableSlot *slot;
 	StringInfoData out;
@@ -1407,7 +1479,7 @@ gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 		if (TupleDescAttr(tupdesc, i)->attisdropped)
 			return false;
 
-	gp_def_spool_path(key, NULL, path);
+	gp_def_spool_path(key, suffix, path);
 	snprintf(tmp, MAXPGPATH, "%s.tmp", path);
 	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY, 0600);
 	if (fd < 0)
@@ -1574,10 +1646,11 @@ gp_fragment_exec(PG_FUNCTION_ARGS)
 	if (key != NULL && gp_def_spool)
 	{
 		gp_def_spool_ensure();
-		if (gp_def_spool_read(store, tupdesc, key))
+		if (gp_def_spool_read(store, tupdesc, key, GP_DEF_SPOOL_PEER))
 			goto spooled;
-		claimed = gp_def_spool_claim(key);
-		if (!claimed && gp_def_spool_wait_read(store, tupdesc, key))
+		claimed = gp_def_spool_claim(key, GP_DEF_SPOOL_PEER);
+		if (!claimed && gp_def_spool_wait_read(store, tupdesc, key,
+											   GP_DEF_SPOOL_PEER))
 			goto spooled;
 	}
 
@@ -1596,12 +1669,12 @@ gp_fragment_exec(PG_FUNCTION_ARGS)
 		ExecutorEnd(query);
 		FreeQueryDesc(query);
 		if (claimed)
-			(void) gp_def_spool_write(store, tupdesc, key);
+			(void) gp_def_spool_write(store, tupdesc, key, GP_DEF_SPOOL_PEER);
 	}
 	PG_FINALLY();
 	{
 		if (claimed)
-			gp_def_spool_release(key);
+			gp_def_spool_release(key, GP_DEF_SPOOL_PEER);
 	}
 	PG_END_TRY();
 
