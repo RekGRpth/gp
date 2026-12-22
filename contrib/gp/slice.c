@@ -22166,10 +22166,49 @@ gp_slice_ctemulti_analyze(Query *parse, List **ctes_p)
 		 * tables with it: the subselect of a having keeps the levels of the
 		 * query it was written at, and the plan of the body apart breaks on
 		 * it (the having of query23's best reads max of the same list)
+		 *
+		 * A body that reads other CTEs of the list is a chain.  The shapes
+		 * the older machines answer stay theirs: the walk refuses only the
+		 * chains they do not take, and those flatten — every reference of
+		 * the body to a CTE of the list becomes a subquery that carries the
+		 * body of that CTE, the chain folds into the body, and the segment
+		 * materializes the inner answer once for its own share (a shared
+		 * scan of its own)
 		 */
-		if (gp_slice_ctemulti_outer_cte_walker((Node *) body, NULL))
+		if (gp_slice_ctemulti_outer_cte_walker((Node *) body, NULL) &&
+			(body->hasAggs || body->groupClause != NIL))
 		{
-			return false;
+			bool		flattened = false;
+
+			foreach_node(RangeTblEntry, brte, body->rtable)
+			{
+				CommonTableExpr *ref = NULL;
+				ListCell   *lc_cte;
+
+				if (brte->rtekind != RTE_CTE || brte->ctelevelsup != 1 ||
+					brte->ctename == NULL)
+					continue;
+				foreach(lc_cte, parse->cteList)
+				{
+					CommonTableExpr *candidate = lfirst_node(CommonTableExpr,
+															 lc_cte);
+
+					if (strcmp(candidate->ctename, brte->ctename) == 0)
+					{
+						ref = candidate;
+						break;
+					}
+				}
+				if (ref == NULL || ref->cterecursive ||
+					!IsA(ref->ctequery, Query))
+					continue;
+				brte->rtekind = RTE_SUBQUERY;
+				brte->subquery = (Query *) copyObject(ref->ctequery);
+				flattened = true;
+			}
+			if (!flattened ||
+				gp_slice_ctemulti_outer_cte_walker((Node *) body, NULL))
+				return false;
 		}
 		m->body = body;
 		branch = palloc0(sizeof(GpUnionBranch));
