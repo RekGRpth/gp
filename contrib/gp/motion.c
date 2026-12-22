@@ -53,6 +53,7 @@
 #include <unistd.h>
 
 #include "catalog/pg_type_d.h"
+#include "access/htup_details.h"
 #include "executor/executor.h"
 #include "executor/tstoreReceiver.h"
 #include "fmgr.h"
@@ -1008,7 +1009,8 @@ gp_peer_query_rows(PG_FUNCTION_ARGS)
  * coincide with the ones of the spool.
  */
 
-#define GP_DEF_SPOOL_MAGIC "GPDF"
+#define GP_DEF_SPOOL_MAGIC "GPD2"
+#define GP_DEF_SPOOL_MAXTUP (1 << 28)	/* a row of an answer is never this big */
 #define GP_DEF_SPOOL_TTL 600	/* an answer lives past its statement this
 								 * long */
 #define GP_DEF_SPOOL_MAX_BYTES (32UL << 20) /* an answer over this is not
@@ -1079,9 +1081,9 @@ gp_def_spool_int32(GpSpoolRead * r, int32 *v)
 	return true;
 }
 
-/* Read n bytes of a value, whatever chunks they arrive in */
+/* Read n bytes whole, whatever chunks they arrive in */
 static bool
-gp_def_spool_bytes(GpSpoolRead * r, StringInfo dst, int n)
+gp_def_spool_exact(GpSpoolRead *r, void *dst, Size n)
 {
 	while (n > 0)
 	{
@@ -1102,10 +1104,11 @@ gp_def_spool_bytes(GpSpoolRead * r, StringInfo dst, int n)
 			r->len = (Size) nw;
 			r->pos = 0;
 		}
-		take = Min((Size) n, r->len - r->pos);
-		appendBinaryStringInfo(dst, r->buf + r->pos, (int) take);
+		take = Min(n, r->len - r->pos);
+		memcpy(dst, r->buf + r->pos, take);
+		dst = (char *) dst + take;
 		r->pos += take;
-		n -= (int) take;
+		n -= take;
 	}
 	return true;
 }
@@ -1257,21 +1260,20 @@ gp_def_spool_ensure(void)
 }
 
 /*
- * Read one answer into the store.  The header names the columns of the
- * answer; anything that does not match them, or a file that ends in the
- * middle of a row, leaves the answer unread: the caller computes it
+ * Read one answer into the store.  The rows are the raw minimal tuples
+ * the executor formed: the copy from the file and into the store is a
+ * memcpy of a formed tuple, without the receive functions or the
+ * per-row allocations.  The header names the columns of the answer;
+ * anything that does not match them, or a file that ends in the middle
+ * of a row, leaves the answer unread: the caller computes it
  */
 static bool
 gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 {
 	GpSpoolRead r;
-	FmgrInfo   *recvfns;
-	Oid		   *ioparam;
-	Datum	   *values;
-	bool	   *isnull;
-	MemoryContext rowcxt;
-	MemoryContext oldcontext;
-	StringInfoData buf;
+	TupleTableSlot *slot;
+	char	   *tupbuf;
+	Size		tupbufsz = 0;
 	char		path[MAXPGPATH];
 	int32		natts = 0;
 	bool		ok = false;
@@ -1288,15 +1290,8 @@ gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 	r.buf = palloc(GP_DEF_SPOOL_BUFSZ);
 	r.len = r.pos = 0;
 	r.eof = r.error = false;
-
-	recvfns = palloc0_array(FmgrInfo, tupdesc->natts);
-	ioparam = palloc_array(Oid, tupdesc->natts);
-	values = palloc_array(Datum, tupdesc->natts);
-	isnull = palloc_array(bool, tupdesc->natts);
-	initStringInfo(&buf);
-	rowcxt = AllocSetContextCreate(CurrentMemoryContext, "gp_def_spool row",
-								   ALLOCSET_SMALL_SIZES);
-	oldcontext = CurrentMemoryContext;
+	slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsMinimalTuple);
+	tupbuf = NULL;
 
 	PG_TRY();
 	{
@@ -1312,51 +1307,39 @@ gp_def_spool_read(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 		{
 			int32		typoid;
 			int32		typmod;
-			Oid			recvfn;
 			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
 
 			if (!gp_def_spool_int32(&r, &typoid) ||
 				!gp_def_spool_int32(&r, &typmod) ||
 				typoid != (int32) att->atttypid || typmod != att->atttypmod)
 				goto fail;
-			getTypeBinaryInputInfo(att->atttypid, &recvfn, &ioparam[i]);
-			fmgr_info(recvfn, &recvfns[i]);
 		}
 
-		oldcontext = MemoryContextSwitchTo(rowcxt);
 		for (;;)
 		{
-			if (!gp_def_spool_need(&r, 4))
+			int32		tlen;
+
+			if (!gp_def_spool_int32(&r, &tlen))
 			{
 				if (r.eof && r.pos == r.len)
 					break;		/* the clean end of the file */
 				goto fail;		/* cut short, or an I/O failure */
 			}
-			MemoryContextReset(rowcxt);
-			for (i = 0; i < natts; i++)
+			if (tlen < (int32) sizeof(MinimalTupleData) ||
+				tlen > GP_DEF_SPOOL_MAXTUP)
+				goto fail;
+			if ((Size) tlen > tupbufsz)
 			{
-				int32		len;
-
-				if (!gp_def_spool_int32(&r, &len))
-					goto fail;
-				if (len < 0)
-				{
-					values[i] = (Datum) 0;
-					isnull[i] = true;
-					continue;
-				}
-				resetStringInfo(&buf);
-				if (!gp_def_spool_bytes(&r, &buf, len))
-					goto fail;
-				appendStringInfoChar(&buf, '\0');
-				buf.len = len;
-				buf.cursor = 0;
-				values[i] = ReceiveFunctionCall(&recvfns[i], &buf, ioparam[i],
-												TupleDescAttr(tupdesc, i)->atttypmod);
-				isnull[i] = false;
+				tupbufsz = Max((Size) tlen, tupbufsz * 2);
+				if (tupbuf == NULL)
+					tupbuf = palloc(tupbufsz);
+				else
+					tupbuf = repalloc(tupbuf, tupbufsz);
 			}
-			MemoryContextSwitchTo(oldcontext);
-			tuplestore_putvalues(store, tupdesc, values, isnull);
+			if (!gp_def_spool_exact(&r, tupbuf, tlen))
+				goto fail;
+			ExecStoreMinimalTuple((MinimalTuple) tupbuf, slot, false);
+			tuplestore_puttupleslot(store, slot);
 			CHECK_FOR_INTERRUPTS();
 		}
 		ok = true;
@@ -1364,16 +1347,14 @@ fail:	;
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(oldcontext);
-		MemoryContextDelete(rowcxt);
 		close(r.fd);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	if (!ok)
-		MemoryContextSwitchTo(oldcontext);
-	MemoryContextDelete(rowcxt);
 	close(r.fd);
+	ExecDropSingleTupleTableSlot(slot);
+	if (tupbuf != NULL)
+		pfree(tupbuf);
 	return ok;
 }
 
@@ -1402,17 +1383,17 @@ gp_def_spool_wait_read(Tuplestorestate *store, TupleDesc tupdesc,
 }
 
 /*
- * Spool one answer: the columns, then the rows in the binary send form.
- * An answer past the size of the spool writes nothing: the tmp file dies
- * before it could be renamed into place
+ * Spool one answer: the columns, then the rows as the raw minimal
+ * tuples the store holds — the copies into the file and back to a
+ * store are memcpy's of formed tuples, without the send functions or
+ * the per-row allocations.  An answer past the size of the spool
+ * writes nothing: the tmp file dies before it could be renamed into
+ * place
  */
 static bool
 gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 {
-	FmgrInfo   *sendfns;
 	TupleTableSlot *slot;
-	MemoryContext rowcxt;
-	MemoryContext oldcontext;
 	StringInfoData out;
 	char		path[MAXPGPATH];
 	char		tmp[MAXPGPATH];
@@ -1432,21 +1413,8 @@ gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 	if (fd < 0)
 		return false;
 
-	sendfns = palloc0_array(FmgrInfo, tupdesc->natts);
-	for (i = 0; i < tupdesc->natts; i++)
-	{
-		Oid			sendfn;
-		bool		typisvarlena;
-		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
-
-		getTypeBinaryOutputInfo(att->atttypid, &sendfn, &typisvarlena);
-		fmgr_info(sendfn, &sendfns[i]);
-	}
 	slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsMinimalTuple);
 	initStringInfo(&out);
-	rowcxt = AllocSetContextCreate(CurrentMemoryContext, "gp_def_spool row",
-								   ALLOCSET_SMALL_SIZES);
-	oldcontext = CurrentMemoryContext;
 
 	PG_TRY();
 	{
@@ -1461,28 +1429,14 @@ gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 		}
 		bytes = out.len;
 
-		oldcontext = MemoryContextSwitchTo(rowcxt);
 		while (tuplestore_gettupleslot(store, true, false, slot))
 		{
-			slot_getallattrs(slot);
-			for (i = 0; i < tupdesc->natts; i++)
-			{
-				if (slot->tts_isnull[i])
-				{
-					gp_def_spool_put_int32(&out, -1);
-					bytes += 4;
-					continue;
-				}
-				{
-					bytea	   *b = SendFunctionCall(&sendfns[i],
-													 slot->tts_values[i]);
-					int			len = VARSIZE_ANY_EXHDR(b);
+			MinimalTuple mtup = ((MinimalTupleTableSlot *) slot)->mintuple;
+			int			tlen = (int) mtup->t_len;
 
-					gp_def_spool_put_int32(&out, len);
-					appendBinaryStringInfo(&out, VARDATA_ANY(b), len);
-					bytes += 4 + len;
-				}
-			}
+			gp_def_spool_put_int32(&out, tlen);
+			appendBinaryStringInfo(&out, (char *) mtup, tlen);
+			bytes += 4 + tlen;
 			if (out.len >= GP_DEF_SPOOL_BUFSZ / 2)
 			{
 				if (!gp_def_spool_flush(fd, &out))
@@ -1496,12 +1450,11 @@ gp_def_spool_write(Tuplestorestate *store, TupleDesc tupdesc, const char *key)
 			CHECK_FOR_INTERRUPTS();
 
 			/*
-			 * The slot may hold a tuple the tuplestore read into this
-			 * context: it goes before the context does, or the next row would
-			 * free it twice
+			 * The slot may hold a tuple the tuplestore read from a spill
+			 * file: it is freed here, before the next row reads one into
+			 * the same block
 			 */
 			ExecClearTuple(slot);
-			MemoryContextReset(rowcxt);
 		}
 		if (too_big)
 			goto fail;
@@ -1526,8 +1479,6 @@ done:	;
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(oldcontext);
-		MemoryContextDelete(rowcxt);
 		if (fd >= 0)
 			close(fd);
 		unlink(tmp);
@@ -1536,8 +1487,6 @@ done:	;
 	}
 	PG_END_TRY();
 
-	MemoryContextSwitchTo(oldcontext);
-	MemoryContextDelete(rowcxt);
 	tuplestore_rescan(store);
 	ExecDropSingleTupleTableSlot(slot);
 	return ok;
