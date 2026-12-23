@@ -15439,6 +15439,79 @@ gp_slice_single_jointree(Node *node, List **subs)
 	(void) gp_slice_single_links(node, subs);
 }
 
+/* The columns of one table that the tree of a level reads */
+typedef struct GpSingleNeeded
+{
+	int			depth;			/* the depth of the query under the walk */
+	Index		rti;			/* the entry the columns belong to */
+	bool		wholerow;		/* a whole row or a system column rides */
+	Bitmapset  *attnos;			/* the columns of the table seen so far */
+} GpSingleNeeded;
+
+/*
+ * The columns of the table the tree reads: a column of the level the walk
+ * pulls for counts at the depth of its own, never one a level below reads
+ * for a level above its own
+ */
+static bool
+gp_slice_single_needed_walker(Node *node, void *context)
+{
+	GpSingleNeeded *ctx = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varlevelsup != (Index) ctx->depth || var->varno != ctx->rti)
+			return false;
+		if (var->varattno <= 0)
+		{
+			ctx->wholerow = true;
+			return false;
+		}
+		ctx->attnos = bms_add_member(ctx->attnos, var->varattno);
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
+		int			depth = ctx->depth;
+		bool		found;
+
+		ctx->depth = depth + 1;
+		found = query_tree_walker(query, gp_slice_single_needed_walker,
+								  ctx, 0);
+		ctx->depth = depth;
+		return found;
+	}
+	return expression_tree_walker(node, gp_slice_single_needed_walker, context);
+}
+
+/*
+ * The columns of the table the level reads: the pull carries these alone,
+ * and the columns nothing reads ride as typed nulls, so the wire carries
+ * the values of the query, not the whole width of the table.  A table
+ * whose whole rows ride keeps every column
+ */
+static Bitmapset *
+gp_slice_single_needed(Query *parse, Index rti)
+{
+	GpSingleNeeded ctx;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.depth = 0;
+	ctx.rti = rti;
+	(void) query_tree_walker(parse, gp_slice_single_needed_walker, &ctx, 0);
+	if (ctx.wholerow)
+	{
+		bms_free(ctx.attnos);
+		return NULL;
+	}
+	return ctx.attnos;
+}
+
 /*
  * The single-segment slice replays the whole query on one segment, and
  * every table of every level of it must be whole on that segment: the
@@ -15461,6 +15534,7 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 		GpJoinTable move;
+		Bitmapset  *needed;
 
 		if (rte->rtekind == RTE_SUBQUERY)
 		{
@@ -15479,8 +15553,22 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 			return false;
 		if (move.policy.replicated)
 			continue;
-		if (!gp_slice_redistribute_rte(parse, stay, &move, true, 0, 0))
+
+		/*
+		 * The pull carries the columns the level reads alone: the rest of
+		 * the width of the table rides as typed nulls, and the wire carries
+		 * the values of the query instead of the width of the table
+		 */
+		needed = gp_slice_single_needed(parse, move.rti);
+		if (!gp_slice_redistribute_rte_keys(parse, stay, &move, true,
+											move.policy.nkeys,
+											move.policy.keys,
+											needed, false, 0, 0))
+		{
+			bms_free(needed);
 			return false;
+		}
+		bms_free(needed);
 	}
 
 	(void) gp_slice_single_links((Node *) parse->targetList, &subs);
