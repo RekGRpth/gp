@@ -16066,6 +16066,25 @@ gp_slice_single_partial(Query *sub)
 	return true;
 }
 /*
+ * The window functions of the target list ride out to a typed null
+ * wherever they stand in an expression of an entry: the plan above the
+ * slice reads the columns of the answer alone, and the deparse of the
+ * entry names the expression by the nodes it keeps
+ */
+static Node *
+gp_slice_window_null_mutator(Node *node, void *context)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, WindowFunc))
+		return (Node *) makeConst(exprType(node), exprTypmod(node),
+								  exprCollation(node), -1, (Datum) 0,
+								  true, false);
+	return expression_tree_mutator(node, gp_slice_window_null_mutator,
+								   context);
+}
+
+/*
  * Replace the whole plan of a colocated join with a scan that runs it on
  * the segments, keeping the sort and the limit of the query here
  */
@@ -16564,11 +16583,18 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		{
 			TargetEntry *tle = lfirst_node(TargetEntry, lc);
 
+			/* The window of the query rides the fragment whole: the
+			 * plan above carries no window node for the deparse to name
+			 * it by, and a window function rides out of the target list
+			 * wherever it stands in an expression of it */
 			if (IsA(tle->expr, WindowFunc))
 				tle->expr = (Expr *) makeConst(exprType((Node *) tle->expr),
 											   exprTypmod((Node *) tle->expr),
 											   exprCollation((Node *) tle->expr),
 											   -1, (Datum) 0, true, false);
+			else
+				tle->expr = (Expr *) gp_slice_window_null_mutator((Node *) tle->expr,
+																  NULL);
 		}
 		if (hook == NULL)
 			stmt->planTree = &cscan->scan.plan;
