@@ -169,9 +169,12 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	for (int i = 0; i < natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+		const char *name = NameStr(att->attname);
 
 		appendStringInfo(&sql, "%s%s %s", i > 0 ? ", " : "",
-						 quote_identifier(NameStr(att->attname)),
+						 name[0] != '\0' ?
+						 quote_identifier(name) :
+						 psprintf("gp_col%d", i + 1),
 						 format_type_extended(att->atttypid, att->atttypmod,
 											  FORMAT_TYPE_TYPEMOD_GIVEN |
 											  FORMAT_TYPE_ALLOW_INVALID));

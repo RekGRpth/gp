@@ -91,6 +91,7 @@ typedef struct GpSliceState
 	bool		autonomous;
 	int			only;			/* the one segment to read, 0 for all */
 	char	   *setup;			/* the settings of the session of the pull */
+	bool		planload;		/* the load replays the plan of the fragment */
 	Tuplestorestate *store;		/* all rows, once read */
 } GpSliceState;
 
@@ -1008,6 +1009,7 @@ static bool gp_slice_join_motion_affordable(Query *parse, List *tables,
 static Oid gp_partial_func(const char *name, Oid argtype);
 static void gp_partial_transtype(Aggref *aggref);
 static bool gp_slice_single_partial(Query *sub);
+static bool gp_slice_single_has_windows(Query *parse);
 static bool gp_slice_initplan_outer_vars(Node *node, void *context);
 static bool gp_slice_cte_subagg_apply(Query *original, PlannedStmt *stmt,
 						  int cteplanid, const char *ctename);
@@ -1210,11 +1212,48 @@ ScanState  *ss = &state->css.ss;
 
 	/* A fragment with motions reads its peers through pulls that import
 	 * the statement snapshots; attach the map to the fragment itself, so
-	 * its own scans see the same distributed state */
-	query = gp_query_start(state->sql, only,
-						   state->motion ?
-						   gp_dtx_statement_snapshots(ss->ps.state) : NULL,
-						   state->setup);
+	 * its own scans see the same distributed state.  A fragment whose
+	 * window groups at a level below the top travels as the plan the
+	 * coordinator makes here: the planner of the segment would answer the
+	 * pulled joins by the default estimates, in the tens of seconds.  The
+	 * serialization runs outside the planner, where no arena of another
+	 * planning overlaps the plan of the query */
+	if (state->planload)
+	{
+		StringInfoData frag;
+		StringInfoData cols;
+		char	   *serialized;
+		const char *sep = "";
+
+		initStringInfo(&cols);
+		for (int i = 0; i < natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+			const char *name = NameStr(att->attname);
+
+			appendStringInfo(&cols, "%s%s %s", sep,
+							 name[0] != '\0' ?
+							 quote_identifier(name) :
+							 psprintf("gp_col%d", i + 1),
+							 format_type_with_typemod(att->atttypid,
+													  att->atttypmod));
+			sep = ", ";
+		}
+		serialized = gp_fragment_plan(state->sql);
+		initStringInfo(&frag);
+		appendStringInfo(&frag, "SELECT * FROM gp.fragment_exec(%s)"
+						 " AS f(%s)",
+						 quote_literal_cstr(serialized), cols.data);
+		query = gp_query_start(frag.data, only,
+							   state->motion ?
+							   gp_dtx_statement_snapshots(ss->ps.state) : NULL,
+							   state->setup);
+	}
+	else
+		query = gp_query_start(state->sql, only,
+							   state->motion ?
+							   gp_dtx_statement_snapshots(ss->ps.state) : NULL,
+							   state->setup);
 	done = false;
 	PG_TRY();
 	{
@@ -1289,8 +1328,12 @@ gp_slice_begin(CustomScanState *node, EState *estate, int eflags)
 	CustomScan *cscan = (CustomScan *) node->ss.ps.plan;
 
 	state->sql = strVal(linitial(cscan->custom_private));
-	state->setup = list_length(cscan->custom_private) >= 6 ?
+	state->setup = list_length(cscan->custom_private) >= 6 &&
+		IsA(list_nth(cscan->custom_private, 5), String) ?
 		strVal(list_nth(cscan->custom_private, 5)) : NULL;
+	state->planload = list_length(cscan->custom_private) >= 6 &&
+		IsA(list_nth(cscan->custom_private, 5), Boolean) ?
+		boolVal(list_nth(cscan->custom_private, 5)) : false;
 	state->replicated = boolVal(lsecond(cscan->custom_private));
 	state->motion = boolVal(lthird(cscan->custom_private));
 	state->autonomous = boolVal(lfourth(cscan->custom_private));
@@ -2567,6 +2610,13 @@ gp_slice_grouping_plan(Query *original, PlannedStmt *stmt)
 
 /* Whether the DISTINCT of an arm of a set operation rides in its slice */
 static bool gp_slice_arm_distinct_ok = false;
+/* The fragment of a query whose window groups at a level below the top
+ * travels to its segment as the plan the coordinator makes, and the
+ * segment replays it instead of planning the query of the fragment by
+ * the default estimates of its own.  The serialization happens at the
+ * load, outside the planner, where no arena of another planning
+ * overlaps the plan of the query */
+static bool gp_slice_deep_load = false;
 
 /* A UNION ALL leaf reads one distributed table and nothing else */
 static bool
@@ -7808,6 +7858,16 @@ gp_slice_make(Plan *src, Query *original, bool replicated, bool motion,
 									   makeBoolean(replicated),
 									   makeBoolean(motion),
 									   makeBoolean(gp_slice_autonomous(remote)));
+	if (gp_slice_deep_load)
+	{
+		/* The load of this fragment replays the plan of the fragment the
+		 * coordinator makes at the start of the execution, not the query
+		 * the planner of the segment would plan by the default estimates */
+		cscan->custom_private = lappend(cscan->custom_private,
+										makeInteger(0));
+		cscan->custom_private = lappend(cscan->custom_private,
+										makeBoolean(true));
+	}
 	cscan->methods = &gp_slice_plan_methods;
 	return cscan;
 }
@@ -13957,7 +14017,8 @@ gp_slice_join_query(Query *parse)
 	 * decides, and the checks the sublinks of the probes need keep out
 	 */
 	whole = (parse->groupingSets != NIL ||
-			 (parse->hasWindowFuncs && !parse->hasAggs)) &&
+			 (parse->hasWindowFuncs && !parse->hasAggs) ||
+			 gp_slice_single_has_windows(parse)) &&
 		parse->setOperations == NULL &&
 		!parse->hasTargetSRFs &&
 		!parse->hasRowSecurity &&
@@ -15512,6 +15573,43 @@ gp_slice_single_needed(Query *parse, Index rti)
 	return ctx.attnos;
 }
 
+/* Whether a query of the tree groups and answers a window at one level */
+static bool
+gp_slice_single_deep_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
+
+		if (query->hasWindowFuncs && query->hasAggs)
+			return true;
+		return query_tree_walker(query, gp_slice_single_deep_walker,
+								 context, 0);
+	}
+	return expression_tree_walker(node, gp_slice_single_deep_walker,
+								  context);
+}
+
+/*
+ * A window that groups at the level of its own rides the fragment of the
+ * single segment: the segment replays the grouping and the window over
+ * the whole data, and the pull carries the finished rows alone, where the
+ * gathers would carry the rows of the join for the coordinator to group
+ * them here.  A window above a grouped subquery keeps out: the plan of
+ * the gathers answers it already, and the fragment on one segment would
+ * replan the same aggregation by worse guesses.  The top level keeps to
+ * the gate of its own, which names its windows directly
+ */
+static bool
+gp_slice_single_has_windows(Query *parse)
+{
+	if (parse->hasWindowFuncs && parse->hasAggs)
+		return false;
+	return gp_slice_single_deep_walker((Node *) parse, NULL);
+}
+
 /*
  * The single-segment slice replays the whole query on one segment, and
  * every table of every level of it must be whole on that segment: the
@@ -15986,6 +16084,7 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	bool		probes_keyed;
 	bool		colocated;
 	bool		whole = false;
+	bool		deep;
 	GpJoinTable whole_stay;
 	GpJoinTable *agg_stay = NULL;
 	GpLocus	locus;
@@ -16006,26 +16105,43 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	 * input keeps stays above the join
 	 */
 	dedup_ok = gp_bcast_distinct_ok || !original->hasAggs;
-	while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
-							(original->hasWindowFuncs &&
-							 IsA(plan, WindowAgg)) ||
-							(dedup_ok &&
-							 (IsA(plan, Unique) || IsA(plan, Group) ||
-							  (IsA(plan, Agg) &&
-							   !gp_slice_plan_has_aggref(plan))))))
-	{
-		if (IsA(plan, Sort))
-			sort_above = true;
-		parent = plan;
-		plan = plan->lefttree;
-	}
-	if (plan == NULL)
-		return false;
 
-	/* Non-aggregate plans without a final Sort keep their ordering here */
-	if (original->sortClause != NIL && !sort_above && !original->hasAggs)
+	/*
+	 * A window that groups at the level of its own below the top: the
+	 * flag of the top names nothing of it, and the plan of the query
+	 * carries the subquery and its nodes above the join.  The walk of the
+	 * single segment replaces the plan of such a query whole, so the walk
+	 * of the unary nodes above the join decides nothing here: the sort
+	 * and the limit of the query stay above the slice by the machinery of
+	 * the single segment alone
+	 */
+	deep = gp_slice_single_has_windows(original) &&
+		!original->hasWindowFuncs;
+	if (deep)
+		sort_above = true;
+	else
 	{
-		return false;
+		while (plan != NULL && (IsA(plan, Sort) || IsA(plan, Limit) ||
+								(original->hasWindowFuncs &&
+								 IsA(plan, WindowAgg)) ||
+								(dedup_ok &&
+								 (IsA(plan, Unique) || IsA(plan, Group) ||
+								  (IsA(plan, Agg) &&
+								   !gp_slice_plan_has_aggref(plan))))))
+		{
+			if (IsA(plan, Sort))
+				sort_above = true;
+			parent = plan;
+			plan = plan->lefttree;
+		}
+		if (plan == NULL)
+			return false;
+
+		/* Non-aggregate plans without a final Sort keep their ordering here */
+		if (original->sortClause != NIL && !sort_above && !original->hasAggs)
+		{
+			return false;
+		}
 	}
 
 		/*
@@ -16076,7 +16192,8 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	memset(&whole_stay, 0, sizeof(whole_stay));
 	whole_stay.policy.replicated = true;
 	whole = (original->groupingSets != NIL ||
-			 (original->hasWindowFuncs && !original->hasAggs)) &&
+			 (original->hasWindowFuncs && !original->hasAggs) ||
+			 deep) &&
 		original->setOperations == NULL &&
 		!original->hasTargetSRFs &&
 		(original->sortClause == NIL || sort_above) &&
@@ -16092,6 +16209,14 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	}
 	else
 	{
+		/*
+		 * A window that groups at the level of its own rides no placement
+		 * of a join: the segments would answer the window over the rows of
+		 * their own shares, and the partitions would miss the rows of the
+		 * others
+		 */
+		if (deep)
+			return false;
 		if (!gp_slice_join_sublinks(original, &tables, &conds))
 		{
 			return false;
@@ -16422,8 +16547,10 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 			hook = top;
 			top = top->lefttree;
 		}
+		gp_slice_deep_load = deep;
 		cscan = gp_slice_make(src, original, replicated, motion,
 							  original->sortClause);
+		gp_slice_deep_load = false;
 
 		/*
 		 * The copy of the target list of the query in the scan names the
