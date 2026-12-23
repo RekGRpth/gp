@@ -1005,6 +1005,9 @@ static bool gp_slice_base_column(Plan *plan, TargetEntry *tle, Index *rti,
 								 AttrNumber *attno);
 static bool gp_slice_join_motion_affordable(Query *parse, List *tables,
 											List *conds);
+static Oid gp_partial_func(const char *name, Oid argtype);
+static void gp_partial_transtype(Aggref *aggref);
+static bool gp_slice_single_partial(Query *sub);
 static bool gp_slice_initplan_outer_vars(Node *node, void *context);
 static bool gp_slice_cte_subagg_apply(Query *original, PlannedStmt *stmt,
 						  int cteplanid, const char *ctename);
@@ -15462,7 +15465,8 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 		if (rte->rtekind == RTE_SUBQUERY)
 		{
 			if (rte->subquery == NULL ||
-				!gp_slice_single_walk(rte->subquery, stay))
+				(!gp_slice_single_partial(rte->subquery) &&
+				 !gp_slice_single_walk(rte->subquery, stay)))
 				return false;
 			continue;
 		}
@@ -15487,12 +15491,394 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 		SubLink   *sub = lfirst(lc);
 
 		if (!IsA(sub->subselect, Query) ||
-			!gp_slice_single_walk((Query *) sub->subselect, stay))
+			(!gp_slice_single_partial((Query *) sub->subselect) &&
+			 !gp_slice_single_walk((Query *) sub->subselect, stay)))
 			return false;
 	}
 	return true;
 }
 
+/*
+ * A level of the single-segment walk that groups the rows of one join and
+ * answers the aggregates of it: the whole join rides the pull as partials
+ * of the groups, and the level combines them by its own grouping, so the
+ * pull carries the partials of the groups alone, never the rows of the
+ * tables.  Every other table of the level must be whole on every segment
+ * already, and the aggregates must move through one plain column: min and
+ * max keep their own names, a sum keeps its result type, a count moves
+ * through a sum of the counts.  The grouping and the windows of the level
+ * stay above the pull unchanged.
+ */
+static bool
+gp_slice_single_partial(Query *sub)
+{
+	List	   *aggs = NIL;
+	List	   *coltypes = NIL;
+	List	   *coltypmods = NIL;
+	List	   *colnames = NIL;
+	List	   *colcolls = NIL;
+	List	   *keys = NIL;
+	List	   *combfns;
+	Query	   *remote;
+	RangeTblEntry *rte;
+	RangeTblRef *rtr;
+	GpJoinTable table;
+	bool		found = false;
+	StringInfoData sql;
+	RangeTblFunction *rtf;
+	FuncExpr   *func;
+	Const	   *arg;
+	Const	   *est;
+	Relation	rel;
+	double		rows = 0;
+	int			nkeys;
+	int			nagg = 0;
+	int			p;
+	int			k;
+	int			kp;
+	ListCell   *lc;
+	ListCell   *lg;
+
+	if (sub->commandType != CMD_SELECT ||
+		sub->cteList != NIL || sub->setOperations != NULL ||
+		sub->hasSubLinks || sub->hasRowSecurity ||
+		sub->rowMarks != NIL || sub->distinctClause != NIL ||
+		sub->sortClause != NIL || sub->limitOffset != NULL ||
+		sub->limitCount != NULL || sub->havingQual != NULL ||
+		sub->groupClause == NIL || sub->groupingSets != NIL ||
+		sub->hasTargetSRFs || sub->jointree == NULL)
+		return false;
+
+	/*
+	 * A level that reads a column of a level above its own rides no such
+	 * pull: the query of the partial would read what it cannot name
+	 */
+	if (contain_vars_of_level((Node *) sub, 1))
+		return false;
+
+	/* The jointree carries plain ranges only: a level that joins through
+	 * an outer join or a derived table keeps no such walk */
+	foreach(lc, sub->jointree->fromlist)
+	{
+		RangeTblEntry *frte;
+
+		if (!IsA(lfirst(lc), RangeTblRef))
+			return false;
+		rtr = lfirst_node(RangeTblRef, lc);
+		frte = rt_fetch(rtr->rtindex, sub->rtable);
+
+		if (frte->rtekind != RTE_RELATION)
+			return false;
+	}
+
+	/*
+	 * Exactly one table of the level moves its share: every other one must
+	 * be whole on every segment already, so the join of the partial reads
+	 * the rows whole on every segment and answers the partials of the
+	 * groups alone
+	 */
+	foreach(lc, sub->jointree->fromlist)
+	{
+		if (!IsA(lfirst(lc), RangeTblRef))
+			return false;
+		rtr = lfirst_node(RangeTblRef, lc);
+
+		memset(&table, 0, sizeof(table));
+		table.rti = rtr->rtindex;
+		table.query = sub;
+		if (!gp_slice_join_load_policies(sub, list_make1(&table)))
+			return false;
+		if (!table.policy.replicated)
+		{
+			if (found || gp_policy_has_coordinator(&table.policy))
+				return false;
+			found = true;
+			rte = rt_fetch(rtr->rtindex, sub->rtable);
+			rel = table_open(rte->relid, AccessShareLock);
+			rows = rel->rd_rel->reltuples;
+			table_close(rel, AccessShareLock);
+		}
+	}
+	if (!found)
+		return false;
+
+	nkeys = list_length(sub->groupClause);
+
+	/* The grouping columns first: the expressions of the level grouped by */
+	foreach(lg, sub->groupClause)
+	{
+		TargetEntry *gtle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
+																lg),
+													sub->targetList);
+		Node	   *expr = (Node *) gtle->expr;
+
+		if (IsA(expr, Aggref) || IsA(expr, WindowFunc) || IsA(expr, SubLink))
+			return false;
+		keys = lappend(keys, gtle);
+	}
+
+	/*
+	 * The aggregates next: one plain column each, no distinct, order or
+	 * filter, the names the combine knows.  A window function rides the
+	 * level whole, so its columns take no argument of their own
+	 */
+	foreach(lc, sub->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Node	   *expr = (Node *) tle->expr;
+		Form_pg_proc procform;
+		const char *name;
+		HeapTuple	tup;
+
+		if (IsA(expr, Aggref))
+		{
+			Aggref	   *aggref = (Aggref *) expr;
+
+			if (aggref->aggkind != AGGKIND_NORMAL || aggref->aggvariadic ||
+				aggref->aggdirectargs != NIL || aggref->aggdistinct != NIL ||
+				aggref->aggorder != NIL || aggref->aggfilter != NULL)
+				return false;
+
+			/*
+			 * The arguments of an aggregate of the parse ride as target
+			 * entries: the column the aggregate reads stands behind one
+			 */
+			if (aggref->aggstar ? aggref->args != NIL :
+				list_length(aggref->args) != 1)
+				return false;
+			if (aggref->args != NIL)
+			{
+				Node	   *aggarg = (Node *) linitial(aggref->args);
+
+				if (IsA(aggarg, TargetEntry))
+					aggarg = (Node *) ((TargetEntry *) aggarg)->expr;
+				if (!IsA(aggarg, Var))
+					return false;
+			}
+			tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(aggref->aggfnoid));
+			if (!HeapTupleIsValid(tup))
+				return false;
+			procform = (Form_pg_proc) GETSTRUCT(tup);
+			name = pstrdup(NameStr(procform->proname));
+			ReleaseSysCache(tup);
+			if (strcmp(name, "count") != 0 && strcmp(name, "sum") != 0 &&
+				strcmp(name, "min") != 0 && strcmp(name, "max") != 0)
+				return false;
+			aggs = lappend(aggs, aggref);
+			nagg++;
+			continue;
+		}
+		if (IsA(expr, WindowFunc))
+		{
+			if (((WindowFunc *) expr)->args != NIL)
+				return false;
+			continue;
+		}
+		/* The grouping column of the level: it rides the pull as a key */
+		foreach(lg, keys)
+		{
+			if (lfirst(lg) == tle)
+				break;
+		}
+		if (lg != NULL)
+			continue;
+		return false;
+	}
+
+	/*
+	 * The frame of every window rides whole: one that moves its bounds
+	 * through expressions of its own keeps no such walk.  The clauses of
+	 * the windows of the parse ride as WindowClause nodes
+	 */
+	foreach(lc, sub->windowClause)
+	{
+		WindowClause *win = lfirst_node(WindowClause, lc);
+
+		if (win->startOffset != NULL || win->endOffset != NULL)
+			return false;
+	}
+	if (nagg == 0)
+		return false;
+
+	/*
+	 * The combine of every aggregate: min and max keep their own names, a
+	 * sum keeps the type of its result, a count moves through a sum of the
+	 * counts.  Every lookup lands here, before the level changes at all
+	 */
+	combfns = NIL;
+	foreach(lc, aggs)
+	{
+		Aggref	   *aggref = lfirst(lc);
+		Form_pg_proc procform;
+		const char *name;
+		HeapTuple	tup;
+		Oid			fnoid;
+
+		tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(aggref->aggfnoid));
+		if (!HeapTupleIsValid(tup))
+			return false;
+		procform = (Form_pg_proc) GETSTRUCT(tup);
+		name = pstrdup(NameStr(procform->proname));
+		ReleaseSysCache(tup);
+		if (strcmp(name, "count") == 0)
+			name = "sum";
+		fnoid = gp_partial_func(name, aggref->aggtype);
+		if (!OidIsValid(fnoid) ||
+			get_func_rettype(fnoid) != aggref->aggtype)
+			return false;
+		combfns = lappend_oid(combfns, fnoid);
+	}
+
+	/*
+	 * The query of the partial: the keys and the aggregates of the level
+	 * alone, no window above them, the rows of its tables joined and
+	 * filtered the way the level joins and filters them.  Every segment
+	 * answers the partials of the groups of its own share, so the pull
+	 * carries the groups, never the rows
+	 */
+	remote = copyObject(sub);
+	remote->hasWindowFuncs = false;
+	remote->windowClause = NIL;
+	remote->targetList = NIL;
+	p = 1;
+	foreach(lg, sub->groupClause)
+	{
+		TargetEntry *gtle = get_sortgroupclause_tle(lfirst_node(SortGroupClause,
+																lg),
+													sub->targetList);
+		TargetEntry *tle = makeTargetEntry((Expr *) copyObject(gtle->expr), p,
+										   psprintf("gp_k%u", p), false);
+		char	   *name = psprintf("gp_k%u", p);
+
+		tle->ressortgroupref = gtle->ressortgroupref;
+		remote->targetList = lappend(remote->targetList, tle);
+		coltypes = lappend_oid(coltypes, exprType((Node *) gtle->expr));
+		coltypmods = lappend_int(coltypmods, exprTypmod((Node *) gtle->expr));
+		colnames = lappend(colnames, makeString(name));
+		colcolls = lappend_oid(colcolls, exprCollation((Node *) gtle->expr));
+		p++;
+	}
+	foreach(lc, aggs)
+	{
+		Aggref	   *aggref = lfirst(lc);
+		TargetEntry *tle = makeTargetEntry((Expr *) copyObject(aggref), p,
+										   psprintf("gp_p%u", p), false);
+
+		remote->targetList = lappend(remote->targetList, tle);
+		coltypes = lappend_oid(coltypes, aggref->aggtype);
+		coltypmods = lappend_int(coltypmods, -1);
+		colnames = lappend(colnames, makeString(psprintf("gp_p%u", p)));
+		colcolls = lappend_oid(colcolls, InvalidOid);
+		p++;
+	}
+	remote->havingQual = NULL;
+	if (remote->jointree->quals != NULL &&
+		IsA(remote->jointree->quals, List))
+		remote->jointree->quals =
+			(Node *) make_ands_explicit(castNode(List,
+												 remote->jointree->quals));
+
+	initStringInfo(&sql);
+	appendStringInfo(&sql, "SELECT * FROM (%s) AS gp_partial",
+					 pg_get_querydef(gp_slice_time_copy(remote), false));
+	arg = makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
+					PointerGetDatum(cstring_to_text(gp_fragment_plan_nosort(sql.data))),
+					false, false);
+	est = makeConst(INT4OID, -1, InvalidOid, 4,
+					Int32GetDatum(rows > 0 ? (int) ceil(rows) : 1000),
+					false, true);
+	func = makeNode(FuncExpr);
+	func->funcid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+										  CStringGetDatum("gp.peer_query(text,integer)")));
+	func->funcresulttype = RECORDOID;
+	func->funcretset = true;
+	func->funcformat = COERCE_EXPLICIT_CALL;
+	func->funccollid = InvalidOid;
+	func->inputcollid = DEFAULT_COLLATION_OID;
+	func->args = list_make2(arg, est);
+
+	rtf = makeNode(RangeTblFunction);
+	rtf->funccolcount = list_length(coltypes);
+	rtf->funccoltypes = coltypes;
+	rtf->funccoltypmods = coltypmods;
+	rtf->funccolnames = colnames;
+	rtf->funccolcollations = colcolls;
+	rtf->funcexpr = (Node *) func;
+
+	rte = makeNode(RangeTblEntry);
+	rte->rtekind = RTE_FUNCTION;
+	rte->functions = list_make1(rtf);
+	rte->eref = makeAlias("gp_partial", colnames);
+	rte->inFromCl = true;
+
+	/*
+	 * The level reads the pull alone: the rows of its tables joined and
+	 * filtered have become the partials of its groups, so the entries of
+	 * its range table gave way to the one of the pull.  Nothing fails past
+	 * this line: the pulls of the level would leak into the query of the
+	 * coordinator otherwise
+	 */
+	rtr = makeNode(RangeTblRef);
+	rtr->rtindex = 1;
+	sub->rtable = list_make1(rte);
+	sub->jointree = makeFromExpr(list_make1(rtr), NULL);
+	k = 0;
+	p = nkeys + 1;
+	foreach(lc, sub->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Node	   *expr = (Node *) tle->expr;
+
+		if (IsA(expr, Aggref))
+		{
+			Aggref	   *aggref = (Aggref *) expr;
+			Aggref	   *combine = makeNode(Aggref);
+			Var		   *var;
+
+			var = makeVar(1, (AttrNumber) p, aggref->aggtype, -1,
+						  aggref->aggcollid, 0);
+			combine->aggfnoid = list_nth_oid(combfns, k);
+			combine->aggtype = aggref->aggtype;
+			combine->aggcollid = aggref->aggcollid;
+			combine->inputcollid = aggref->inputcollid;
+			combine->aggargtypes = list_make1_oid(aggref->aggtype);
+			combine->aggstar = false;
+			combine->aggkind = AGGKIND_NORMAL;
+
+			/*
+			 * The argument of an aggregate of the parse rides a target
+			 * entry, the way the parser builds every aggregate
+			 */
+			combine->args = list_make1(makeTargetEntry((Expr *) var, 1,
+													   NULL, false));
+			combine->location = -1;
+			gp_partial_transtype(combine);
+			tle->expr = (Expr *) combine;
+			k++;
+			p++;
+			continue;
+		}
+		kp = 1;
+		foreach(lg, keys)
+		{
+			if (lfirst(lg) == tle)
+				break;
+			kp++;
+		}
+		if (lg != NULL)
+		{
+			TargetEntry *gtle = lfirst(lg);
+
+			tle->expr = (Expr *) makeVar(1,
+										 (AttrNumber) kp,
+										 exprType((Node *) gtle->expr),
+										 exprTypmod((Node *) gtle->expr),
+										 exprCollation((Node *) gtle->expr), 0);
+			continue;
+		}
+	}
+	return true;
+}
 /*
  * Replace the whole plan of a colocated join with a scan that runs it on
  * the segments, keeping the sort and the limit of the query here
