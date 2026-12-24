@@ -33,6 +33,8 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_namespace_d.h"
+#include "catalog/pg_type.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "executor/executor.h"
@@ -56,6 +58,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/tuplestore.h"
+#include "utils/syscache.h"
 #include "utils/typcache.h"
 
 #include "gp.h"
@@ -111,7 +114,8 @@ typedef struct GpGatherState
 
 static void gp_gather_append_order(StringInfoData *sql, List *sortkeys,
 								   Oid relid);
-static char *gp_gather_sql_rel(Relation rel, bool inh, bool filtered);
+static char *gp_gather_sql_rel(Relation rel, bool inh, bool filtered,
+							  Bitmapset *needed);
 static int	gp_gather_merge_heap_cmp(Datum a, Datum b, void *arg);
 
 static Node *gp_gather_create_state(CustomScan *cscan);
@@ -292,7 +296,8 @@ gp_gather_load_libpq(GpGatherState *state)
 		if (gp_policy_get(rel->rd_id, &policy) &&
 			gp_policy_has_coordinator(&policy))
 		{
-			char	   *localsql = gp_gather_sql_rel(rel, true, false);
+			char	   *localsql = gp_gather_sql_rel(rel, true, false,
+													NULL);
 
 
 			/*
@@ -670,9 +675,154 @@ gp_gather_create_state(CustomScan *cscan)
 	return (Node *) state;
 }
 
+/* The columns of one table that an expression of a plan reads */
+typedef struct GpGatherNeeded
+{
+	int			relid;			/* the range table index of the table, as a Var names it */
+	Index		depth;			/* the depth of the expression under the walk */
+	Bitmapset  *attnos;			/* the columns of the table seen so far */
+	bool		whole;			/* a whole row or a system column rides */
+} GpGatherNeeded;
+
 /*
- * Make a plan of the path: the conditions and the projection stay with the
- * node, the scan tuple is a row of the table
+ * The columns of the table an expression of the plan reads: a column counts
+ * at the depth of the table alone, never one a subselect below reads for a
+ * level above it
+ */
+static bool
+gp_gather_needed_walker(Node *node, void *context)
+{
+	GpGatherNeeded *ctx = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varno != ctx->relid || var->varlevelsup != ctx->depth)
+			return false;
+
+		/*
+		 * A whole row or a system column is no column of the answer of the
+		 * segments: the answer keeps every column of the table
+		 */
+		if (var->varattno <= 0)
+		{
+			ctx->whole = true;
+			return false;
+		}
+		ctx->attnos = bms_add_member(ctx->attnos, var->varattno);
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
+		Index		depth = ctx->depth;
+		bool		found;
+
+		ctx->depth = depth + 1;
+		found = query_tree_walker(query, gp_gather_needed_walker,
+								 ctx, 0);
+		ctx->depth = depth;
+		return found;
+	}
+	return expression_tree_walker(node, gp_gather_needed_walker,
+								  context);
+}
+
+/*
+ * The query of the segments of one path of a gather, cut to the columns the
+ * plan reads: the path knew the table alone, the plan knows the query.  A
+ * column the target list or the conditions of the node name rides by name,
+ * and every other column rides as a typed null of its type.  The answer
+ * keeps the shape of the table and loses the weight of it: the wire carries
+ * the values of the plan instead of the width of the table.  A column of
+ * the key of the distribution is a column of the table on the segment, and
+ * the ownership of the rows reads it there.  A path serves every plan the
+ * planner makes of it: the cut list is a copy
+ */
+static List *
+gp_gather_cut(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
+			  List *tlist, List *qual)
+{
+	RangeTblEntry *rte = root->simple_rte_array[rel->relid];
+	GpGatherNeeded ctx;
+	Bitmapset  *needed;
+	Relation	relation;
+	TupleDesc	tupdesc;
+	const char *suffix;
+	List	   *private;
+	int			natts = 0;
+	ListCell   *lc;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.relid = rel->relid;
+
+	/*
+	 * The planner hands no target list where it means to put a projection
+	 * of its own on the node: the projection reads columns of the target
+	 * of the path, so every column of that target rides
+	 */
+	if (tlist != NIL)
+	{
+		foreach(lc, tlist)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+			(void) gp_gather_needed_walker((Node *) tle->expr, &ctx);
+		}
+	}
+	else
+	{
+		foreach(lc, best_path->path.pathtarget->exprs)
+			(void) gp_gather_needed_walker((Node *) lfirst(lc), &ctx);
+	}
+	foreach(lc, qual)
+		(void) gp_gather_needed_walker((Node *) lfirst(lc), &ctx);
+
+	/* A plan that reads no column of the table reads none of them */
+	needed = ctx.attnos != NULL ? ctx.attnos : bms_add_member(NULL, 0);
+
+	relation = table_open(rte->relid, NoLock);
+	tupdesc = RelationGetDescr(relation);
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+		if (!att->attisdropped)
+			natts++;
+	}
+
+	/* Nothing comes off where the plan reads every column the table has */
+	if (ctx.whole || natts == bms_num_members(needed))
+	{
+		table_close(relation, NoLock);
+		bms_free(needed);
+		return best_path->custom_private;
+	}
+
+	/*
+	 * The order and the limit of the sorted gather ride after the columns
+	 * of the table
+	 */
+	suffix = list_length(best_path->custom_private) > 5 ?
+		strVal(list_nth(best_path->custom_private, 5)) : "";
+	private = list_copy(best_path->custom_private);
+	linitial(private) = makeString(psprintf("%s%s",
+											gp_gather_sql_rel(relation,
+															 rte->inh, true,
+															 needed),
+											suffix));
+	table_close(relation, NoLock);
+	bms_free(needed);
+	return private;
+}
+
+/*
+ * Make the plan of the path: the conditions and the projection stay with the
+ * node, the scan tuple is a row of the table.  The query of the segments
+ * names the columns the plan reads alone
  */
 static Plan *
 gp_gather_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
@@ -684,7 +834,8 @@ gp_gather_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	cscan->scan.plan.qual = extract_actual_clauses(clauses, false);
 	cscan->scan.scanrelid = rel->relid;
 	cscan->flags = best_path->flags;
-	cscan->custom_private = best_path->custom_private;
+	cscan->custom_private = gp_gather_cut(root, rel, best_path, tlist,
+										 cscan->scan.plan.qual);
 	cscan->methods = &gp_gather_plan_methods;
 	return &cscan->scan.plan;
 }
@@ -744,10 +895,15 @@ gp_gather_own_qual(Relation rel)
 /*
  * The query that the segments run, and their columns, as the node reads
  * them.  The share of the coordinator reads its own rows unfiltered;
- * the segments read by the ownership of the rows
+ * the segments read by the ownership of the rows.  A column of the needed
+ * set rides by name; a column outside of it rides as a typed null under
+ * its name, for the node reads the answer by the positions of the table,
+ * and the name of the type of the null names its schema where the type
+ * lives outside the catalog.  A table with every column read passes no set
  */
 static char *
-gp_gather_sql_rel(Relation rel, bool inh, bool filtered)
+gp_gather_sql_rel(Relation rel, bool inh, bool filtered,
+				  Bitmapset *needed)
 {
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	StringInfoData cols;
@@ -761,8 +917,36 @@ gp_gather_sql_rel(Relation rel, bool inh, bool filtered)
 
 		if (att->attisdropped)
 			continue;
-		appendStringInfo(&cols, "%s%s", cols.len > 0 ? ", " : "",
-						 quote_identifier(NameStr(att->attname)));
+		appendStringInfoString(&cols, cols.len > 0 ? ", " : "");
+		if (needed == NULL || bms_is_member(att->attnum, needed))
+			appendStringInfoString(&cols,
+								  quote_identifier(NameStr(att->attname)));
+		else
+		{
+			/*
+			 * The name of a type outside the catalog goes with its schema:
+			 * the segment reads the name by the path of the session of
+			 * the coordinator, and a type the path of a moment names is
+			 * not always a type the path of the next moment names
+			 */
+			int			flags = FORMAT_TYPE_ALLOW_INVALID;
+			HeapTuple	type = SearchSysCache1(TYPEOID,
+											  ObjectIdGetDatum(att->atttypid));
+
+			if (HeapTupleIsValid(type))
+			{
+				if (((Form_pg_type) GETSTRUCT(type))->typnamespace !=
+					PG_CATALOG_NAMESPACE)
+					flags |= FORMAT_TYPE_FORCE_QUALIFY;
+				ReleaseSysCache(type);
+			}
+			else
+				flags |= FORMAT_TYPE_FORCE_QUALIFY;
+			appendStringInfo(&cols, "NULL::%s AS %s",
+							format_type_extended(att->atttypid,
+												 att->atttypmod, flags),
+							quote_identifier(NameStr(att->attname)));
+		}
 	}
 	if (filtered)
 		own = gp_gather_own_qual(rel);
@@ -778,7 +962,7 @@ static char *
 gp_gather_sql(RangeTblEntry *rte)
 {
 	Relation	rel = table_open(rte->relid, NoLock);
-	char	   *sql = gp_gather_sql_rel(rel, rte->inh, true);
+	char	   *sql = gp_gather_sql_rel(rel, rte->inh, true, NULL);
 
 	table_close(rel, NoLock);
 	return sql;
@@ -1106,13 +1290,14 @@ gp_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 				spath->path.total_cost = spath->path.startup_cost +
 					spath->path.rows * factor;
 			}
-			spath->custom_private = list_make5(makeString(psprintf("%s%s",
+			spath->custom_private = lappend(list_make5(makeString(psprintf("%s%s",
 																	gp_gather_sql(rte),
 																	suffix.data)),
 											   makeBoolean(policy.replicated),
 											   makeBoolean(rte->inh),
 											   makeInteger(only),
-											   sortkeys);
+											   sortkeys),
+											   makeString(suffix.data));
 			spath->methods = &gp_gather_path_methods;
 			add_path(rel, &spath->path);
 		}
