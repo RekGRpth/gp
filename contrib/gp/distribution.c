@@ -321,118 +321,131 @@ gp_policy_load(Oid relid, GpPolicy *policy)
 	 * take a snapshot, and writes nothing.
 	 */
 	fresh = !IsInParallelMode();
-	if (fresh)
-		PushActiveSnapshot(GetLatestSnapshot());
-	if (SPI_execute_with_args(sql, 1, argtypes, args, NULL, true, 1) != SPI_OK_SELECT)
-		elog(ERROR, "could not read the distribution policy");
-
-	if (SPI_processed == 1)
+	/*
+	 * An error past this line takes the policy away, and the statement that
+	 * catches the error keeps running: the snapshot leaves the stack, the
+	 * connection of the SPI closes and the session user returns here on
+	 * every way out, or the statement ends with the snapshot of the policy
+	 * on the stack
+	 */
+	PG_TRY();
 	{
-		HeapTuple	tuple = SPI_tuptable->vals[0];
-		TupleDesc	desc = SPI_tuptable->tupdesc;
-		bool		isnull;
-		char	   *kind = TextDatumGetCString(SPI_getbinval(tuple, desc, 1, &isnull));
+		if (fresh)
+			PushActiveSnapshot(GetLatestSnapshot());
+		if (SPI_execute_with_args(sql, 1, argtypes, args, NULL, true, 1) != SPI_OK_SELECT)
+			elog(ERROR, "could not read the distribution policy");
 
-		found = true;
-		policy->replicated = strcmp(kind, "replicated") == 0;
-		policy->kind = strcmp(kind, "replicated") == 0 ? GP_POLICY_REPLICATED :
-			strcmp(kind, "range") == 0 ? GP_POLICY_RANGE :
-			strcmp(kind, "list") == 0 ? GP_POLICY_LIST : GP_POLICY_HASH;
-		policy->nkeys = 0;
-		policy->keys = NULL;
-		policy->nbuckets = 0;
-		policy->map = NULL;
-		policy->nrules = 0;
-		policy->rule_buckets = NULL;
-		policy->rule_segments = NULL;
-		policy->rule_lower = NULL;
-		policy->rule_upper = NULL;
-		policy->rule_values = NULL;
-		policy->colocation_id = DatumGetInt32(SPI_getbinval(tuple, desc, 5, &isnull));
-		if (isnull)
-			policy->colocation_id = 0;
-
-		if (!policy->replicated)
+		if (SPI_processed == 1)
 		{
-			Datum	   *elems;
-			int			n;
+			HeapTuple	tuple = SPI_tuptable->vals[0];
+			TupleDesc	desc = SPI_tuptable->tupdesc;
+			bool		isnull;
+			char	   *kind = TextDatumGetCString(SPI_getbinval(tuple, desc, 1, &isnull));
 
-			deconstruct_array_builtin(DatumGetArrayTypeP(SPI_getbinval(tuple, desc, 2, &isnull)),
-									  INT2OID, &elems, NULL, &n);
-			policy->nkeys = n;
-			policy->keys = MemoryContextAlloc(callercxt, sizeof(AttrNumber) * n);
-			for (int i = 0; i < n; i++)
-				policy->keys[i] = DatumGetInt16(elems[i]);
+			found = true;
+			policy->replicated = strcmp(kind, "replicated") == 0;
+			policy->kind = strcmp(kind, "replicated") == 0 ? GP_POLICY_REPLICATED :
+				strcmp(kind, "range") == 0 ? GP_POLICY_RANGE :
+				strcmp(kind, "list") == 0 ? GP_POLICY_LIST : GP_POLICY_HASH;
+			policy->nkeys = 0;
+			policy->keys = NULL;
+			policy->nbuckets = 0;
+			policy->map = NULL;
+			policy->nrules = 0;
+			policy->rule_buckets = NULL;
+			policy->rule_segments = NULL;
+			policy->rule_lower = NULL;
+			policy->rule_upper = NULL;
+			policy->rule_values = NULL;
+			policy->colocation_id = DatumGetInt32(SPI_getbinval(tuple, desc, 5, &isnull));
+			if (isnull)
+				policy->colocation_id = 0;
 
-			policy->nbuckets = DatumGetInt32(SPI_getbinval(tuple, desc, 3, &isnull));
-			if (!isnull)
+			if (!policy->replicated)
 			{
-				deconstruct_array_builtin(DatumGetArrayTypeP(SPI_getbinval(tuple, desc, 4, &isnull)),
-										  INT4OID, &elems, NULL, &n);
-				policy->map = MemoryContextAlloc(callercxt, sizeof(int) * n);
+				Datum	   *elems;
+				int			n;
+
+				deconstruct_array_builtin(DatumGetArrayTypeP(SPI_getbinval(tuple, desc, 2, &isnull)),
+										  INT2OID, &elems, NULL, &n);
+				policy->nkeys = n;
+				policy->keys = MemoryContextAlloc(callercxt, sizeof(AttrNumber) * n);
 				for (int i = 0; i < n; i++)
-					policy->map[i] = DatumGetInt32(elems[i]);
-			}
+					policy->keys[i] = DatumGetInt16(elems[i]);
 
-			/* The rules of a range or a list distribution; the arrays
-			 * keep NULL elements where a bound or a value is NULL */
-			/* The rules of a range or a list distribution, one query of
-			 * their own, for these tables alone */
-			if (policy->kind == GP_POLICY_RANGE ||
-				policy->kind == GP_POLICY_LIST)
-			{
-				const char *rulesql =
-					"SELECT bucket, segment, lower, upper, value "
-					"FROM gp.distribution_rules "
-					"WHERE relid OPERATOR(pg_catalog.=) $1 "
-					"ORDER BY bucket";
-				int			cnt;
-				MemoryContext oldcxt;
-
-				if (SPI_execute_with_args(rulesql, 1, argtypes, args, NULL,
-										  true, 0) != SPI_OK_SELECT)
-					elog(ERROR, "could not read the distribution rules");
-				cnt = SPI_processed;
-				if (cnt > 0)
+				policy->nbuckets = DatumGetInt32(SPI_getbinval(tuple, desc, 3, &isnull));
+				if (!isnull)
 				{
-					policy->nrules = cnt;
-					policy->rule_buckets = MemoryContextAlloc(callercxt, sizeof(int) * cnt);
-					policy->rule_segments = MemoryContextAlloc(callercxt, sizeof(int) * cnt);
-					policy->rule_lower = MemoryContextAlloc(callercxt, sizeof(char *) * cnt);
-					policy->rule_upper = MemoryContextAlloc(callercxt, sizeof(char *) * cnt);
-					policy->rule_values = MemoryContextAlloc(callercxt, sizeof(char *) * cnt);
-					/* The texts out of the SPI procedure context: it dies
-					 * with SPI_finish, and the policy outlives it */
-					oldcxt = MemoryContextSwitchTo(callercxt);
+					deconstruct_array_builtin(DatumGetArrayTypeP(SPI_getbinval(tuple, desc, 4, &isnull)),
+											  INT4OID, &elems, NULL, &n);
+					policy->map = MemoryContextAlloc(callercxt, sizeof(int) * n);
+					for (int i = 0; i < n; i++)
+						policy->map[i] = DatumGetInt32(elems[i]);
+				}
 
-					for (int k = 0; k < cnt; k++)
+				/* The rules of a range or a list distribution; the arrays
+				 * keep NULL elements where a bound or a value is NULL */
+				/* The rules of a range or a list distribution, one query of
+				 * their own, for these tables alone */
+				if (policy->kind == GP_POLICY_RANGE ||
+					policy->kind == GP_POLICY_LIST)
+				{
+					const char *rulesql =
+						"SELECT bucket, segment, lower, upper, value "
+						"FROM gp.distribution_rules "
+						"WHERE relid OPERATOR(pg_catalog.=) $1 "
+						"ORDER BY bucket";
+					int			cnt;
+					MemoryContext oldcxt;
+
+					if (SPI_execute_with_args(rulesql, 1, argtypes, args, NULL,
+											  true, 0) != SPI_OK_SELECT)
+						elog(ERROR, "could not read the distribution rules");
+					cnt = SPI_processed;
+					if (cnt > 0)
 					{
-						HeapTuple	rt = SPI_tuptable->vals[k];
-						TupleDesc	rd = SPI_tuptable->tupdesc;
-						Datum		d;
+						policy->nrules = cnt;
+						policy->rule_buckets = MemoryContextAlloc(callercxt, sizeof(int) * cnt);
+						policy->rule_segments = MemoryContextAlloc(callercxt, sizeof(int) * cnt);
+						policy->rule_lower = MemoryContextAlloc(callercxt, sizeof(char *) * cnt);
+						policy->rule_upper = MemoryContextAlloc(callercxt, sizeof(char *) * cnt);
+						policy->rule_values = MemoryContextAlloc(callercxt, sizeof(char *) * cnt);
+						/* The texts out of the SPI procedure context: it dies
+						 * with SPI_finish, and the policy outlives it */
+						oldcxt = MemoryContextSwitchTo(callercxt);
 
-						policy->rule_buckets[k] = DatumGetInt32(SPI_getbinval(rt, rd, 1, &isnull));
-						policy->rule_segments[k] = DatumGetInt32(SPI_getbinval(rt, rd, 2, &isnull));
-						d = SPI_getbinval(rt, rd, 3, &isnull);
-						policy->rule_lower[k] = isnull ?
-							NULL : TextDatumGetCString(d);
-						d = SPI_getbinval(rt, rd, 4, &isnull);
-						policy->rule_upper[k] = isnull ?
-							NULL : TextDatumGetCString(d);
-						d = SPI_getbinval(rt, rd, 5, &isnull);
-						policy->rule_values[k] = isnull ?
-							NULL : TextDatumGetCString(d);
+						for (int k = 0; k < cnt; k++)
+						{
+							HeapTuple	rt = SPI_tuptable->vals[k];
+							TupleDesc	rd = SPI_tuptable->tupdesc;
+							Datum		d;
+
+							policy->rule_buckets[k] = DatumGetInt32(SPI_getbinval(rt, rd, 1, &isnull));
+							policy->rule_segments[k] = DatumGetInt32(SPI_getbinval(rt, rd, 2, &isnull));
+							d = SPI_getbinval(rt, rd, 3, &isnull);
+							policy->rule_lower[k] = isnull ?
+								NULL : TextDatumGetCString(d);
+							d = SPI_getbinval(rt, rd, 4, &isnull);
+							policy->rule_upper[k] = isnull ?
+								NULL : TextDatumGetCString(d);
+							d = SPI_getbinval(rt, rd, 5, &isnull);
+							policy->rule_values[k] = isnull ?
+								NULL : TextDatumGetCString(d);
+						}
+						MemoryContextSwitchTo(oldcxt);
 					}
-					MemoryContextSwitchTo(oldcxt);
 				}
 			}
 		}
 	}
-
-	if (fresh)
-		PopActiveSnapshot();
-	SPI_finish();
-	SetUserIdAndSecContext(saved_userid, saved_seccontext);
+	PG_FINALLY();
+	{
+		if (fresh)
+			PopActiveSnapshot();
+		SPI_finish();
+		SetUserIdAndSecContext(saved_userid, saved_seccontext);
+	}
+	PG_END_TRY();
 	return found;
 }
 

@@ -6874,8 +6874,21 @@ gp_bcast_cte_materialize(Query *parse, CommonTableExpr *the_cte,
 	 * leaves such a query to the planner of the server
 	 */
 	{
-		bool		errored = false;
-		bool		ok = true;
+		volatile bool errored = false;
+		volatile bool ok = true;
+		MemoryContext oldcxt = CurrentMemoryContext;
+		char	   *msg = NULL;
+		char	   *detail = NULL;
+
+		/*
+		 * The phase runs in a subtransaction of its own.  An error of it
+		 * dies with the subtransaction, and the table of the replica with
+		 * it: the statement keeps the plan of the coordinator.  An error
+		 * caught bare would leave the snapshot of the failed statement on
+		 * the stack of the session, and the statement would end on the
+		 * assertion of the portal
+		 */
+		BeginInternalSubTransaction("gp broadcast");
 
 		PG_TRY();
 		{
@@ -6928,17 +6941,42 @@ gp_bcast_cte_materialize(Query *parse, CommonTableExpr *the_cte,
 		}
 		PG_CATCH();
 		{
-			MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-			ErrorData  *edata = CopyErrorData();
-			char	   *msg = pstrdup(edata->message);
+			ErrorData  *edata;
 
+			/* The words of the error live past the subtransaction */
+			MemoryContextSwitchTo(TopMemoryContext);
+			edata = CopyErrorData();
+			msg = pstrdup(edata->message);
+			if (edata->detail != NULL)
+				detail = pstrdup(edata->detail);
 			FreeErrorData(edata);
 			FlushErrorState();
-			MemoryContextSwitchTo(oldcxt);
+			RollbackAndReleaseCurrentSubTransaction();
 			errored = true;
-			pfree(msg);
 		}
 		PG_END_TRY();
+		if (!errored)
+			ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+
+		/*
+		 * The statement goes on with the plan of the coordinator, and the
+		 * session learns what turned the machinery away: the words of the
+		 * error tell whether a name was taken, a grant was missing, or a
+		 * segment was away
+		 */
+		if (errored)
+		{
+			ereport(WARNING,
+					errmsg("the CTE %s keeps the plan of the coordinator: its broadcast failed",
+						   the_cte->ctename),
+					errdetail("%s%s%s", msg,
+							  detail != NULL ? ": " : "",
+							  detail != NULL ? detail : ""));
+			pfree(msg);
+			if (detail != NULL)
+				pfree(detail);
+		}
 		if (errored || !ok)
 			goto bail;
 	}
@@ -15087,8 +15125,21 @@ gp_bcast_any_walker(Node *node, void *context)
 	 * leaves such a query to the planner of the server
 	 */
 	{
-		bool		errored = false;
-		bool		ok = true;
+		volatile bool errored = false;
+		volatile bool ok = true;
+		MemoryContext oldcxt = CurrentMemoryContext;
+		char	   *msg = NULL;
+		char	   *detail = NULL;
+
+		/*
+		 * The making of the replica runs in a subtransaction of its own.
+		 * An error of it dies with the subtransaction, and the table of
+		 * the replica with it: the subselect keeps its place in the
+		 * query.  An error caught bare would leave the snapshot of the
+		 * failed statement on the stack of the session, and the statement
+		 * would end on the assertion of the portal
+		 */
+		BeginInternalSubTransaction("gp replica");
 
 		PG_TRY();
 		{
@@ -15175,10 +15226,39 @@ gp_bcast_any_walker(Node *node, void *context)
 		}
 		PG_CATCH();
 		{
-			errored = true;
+			ErrorData  *edata;
+
+			/* The words of the error live past the subtransaction */
+			MemoryContextSwitchTo(TopMemoryContext);
+			edata = CopyErrorData();
+			msg = pstrdup(edata->message);
+			if (edata->detail != NULL)
+				detail = pstrdup(edata->detail);
+			FreeErrorData(edata);
 			FlushErrorState();
+			RollbackAndReleaseCurrentSubTransaction();
+			errored = true;
 		}
 		PG_END_TRY();
+		if (!errored)
+			ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+
+		/*
+		 * The query goes on with the subselect of the user, and the
+		 * session learns what turned the machinery away
+		 */
+		if (errored)
+		{
+			ereport(WARNING,
+					errmsg("an ANY keeps its subselect: the replica of its set failed"),
+					errdetail("%s%s%s", msg,
+							  detail != NULL ? ": " : "",
+							  detail != NULL ? detail : ""));
+			pfree(msg);
+			if (detail != NULL)
+				pfree(detail);
+		}
 		if (errored || !ok)
 		{
 			gp_bcast_distinct_ok = distinct_saved;
