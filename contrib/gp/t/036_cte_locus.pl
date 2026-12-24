@@ -293,6 +293,52 @@ foreach my $query (@queries)
 		"the same answer as on the coordinator: $query");
 }
 
+# A window that groups in a body of a CTE — a window over the aggregates
+# of a grouping — rides the fragment of the single segment: the statement
+# replays there whole, and the bodies of the CTEs it reads walk as levels
+# of their own.  A CTE that reads itself never ends the walk, and a body
+# that modifies rows is no level of a select: such a statement keeps the
+# plan of the coordinator
+my $window_body = '(SELECT t.b, r.a, sum(t.v) AS total,
+		sum(sum(t.v)) OVER (PARTITION BY t.b ORDER BY r.a) AS running
+		FROM t, r GROUP BY t.b, r.a)';
+my @window_ctes = (
+	"WITH s AS $window_body SELECT * FROM s ORDER BY b, a",
+	"WITH unused AS (SELECT b, sum(v) AS t, sum(sum(v)) OVER (PARTITION BY b) AS c FROM t GROUP BY b), s AS $window_body SELECT * FROM s ORDER BY b, a",
+	"WITH s AS $window_body SELECT s1.b, s1.a, s2.running FROM s s1 JOIN s s2 ON s1.b = s2.b AND s1.a = s2.a ORDER BY 1, 2",
+);
+foreach my $query (@window_ctes)
+{
+	like(vplan_for($query), qr/WITH \w+ AS/,
+		"the window over the grouping in a CTE body rides one fragment: $query");
+	is(run($query), run(local_query($query)),
+		"the same answer as on the coordinator: $query");
+}
+unlike(vplan_for($window_ctes[0]), qr/CTE Scan/,
+	'the window of the CTE body keeps no CteScan on the coordinator');
+like(vplan_for($window_ctes[1]), qr/WITH unused AS/,
+	'a CTE nothing reads walks with the CTEs the statement reads');
+
+# Two columns of one name in the answer — a join of two references to the
+# CTE — ride the fragment as well
+my $same_name = "WITH s AS $window_body SELECT s1.*, s2.running FROM s s1 JOIN s s2 ON s1.b = s2.b AND s1.a = s2.a ORDER BY 1, 2";
+like(vplan_for($same_name), qr/WITH s AS/,
+	'two columns of one name ride one fragment');
+is(run($same_name), run(local_query($same_name)),
+	'the same answer as on the coordinator: two columns of one name');
+
+# A recursive CTE keeps the statement on the coordinator
+my $recursive_cte = "WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM q WHERE n < 3), s AS $window_body SELECT s.*, (SELECT max(n) FROM q) AS m FROM s ORDER BY b, a";
+unlike(plan_for($recursive_cte), qr/GpSlice/,
+	'a recursive CTE keeps the statement on the coordinator');
+is(run($recursive_cte), run(local_query($recursive_cte)),
+	'the same answer as on the coordinator: the recursive CTE');
+# A body that modifies rows of a table of the coordinator keeps the
+# statement on the coordinator
+unlike($coordinator->safe_psql('postgres',
+	"CREATE TEMP TABLE td AS SELECT a, b, v FROM t; EXPLAIN (COSTS OFF) WITH d AS (DELETE FROM td RETURNING a), s AS $window_body SELECT s.*, (SELECT count(*) FROM d) AS deleted FROM s ORDER BY b, a"),
+	qr/GpSlice/, 'a body that modifies rows keeps the statement on the coordinator');
+
 $_->stop foreach (@segments, $coordinator);
 
 done_testing();

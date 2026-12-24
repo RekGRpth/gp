@@ -580,7 +580,7 @@ Aggregate|
 CTE Scan|
 CTE Scan|
 CTE Scan|
-CTE Scan||                       ''''(((((((())))))))-./::::::=>>>AAACDDDEEEEEEHHLLLNNNNNNSSTUW__________aaaaaaaaaaabcccdeeeeeeeeegggghhhhiiilllllllllmmmmmmmmnnnnnnnoooorrrrssssssssssssttttuuuuvvvvyyyyy
+Custom Scan|
 Custom Scan|item
 Custom Scan|store
 Custom Scan|store_sales
@@ -622,8 +622,7 @@ Sort|
 -- query51
 Aggregate|
 Aggregate|
-CTE Scan|
-CTE Scan|
+Custom Scan|
 Custom Scan|store_sales|   ()ILLNNOSTU__eikmssst
 Custom Scan|web_sales|   ()ILLNNOSTU__eikmsstw
 Hash Join||  ()..=________aaaaddddddeeeeeikkllmoorsssssssstttt
@@ -631,15 +630,10 @@ Hash Join||  ()..=_______aaaabddddddeeeeeikkllmosssssstttww
 Hash|
 Hash|
 Limit|
-Materialize|
-Merge Join|
 Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Seq Scan|date_dim|      ((()))<==>ADN____ddeehhmmnnooqqsstt
 Sort|
 Sort|
-Sort|
-Subquery Scan||  ()..>__aabcceeeeiillmmorstttuuuuvvwyy
-WindowAgg|
 WindowAgg|
 WindowAgg|
 -- query52
@@ -708,7 +702,7 @@ Aggregate|
 CTE Scan|
 CTE Scan|
 CTE Scan|
-CTE Scan||                       ''''(((((((())))))))-./::::::=>>>AAACDDDEEEEEEHHLLLNNNNNNSSTUW__________aaaaaaaaaaabcccdeeeeeeeeegggghhhhiiilllllllllmmmmmmmmnnnnnnnoooorrrrssssssssssssttttuuuuvvvvyyyyy
+Custom Scan|
 Custom Scan|catalog_sales
 Custom Scan|item
 Hash Join||  ()..=________aaaaaacccccccccceeeeeeegkkllllllllnnnorrrssssstttt

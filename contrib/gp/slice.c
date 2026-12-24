@@ -1012,6 +1012,8 @@ static Oid gp_partial_func(const char *name, Oid argtype);
 static void gp_partial_transtype(Aggref *aggref);
 static bool gp_slice_single_partial(Query *sub);
 static bool gp_slice_single_has_windows(Query *parse);
+static bool gp_slice_single_has_windows_ctes(Query *parse);
+static bool gp_slice_single_tables(Query *parse, List **tables);
 static bool gp_slice_initplan_outer_vars(Node *node, void *context);
 static bool gp_slice_cte_subagg_apply(Query *original, PlannedStmt *stmt,
 						  int cteplanid, const char *ctename);
@@ -1231,12 +1233,9 @@ ScanState  *ss = &state->css.ss;
 		for (int i = 0; i < natts; i++)
 		{
 			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
-			const char *name = NameStr(att->attname);
 
 			appendStringInfo(&cols, "%s%s %s", sep,
-							 name[0] != '\0' ?
-							 quote_identifier(name) :
-							 psprintf("gp_col%d", i + 1),
+							 gp_fragment_col_name(tupdesc, i),
 							 format_type_with_typemod(att->atttypid,
 													  att->atttypmod));
 			sep = ", ";
@@ -14014,6 +14013,28 @@ gp_slice_query_cte_refs(Query *parse)
 		gp_slice_cte_ref_walker(parse->jointree->quals, NULL);
 }
 
+static Query *gp_slice_join_detect(Query *parse, bool ctes);
+
+Query *
+gp_slice_join_query(Query *parse)
+{
+	return gp_slice_join_detect(parse, false);
+}
+
+/*
+ * The detection of the join for the statement itself, the one the planner
+ * hook runs: the bodies of the CTEs the statement reads belong to the
+ * walk of the single segment the way the tables of every level belong.  A
+ * body, a branch or a probe another machinery asks the detection about
+ * keeps its CTEs out of the walk: the machinery reads the answer as it
+ * stands
+ */
+Query *
+gp_slice_join_statement_query(Query *parse)
+{
+	return gp_slice_join_detect(parse, true);
+}
+
 /*
  * Whether the query is a join the segments can compute: distributed tables
  * joined so that every row of the join is on one segment — hashed tables
@@ -14022,13 +14043,15 @@ gp_slice_query_cte_refs(Query *parse)
  * grouping covers the key of a hashed table, which is checked on the plan.
  * A copy of the query is returned, or NULL when it is not such a join.
  */
-Query *
-gp_slice_join_query(Query *parse)
+static Query *
+gp_slice_join_detect(Query *parse, bool ctes)
 {
 	List	   *tables = NIL;
 	List	   *conds = NIL;
 	bool		nested = false;
 	bool		whole = false;
+	bool		windows;
+	bool		deep;
 	ListCell   *lc;
 
 	if (!IsUnderPostmaster || parse->commandType != CMD_SELECT)
@@ -14039,9 +14062,18 @@ gp_slice_join_query(Query *parse)
 	 * table of every level whole to one segment: the walk of the plan
 	 * decides, and the checks the sublinks of the probes need keep out
 	 */
+	/*
+	 * The statement alone groups the windows of the bodies of its CTEs
+	 * with the windows of the levels below the top: a body, a branch or a
+	 * probe of another machinery keeps to the levels of its own
+	 */
+	windows = gp_slice_single_has_windows(parse) ||
+		(ctes && gp_slice_query_cte_refs(parse) &&
+		 gp_slice_single_has_windows_ctes(parse));
+	deep = !parse->hasWindowFuncs && windows;
 	whole = (parse->groupingSets != NIL ||
 			 (parse->hasWindowFuncs && !parse->hasAggs) ||
-			 gp_slice_single_has_windows(parse)) &&
+			 windows) &&
 		parse->setOperations == NULL &&
 		!parse->hasTargetSRFs &&
 		!parse->hasRowSecurity &&
@@ -14057,7 +14089,14 @@ gp_slice_join_query(Query *parse)
 		(parse->distinctClause != NIL && !gp_slice_arm_distinct_ok &&
 		 !gp_bcast_distinct_ok))
 		return NULL;
-	if (parse->cteList != NIL && gp_slice_query_cte_refs(parse))
+	/*
+	 * The fragment of the whole query carries the CTEs with their bodies,
+	 * where a slice of the top level alone would name a CTE no segment
+	 * holds: a statement that groups a window in a body of a CTE reads
+	 * its CTEs freely
+	 */
+	if (parse->cteList != NIL && !(ctes && deep) &&
+		gp_slice_query_cte_refs(parse))
 		return NULL;
 	if (!IsA(parse->jointree, FromExpr) || parse->jointree->fromlist == NIL)
 		return NULL;
@@ -14070,7 +14109,18 @@ gp_slice_join_query(Query *parse)
 	 */
 	if (gp_slice_from_union_parent(parse, (Node *) parse->jointree))
 		return NULL;
-	if (!gp_slice_join_from(parse, &tables, &conds))
+	/*
+	 * A statement that groups a window in a body of a CTE reads the tables
+	 * of every level the way the walk of the single segment pulls them:
+	 * the references to the answers of the CTEs carry no tables, and the
+	 * tables of the bodies ride with the tables of the levels
+	 */
+	if (ctes && deep && gp_slice_query_cte_refs(parse))
+	{
+		if (!gp_slice_single_tables(parse, &tables))
+			return NULL;
+	}
+	else if (!gp_slice_join_from(parse, &tables, &conds))
 		return NULL;
 	if (!whole && !gp_slice_join_sublinks(parse, &tables, &conds))
 		return NULL;
@@ -15601,10 +15651,16 @@ gp_slice_single_needed(Query *parse, Index rti)
 	return ctx.attnos;
 }
 
-/* Whether a query of the tree groups and answers a window at one level */
+/*
+ * Whether a query of the tree groups and answers a window at one level.
+ * The context says whether the bodies of the CTEs are levels of their own:
+ * the walker of the query tree never descends into them
+ */
 static bool
 gp_slice_single_deep_walker(Node *node, void *context)
 {
+	bool	   *ctes = (bool *) context;
+
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
@@ -15613,6 +15669,15 @@ gp_slice_single_deep_walker(Node *node, void *context)
 
 		if (query->hasWindowFuncs && query->hasAggs)
 			return true;
+		if (ctes != NULL && *ctes)
+		{
+			foreach_node(CommonTableExpr, cte, query->cteList)
+			{
+				if (!cte->cterecursive && IsA(cte->ctequery, Query) &&
+					gp_slice_single_deep_walker(cte->ctequery, context))
+					return true;
+			}
+		}
 		return query_tree_walker(query, gp_slice_single_deep_walker,
 								 context, 0);
 	}
@@ -15636,6 +15701,74 @@ gp_slice_single_has_windows(Query *parse)
 	if (parse->hasWindowFuncs && parse->hasAggs)
 		return false;
 	return gp_slice_single_deep_walker((Node *) parse, NULL);
+}
+
+/*
+ * The same with the bodies of the CTEs of the query tree as levels of
+ * their own: a window that groups in a body of a CTE — TPC-DS q51 sums
+ * the sales of an item over its days — rides the fragment of the single
+ * segment the way a window of a subquery of the fromlist rides it.  The
+ * statement alone reads its CTEs this way: the whole of the fragment
+ * carries the CTEs with their bodies, where a slice of the top level
+ * alone would name a CTE no segment holds
+ */
+static bool
+gp_slice_single_has_windows_ctes(Query *parse)
+{
+	bool		ctes = true;
+
+	if (parse->hasWindowFuncs && parse->hasAggs)
+		return false;
+	return gp_slice_single_deep_walker((Node *) parse, &ctes);
+}
+
+/*
+ * The tables of every level of the query, the way the walk of the single
+ * segment pulls them: the levels of the fromlist and the bodies of the
+ * CTEs answer their tables here.  The entries that carry no table of their
+ * own ride no pull — the reference to the answer of a CTE, the join and
+ * the grouping step — and a level the walk keeps out keeps the collection
+ * out as well
+ */
+static bool
+gp_slice_single_tables(Query *parse, List **tables)
+{
+	ListCell   *lc;
+
+	if (parse->hasRowSecurity || parse->rowMarks != NIL)
+		return false;
+	foreach(lc, parse->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (cte->cterecursive || !IsA(cte->ctequery, Query) ||
+			((Query *) cte->ctequery)->commandType != CMD_SELECT ||
+			!gp_slice_single_tables((Query *) cte->ctequery, tables))
+			return false;
+	}
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		GpJoinTable *table;
+
+		if (rte->rtekind == RTE_SUBQUERY)
+		{
+			if (rte->subquery == NULL ||
+				!gp_slice_single_tables(rte->subquery, tables))
+				return false;
+			continue;
+		}
+		if (rte->rtekind == RTE_CTE || rte->rtekind == RTE_JOIN ||
+			rte->rtekind == RTE_GROUP || rte->rtekind == RTE_RESULT)
+			continue;
+		if (rte->rtekind != RTE_RELATION)
+			return false;
+		table = palloc0(sizeof(GpJoinTable));
+		table->rti = foreach_current_index(lc) + 1;
+		table->query = parse;
+		*tables = lappend(*tables, table);
+	}
+	return true;
 }
 
 /*
@@ -15734,18 +15867,42 @@ gp_slice_rtable_whole(Query *parse)
  * every table of every level of it must be whole on that segment: the
  * walk turns every base table of every level into a pull of its whole
  * rows from the peers, and the subselects of the sublinks walk as levels
- * of their own.  A level with a CTE, a row lock or a row security keeps
- * no such walk
+ * of their own.  A level with a row lock or a row security keeps no such
+ * walk.  A CTE keeps no such walk either, unless the statement alone
+ * groups a window in a body of a CTE: the bodies of its CTEs walk as
+ * levels of their own then, and their tables ride the pulls the way the
+ * tables of any level ride
  */
 static bool
-gp_slice_single_walk(Query *parse, GpJoinTable *stay)
+gp_slice_single_walk(Query *parse, GpJoinTable *stay, bool ctes)
 {
 	List	   *subs = NIL;
 	ListCell   *lc;
 
-	if (parse->cteList != NIL || parse->hasRowSecurity ||
+	if ((parse->cteList != NIL && !ctes) || parse->hasRowSecurity ||
 		parse->rowMarks != NIL)
 		return false;
+
+	/*
+	 * The bodies of the CTEs of the query walk as levels of their own:
+	 * the references to the answers of the CTEs carry no tables, and the
+	 * tables of a body ride the pulls of the walk of the body.  A CTE that
+	 * reads itself never ends the walk, and a body that modifies rows is
+	 * no level of a select: the fragment replays the rows it reads alone
+	 */
+	foreach(lc, parse->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+		Query	   *body;
+
+		if (cte->cterecursive || !IsA(cte->ctequery, Query))
+			return false;
+		body = (Query *) cte->ctequery;
+		if (body->commandType != CMD_SELECT ||
+			(!gp_slice_single_partial(body) &&
+			 !gp_slice_single_walk(body, stay, ctes)))
+			return false;
+	}
 
 	foreach(lc, parse->rtable)
 	{
@@ -15774,7 +15931,7 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 		{
 			if (rte->subquery == NULL ||
 				(!gp_slice_single_partial(rte->subquery) &&
-				 !gp_slice_single_walk(rte->subquery, stay)))
+				 !gp_slice_single_walk(rte->subquery, stay, ctes)))
 				return false;
 			continue;
 		}
@@ -15814,10 +15971,95 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 
 		if (!IsA(sub->subselect, Query) ||
 			(!gp_slice_single_partial((Query *) sub->subselect) &&
-			 !gp_slice_single_walk((Query *) sub->subselect, stay)))
+			 !gp_slice_single_walk((Query *) sub->subselect, stay, ctes)))
 			return false;
 	}
 	return true;
+}
+
+/* The expression behind the target entry an argument of the parse rides as */
+static Node *
+gp_slice_parse_arg(Node *arg)
+{
+	if (IsA(arg, TargetEntry))
+		arg = (Node *) ((TargetEntry *) arg)->expr;
+	return arg;
+}
+
+/*
+ * Whether an aggregate rides the pull of the partial of its level: the
+ * normal kind over one plain column, or over every row, with no distinct,
+ * order or filter, under a name the combine knows — count, sum, min or
+ * max
+ */
+static bool
+gp_slice_single_partial_agg(Aggref *aggref)
+{
+	Node	   *aggarg;
+	Form_pg_proc procform;
+	const char *name;
+	HeapTuple	tup;
+
+	if (aggref->aggkind != AGGKIND_NORMAL || aggref->aggvariadic ||
+		aggref->aggdirectargs != NIL || aggref->aggdistinct != NIL ||
+		aggref->aggorder != NIL || aggref->aggfilter != NULL)
+		return false;
+
+	/*
+	 * The arguments of an aggregate of the parse ride as target entries:
+	 * the column the aggregate reads stands behind one
+	 */
+	if (aggref->aggstar ? aggref->args != NIL :
+		list_length(aggref->args) != 1)
+		return false;
+	if (aggref->args != NIL)
+	{
+		aggarg = gp_slice_parse_arg((Node *) linitial(aggref->args));
+
+		if (!IsA(aggarg, Var))
+			return false;
+	}
+	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(aggref->aggfnoid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	procform = (Form_pg_proc) GETSTRUCT(tup);
+	name = pstrdup(NameStr(procform->proname));
+	ReleaseSysCache(tup);
+	return strcmp(name, "count") == 0 || strcmp(name, "sum") == 0 ||
+		strcmp(name, "min") == 0 || strcmp(name, "max") == 0;
+}
+
+/*
+ * The combine of an aggregate over the column of its partial: the level
+ * reads the partials of the groups from the pull and combines them by its
+ * own grouping — min and max keep their own names, a sum keeps its type,
+ * a count moves through a sum of the counts
+ */
+static Aggref *
+gp_slice_single_partial_combine(List *combfns, int k, AttrNumber pos,
+								Aggref *aggref)
+{
+	Aggref	   *combine = makeNode(Aggref);
+	Var		   *var;
+
+	var = makeVar(1, pos, aggref->aggtype, -1, aggref->aggcollid, 0);
+	combine->aggfnoid = list_nth_oid(combfns, k);
+	combine->aggtype = aggref->aggtype;
+	combine->aggcollid = aggref->aggcollid;
+	combine->inputcollid = aggref->inputcollid;
+	combine->aggargtypes = list_make1_oid(aggref->aggtype);
+	combine->aggstar = false;
+	combine->aggkind = AGGKIND_NORMAL;
+
+	/*
+	 * The argument of an aggregate of the parse rides a target entry, the
+	 * way the parser builds every aggregate
+	 */
+	combine->args = list_make1(makeTargetEntry((Expr *) var, 1,
+										   NULL, false));
+	combine->location = -1;
+	gp_partial_transtype(combine);
+	return combine;
 }
 
 /*
@@ -15829,7 +16071,9 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
  * already, and the aggregates must move through one plain column: min and
  * max keep their own names, a sum keeps its result type, a count moves
  * through a sum of the counts.  The grouping and the windows of the level
- * stay above the pull unchanged.
+ * stay above the pull: a window over the aggregates of the level — the
+ * running sum of the sums of the groups of TPC-DS q51 — reads their
+ * combines.
  */
 static bool
 gp_slice_single_partial(Query *sub)
@@ -15942,58 +16186,40 @@ gp_slice_single_partial(Query *sub)
 	/*
 	 * The aggregates next: one plain column each, no distinct, order or
 	 * filter, the names the combine knows.  A window function rides the
-	 * level whole, so its columns take no argument of their own
+	 * level whole above the grouping: a window without arguments takes no
+	 * column of its own, and a window over the aggregates of the level — a
+	 * sum of the sums of the groups — reads the combines of the aggregates
+	 * the pull carries
 	 */
 	foreach(lc, sub->targetList)
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 		Node	   *expr = (Node *) tle->expr;
-		Form_pg_proc procform;
-		const char *name;
-		HeapTuple	tup;
 
 		if (IsA(expr, Aggref))
 		{
-			Aggref	   *aggref = (Aggref *) expr;
-
-			if (aggref->aggkind != AGGKIND_NORMAL || aggref->aggvariadic ||
-				aggref->aggdirectargs != NIL || aggref->aggdistinct != NIL ||
-				aggref->aggorder != NIL || aggref->aggfilter != NULL)
+			if (!gp_slice_single_partial_agg((Aggref *) expr))
 				return false;
-
-			/*
-			 * The arguments of an aggregate of the parse ride as target
-			 * entries: the column the aggregate reads stands behind one
-			 */
-			if (aggref->aggstar ? aggref->args != NIL :
-				list_length(aggref->args) != 1)
-				return false;
-			if (aggref->args != NIL)
-			{
-				Node	   *aggarg = (Node *) linitial(aggref->args);
-
-				if (IsA(aggarg, TargetEntry))
-					aggarg = (Node *) ((TargetEntry *) aggarg)->expr;
-				if (!IsA(aggarg, Var))
-					return false;
-			}
-			tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(aggref->aggfnoid));
-			if (!HeapTupleIsValid(tup))
-				return false;
-			procform = (Form_pg_proc) GETSTRUCT(tup);
-			name = pstrdup(NameStr(procform->proname));
-			ReleaseSysCache(tup);
-			if (strcmp(name, "count") != 0 && strcmp(name, "sum") != 0 &&
-				strcmp(name, "min") != 0 && strcmp(name, "max") != 0)
-				return false;
-			aggs = lappend(aggs, aggref);
+			aggs = lappend(aggs, expr);
 			nagg++;
 			continue;
 		}
 		if (IsA(expr, WindowFunc))
 		{
-			if (((WindowFunc *) expr)->args != NIL)
+			ListCell   *la;
+
+			if (((WindowFunc *) expr)->aggfilter != NULL)
 				return false;
+			foreach(la, ((WindowFunc *) expr)->args)
+			{
+				Node	   *warg = gp_slice_parse_arg((Node *) lfirst(la));
+
+				if (!IsA(warg, Aggref) ||
+					!gp_slice_single_partial_agg((Aggref *) warg))
+					return false;
+				aggs = lappend(aggs, warg);
+				nagg++;
+			}
 			continue;
 		}
 		/* The grouping column of the level: it rides the pull as a key */
@@ -16153,31 +16379,37 @@ gp_slice_single_partial(Query *sub)
 
 		if (IsA(expr, Aggref))
 		{
-			Aggref	   *aggref = (Aggref *) expr;
-			Aggref	   *combine = makeNode(Aggref);
-			Var		   *var;
-
-			var = makeVar(1, (AttrNumber) p, aggref->aggtype, -1,
-						  aggref->aggcollid, 0);
-			combine->aggfnoid = list_nth_oid(combfns, k);
-			combine->aggtype = aggref->aggtype;
-			combine->aggcollid = aggref->aggcollid;
-			combine->inputcollid = aggref->inputcollid;
-			combine->aggargtypes = list_make1_oid(aggref->aggtype);
-			combine->aggstar = false;
-			combine->aggkind = AGGKIND_NORMAL;
-
-			/*
-			 * The argument of an aggregate of the parse rides a target
-			 * entry, the way the parser builds every aggregate
-			 */
-			combine->args = list_make1(makeTargetEntry((Expr *) var, 1,
-													   NULL, false));
-			combine->location = -1;
-			gp_partial_transtype(combine);
-			tle->expr = (Expr *) combine;
+			tle->expr = (Expr *)
+				gp_slice_single_partial_combine(combfns, k, (AttrNumber) p,
+													(Aggref *) expr);
 			k++;
 			p++;
+			continue;
+		}
+		if (IsA(expr, WindowFunc))
+		{
+			ListCell   *la;
+			List	   *args = NIL;
+
+			/*
+			 * The window of the level stays where it is: every aggregate it
+			 * reads becomes the combine of the partial of that aggregate.  The
+			 * arguments of a window function ride as plain expressions, where
+			 * the arguments of an aggregate ride as target entries
+			 */
+			foreach(la, ((WindowFunc *) expr)->args)
+			{
+				Aggref	   *combine;
+				Node	   *warg = gp_slice_parse_arg((Node *) lfirst(la));
+
+				combine = gp_slice_single_partial_combine(combfns, k,
+				                                              (AttrNumber) p,
+				                                              (Aggref *) warg);
+				args = lappend(args, combine);
+				k++;
+				p++;
+			}
+			((WindowFunc *) expr)->args = args;
 			continue;
 		}
 		kp = 1;
@@ -16240,6 +16472,7 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	bool		colocated;
 	bool		whole = false;
 	bool		deep;
+	bool		ctes;
 	GpJoinTable whole_stay;
 	GpJoinTable *agg_stay = NULL;
 	GpLocus	locus;
@@ -16270,8 +16503,17 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	 * and the limit of the query stay above the slice by the machinery of
 	 * the single segment alone
 	 */
-	deep = gp_slice_single_has_windows(original) &&
-		!original->hasWindowFuncs;
+	/*
+	 * A window that groups in a body of a CTE is a window of a level below
+	 * the top as well.  The statement alone reads the bodies of its CTEs:
+	 * a branch or a body another machinery asks the plan about keeps to
+	 * the levels of its own, the way its detection answered it
+	 */
+	ctes = !gp_slice_machinery_rides && !original->hasWindowFuncs &&
+		gp_slice_single_has_windows_ctes(original) &&
+		gp_slice_query_cte_refs(original);
+	deep = (gp_slice_single_has_windows(original) &&
+			!original->hasWindowFuncs) || ctes;
 	if (deep)
 		sort_above = true;
 	else
@@ -16327,7 +16569,17 @@ gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 	}
 
 locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
-	if (!gp_slice_join_from(original, &tables, &conds))
+	if (ctes)
+	{
+		/*
+		 * The tables of every level of the statement ride the pulls of the
+		 * walk of the single segment: the tables of the bodies of the CTEs
+		 * ride with them, and the references to the answers carry none
+		 */
+		if (!gp_slice_single_tables(original, &tables))
+			return false;
+	}
+	else if (!gp_slice_join_from(original, &tables, &conds))
 	{
 		return false;
 	}
@@ -16381,7 +16633,7 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 		 */
 		Query	   *wcopy = copyObject(original);
 
-		if (gp_slice_single_walk(wcopy, &whole_stay))
+		if (gp_slice_single_walk(wcopy, &whole_stay, ctes))
 			original = wcopy;
 		else
 			whole = false;

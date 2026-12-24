@@ -1043,7 +1043,7 @@ gp_planner(Query *parse, const char *query_string, int cursorOptions,
 	{
 		agg_original = gp_slice_agg_query(parse);
 		if (agg_original == NULL)
-			join_original = gp_slice_join_query(parse);
+			join_original = gp_slice_join_statement_query(parse);
 		if (agg_original == NULL && join_original == NULL)
 			union_original = gp_slice_union_query(parse);
 		if (union_original == NULL)

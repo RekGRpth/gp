@@ -19,6 +19,7 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/xact.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
@@ -250,6 +251,31 @@ gp_fragment_plan_nosort(const char *sql)
 	}
 	PG_END_TRY();
 	return nodeToString(stmt);
+}
+
+/*
+ * The name of a column of the answer of a fragment in the list of the
+ * columns of the function that returns record: the name of the attribute,
+ * its position where the attribute has no name, and its position again
+ * where an earlier column carries the same name — the list names every
+ * column once, and a join of two references to one CTE answers two
+ * columns of one name
+ */
+const char *
+gp_fragment_col_name(TupleDesc tupdesc, int col)
+{
+	Form_pg_attribute att = TupleDescAttr(tupdesc, col);
+	const char *name = NameStr(att->attname);
+
+	if (name[0] == '\0')
+		return psprintf("gp_col%d", col + 1);
+	for (int i = 0; i < col; i++)
+	{
+		if (strncmp(NameStr(TupleDescAttr(tupdesc, i)->attname), name,
+					NAMEDATALEN) == 0)
+			return psprintf("gp_col%d", col + 1);
+	}
+	return quote_identifier(name);
 }
 
 /*
