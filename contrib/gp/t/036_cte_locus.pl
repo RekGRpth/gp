@@ -27,6 +27,7 @@ sub local_query
 	$query =~ s/\br\b/lr/g;
 	$query =~ s/\bu\b/lu/g;
 	$query =~ s/\bw\b/lw/g;
+	$query =~ s/\bp\b/lp/g;
 	return $query;
 }
 
@@ -318,6 +319,35 @@ unlike(vplan_for($window_ctes[0]), qr/CTE Scan/,
 	'the window of the CTE body keeps no CteScan on the coordinator');
 like(vplan_for($window_ctes[1]), qr/WITH unused AS/,
 	'a CTE nothing reads walks with the CTEs the statement reads');
+like(vplan_for($window_ctes[0]), qr/gp_partial/,
+	'the aggregates under the window of a CTE body ride the pull as partials');
+
+# Two tables that sit by the hash of one key and join by it keep the
+# partial of their level: every row of their join sits on one segment.  A
+# join by expressions of the keys spreads the pairs over the segments, and
+# the pull carries the rows of the tables then
+run('CREATE TABLE p (a int, m int)');
+run("SELECT gp.distribute('p', ARRAY['a'])");
+run('INSERT INTO p VALUES (1, 10), (2, 20)');
+run('CREATE TABLE lp AS SELECT * FROM p');
+my $key_join = 'WITH s AS (SELECT t.b, r.a, sum(t.v) AS total,
+		sum(sum(t.v)) OVER (PARTITION BY t.b ORDER BY r.a) AS running
+		FROM t, p, r WHERE t.a = p.a GROUP BY t.b, r.a)
+	SELECT * FROM s ORDER BY b, a';
+like(vplan_for($key_join), qr/gp_partial/,
+	'two tables that join by their key ride the pull as partials');
+is(run($key_join), run(local_query($key_join)),
+	'the same answer as on the coordinator: the join by the key');
+my $other_join = 'WITH s AS (SELECT t.b, r.a, sum(t.v) AS total,
+		sum(sum(t.v)) OVER (PARTITION BY t.b ORDER BY r.a) AS running
+		FROM t, p, r WHERE t.a + 0 = p.a + 1 GROUP BY t.b, r.a)
+	SELECT * FROM s ORDER BY b, a';
+unlike(vplan_for($other_join), qr/gp_partial/,
+	'a join by expressions of the keys keeps the pull of the rows');
+like(vplan_for($other_join), qr/WITH s AS/,
+	'a join by expressions of the keys rides one fragment all the same');
+is(run($other_join), run(local_query($other_join)),
+	'the same answer as on the coordinator: the join by expressions');
 
 # Two columns of one name in the answer — a join of two references to the
 # CTE — ride the fragment as well
