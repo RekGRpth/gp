@@ -98,6 +98,8 @@ typedef struct GpSliceState
 static Node *gp_slice_create_state(CustomScan *cscan);
 static bool gp_slice_join_tree_refs(Node *node, Index rti);
 
+static bool gp_slice_machinery_rides = false;
+
 static const CustomScanMethods gp_slice_plan_methods = {
 	.CustomName = "GpSlice",
 	.CreateCustomScanState = gp_slice_create_state,
@@ -2092,8 +2094,13 @@ gp_slice_cte_agg_apply(Query *original, PlannedStmt *stmt, int cteplanid)
 		 */
 		if (replanned)
 			sub.rtable = original->rtable;
+		gp_slice_machinery_rides = true;
 		if (!gp_slice_join_plan(original, &sub, 0, 0))
+		{
+			gp_slice_machinery_rides = false;
 			return false;
+		}
+		gp_slice_machinery_rides = false;
 		if (sorted)
 			sub.planTree = (Plan *) make_sort_from_sortclauses(original->groupClause,
 															   sub.planTree);
@@ -4333,7 +4340,11 @@ gp_slice_union_branches_apply(List *branches, PlannedStmt *stmt,
 			{
 				cand = gp_slice_join_query(branch->raw);
 				if (cand != NULL)
+				{
+					gp_slice_machinery_rides = true;
 					done = gp_slice_join_plan(cand, &sub, 0, 0);
+					gp_slice_machinery_rides = false;
+				}
 			}
 			gp_slice_cteprobe_rides = false;
 			if (done && defs != NULL)
@@ -4468,7 +4479,11 @@ gp_slice_setop_branch_apply(Query *raw, PlannedStmt *stmt, Plan **slot,
 		cand = gp_slice_join_query(raw);
 		gp_slice_arm_distinct_ok = false;
 		if (cand != NULL)
+		{
+			gp_slice_machinery_rides = true;
 			done = gp_slice_join_plan(cand, &sub, 0, 0);
+			gp_slice_machinery_rides = false;
+		}
 	}
 	if (!done && raw->hasSubLinks && gp_slice_having_sublinks_only(raw))
 	{
@@ -4950,7 +4965,9 @@ gp_slice_union_arms_plan(Query *parse, List *rtis, PlannedStmt *stmt)
 			continue;
 		memcpy(&sub, stmt, sizeof(PlannedStmt));
 		sub.planTree = *slot;
+		gp_slice_machinery_rides = true;
 		done = gp_slice_join_plan(cand, &sub, 0, 0);
+		gp_slice_machinery_rides = false;
 		if (done)
 		{
 			gp_slice_arm_slice_rename(sub.planTree, rti, stmt);
@@ -7679,6 +7696,9 @@ gp_limit_value(const Node *node, bool *ok)
  * no distinct of its own
  */
 static bool gp_slice_motion_marked(Node *node, Index rti);
+static bool gp_slice_has_distinct_aggs(Query *parse);
+static bool gp_slice_has_exists_sublink(Query *parse);
+static bool gp_slice_rtable_whole(Query *parse);
 static bool gp_partial_splittable(Aggref *aggref);
 
 static char *
@@ -12461,6 +12481,9 @@ gp_slice_join_tree_refs(Node *node, Index rti)
 	if (IsA(node, JoinExpr))
 		return gp_slice_join_tree_refs(((JoinExpr *) node)->larg, rti) ||
 			gp_slice_join_tree_refs(((JoinExpr *) node)->rarg, rti);
+	if (IsA(node, SetOperationStmt))
+		return gp_slice_join_tree_refs(((SetOperationStmt *) node)->larg, rti) ||
+			gp_slice_join_tree_refs(((SetOperationStmt *) node)->rarg, rti);
 	return false;
 }
 
@@ -14112,7 +14135,12 @@ gp_slice_join_query(Query *parse)
 		if (list_length(tables) > 2 &&
 			!bc && !rd && !bl &&
 			(!nested ||
-			 !gp_slice_join_probe_motion(parse, tables, conds, true)))
+			 !gp_slice_join_probe_motion(parse, tables, conds, true)) &&
+			!(parse->hasAggs &&
+			  !parse->hasWindowFuncs &&
+			  !parse->distinctClause &&
+			  parse->cteList == NIL &&
+			  !gp_slice_has_distinct_aggs(parse)))
 			return NULL;
 	}
 
@@ -15611,6 +15639,97 @@ gp_slice_single_has_windows(Query *parse)
 }
 
 /*
+ * Whether an aggregate of the query carries a DISTINCT of its own.  A
+ * DISTINCT aggregate over the whole of a join answers on the segment, but
+ * the whole of a join costs the move of every table to one server, and the
+ * partial machinery answers the DISTINCT aggregates of its own shares: the
+ * whole keeps out where a partial reads the distinct rows the cheaper way
+ */
+static bool
+gp_slice_has_distinct_aggs_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Aggref) && ((Aggref *) node)->aggdistinct != NIL)
+		return true;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node,
+								 gp_slice_has_distinct_aggs_walker,
+								 context, 0);
+	return expression_tree_walker(node, gp_slice_has_distinct_aggs_walker,
+								  context);
+}
+
+static bool
+gp_slice_has_distinct_aggs(Query *parse)
+{
+	return gp_slice_has_distinct_aggs_walker((Node *) parse, NULL);
+}
+
+/*
+ * Whether the query carries a sublink that answers existence or a set
+ * comparison — an EXISTS, a NOT EXISTS or an ALL/ANY of a set.  The whole
+ * of such a query replans the sublinks on the segment by the estimates of
+ * the default, and the plans of the coordinated forms run the orders of
+ * magnitudes past the plan of the coordinator: the whole keeps out, and
+ * the scalar sublinks the machinery of the unnest builds itself keep
+ * their place
+ */
+static bool
+gp_slice_has_exists_sublink_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+		return ((SubLink *) node)->subLinkType == EXISTS_SUBLINK ||
+			((SubLink *) node)->subLinkType == ALL_SUBLINK ||
+			((SubLink *) node)->subLinkType == MULTIEXPR_SUBLINK;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node,
+								 gp_slice_has_exists_sublink_walker,
+								 context, 0);
+	return expression_tree_walker(node, gp_slice_has_exists_sublink_walker,
+								  context);
+}
+
+static bool
+gp_slice_has_exists_sublink(Query *parse)
+{
+	return gp_slice_has_exists_sublink_walker((Node *) parse, NULL);
+}
+
+/*
+ * Whether the range table of the level holds the tables the whole moves
+ * and reads alone.  A level of a derived table, a union or a CTE answers
+ * by the machinery that built it: the whole of such a level answers one
+ * arm alone, and the machinery above expects the plan of the arm rooted
+ * in its own aggregate — the whole keeps out, and the machinery that
+ * placed the level answers it.  The transient entry of the grouping and
+ * the unnest subquery the machinery of the scalar sublinks builds itself
+ * ride no move of a foreign table and deparse with the query they belong
+ * to: the whole of such a level keeps its place
+ */
+static bool
+gp_slice_rtable_whole(Query *parse)
+{
+	ListCell   *lc;
+
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION || rte->rtekind == RTE_GROUP)
+			continue;
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			rte->eref != NULL && rte->eref->aliasname != NULL &&
+			strcmp(rte->eref->aliasname, "gp_unnest") == 0)
+			continue;
+		return false;
+	}
+	return true;
+}
+
+/*
  * The single-segment slice replays the whole query on one segment, and
  * every table of every level of it must be whole on that segment: the
  * walk turns every base table of every level into a pull of its whole
@@ -15634,6 +15753,23 @@ gp_slice_single_walk(Query *parse, GpJoinTable *stay)
 		GpJoinTable move;
 		Bitmapset  *needed;
 
+		/*
+		 * A synthetic level of the machinery of the CTEs and the unions
+		 * carries the entries of the whole statement in its range table:
+		 * the tables and the subqueries of the sibling arms ride dead —
+		 * the jointree of the level reads its own entries alone, and a
+		 * move of a dead entry would ride a marker of a table the deparse
+		 * of the fragment never prints.  A level of a set operation keeps
+		 * no fromlist: its arms name the entries they read, and the tree
+		 * of the set operation reads for the jointree there.  The walk
+		 * reads the entries the level references alone
+		 */
+		if (!gp_slice_join_tree_refs((Node *) (parse->jointree != NULL &&
+											   parse->jointree->fromlist != NIL ?
+											   (void *) parse->jointree :
+											   (void *) parse->setOperations),
+									 foreach_current_index(lc) + 1))
+			continue;
 		if (rte->rtekind == RTE_SUBQUERY)
 		{
 			if (rte->subquery == NULL ||
@@ -16208,18 +16344,48 @@ locus = gp_locus_plan(plan, stmt->rtable, stmt->subplans);
 	 * failed slice after the rewrite would leak its pulls into the plan of
 	 * the coordinator
 	 */
+	/*
+	 * The colocation of the tables of the join decides the whole of a plain
+	 * aggregate: the partial machinery answers the colocated ones, and the
+	 * whole costs the move of every table to one server, so only the shape
+	 * nothing smarter answers takes it.  The join of the sublinks reads its
+	 * own colocation below, where the tables of the probes ride in
+	 */
+	colocated = gp_slice_join_colocated(original, tables, conds);
 	memset(&whole_stay, 0, sizeof(whole_stay));
 	whole_stay.policy.replicated = true;
 	whole = (original->groupingSets != NIL ||
 			 (original->hasWindowFuncs && !original->hasAggs) ||
-			 deep) &&
+			 deep ||
+			 (original->hasAggs &&
+			  !original->hasWindowFuncs &&
+			  !colocated &&
+			  !gp_slice_has_distinct_aggs(original) &&
+			  !gp_slice_has_exists_sublink(original) &&
+			  !gp_slice_machinery_rides &&
+			  gp_slice_rtable_whole(original))) &&
 		original->setOperations == NULL &&
 		!original->hasTargetSRFs &&
 		(original->sortClause == NIL || sort_above) &&
 		gp_slice_join_load_policies(original, tables) &&
 		gp_slice_join_motion_affordable(original, tables, conds) &&
-		!gp_slice_union_rides_distributed(original, tables) &&
-		gp_slice_single_walk(original, &whole_stay);
+		!gp_slice_union_rides_distributed(original, tables);
+	if (whole)
+	{
+		/*
+		 * The walk rewrites the copy it reads: a table the move answers
+		 * becomes the pull of its rows, and a failed walk leaves the pull
+		 * of its own progress behind.  The walk reads a copy of its own:
+		 * a failed walk discards the copy, and the query the path below
+		 * answers with a motion reads the clean one
+		 */
+		Query	   *wcopy = copyObject(original);
+
+		if (gp_slice_single_walk(wcopy, &whole_stay))
+			original = wcopy;
+		else
+			whole = false;
+	}
 	if (whole)
 	{
 		motion = true;
@@ -22456,8 +22622,10 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 				cand = gp_slice_join_query(branch->raw);
 				if (cand != NULL)
 				{
+					gp_slice_machinery_rides = true;
 					done = gp_slice_join_plan(cand, &sub, keep_rti,
 								 keep_attno);
+					gp_slice_machinery_rides = false;
 
 					/*
 					 * The machinery of the join writes the marks of the
@@ -22528,8 +22696,10 @@ gp_slice_cte_selfjoin_plan(Query *original, PlannedStmt *stmt)
 			cand = gp_slice_join_query(branch->raw);
 			if (cand != NULL)
 			{
+				gp_slice_machinery_rides = true;
 				done = gp_slice_join_plan(cand, &sub, keep_rti,
 							 keep_attno);
+				gp_slice_machinery_rides = false;
 
 				/*
 				 * The machinery of the join writes the marks of the motions
@@ -23405,10 +23575,21 @@ gp_slice_ctemulti_plan(Query *original, PlannedStmt *stmt)
 			{
 				return false;
 			}
+
+			/*
+			 * The whole of the arm answers the arm alone, and the join of
+			 * the answers above reads the plan of every arm rooted in its
+			 * own aggregate: the machinery of the join answers the arm the
+			 * way the join machinery answers joins, and the whole of the
+			 * arm keeps out while the pair machinery reads the arms
+			 */
+			gp_slice_machinery_rides = true;
 			if (!gp_slice_join_plan(cand, &sub, 0, 0))
 			{
+				gp_slice_machinery_rides = false;
 				return false;
 			}
+			gp_slice_machinery_rides = false;
 
 			/*
 			 * The machinery of the join writes the marks of the motions

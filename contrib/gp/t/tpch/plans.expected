@@ -7,7 +7,6 @@ Custom Scan|
 Limit|
 Sort|
 -- q03
-Aggregate|
 Custom Scan|
 Limit|
 Sort|
@@ -16,7 +15,6 @@ Aggregate|
 Custom Scan|
 Sort|
 -- q05
-Aggregate|
 Custom Scan|
 Sort|
 -- q06
@@ -35,13 +33,11 @@ Aggregate|
 Custom Scan|
 Sort|
 -- q10
-Aggregate|
 Custom Scan|
 Limit|
 Sort|
 -- q11
 Aggregate|
-Aggregate||     ((((((()))))))*.::>IP___aaaccceeiiillllmmmnnnoopppppqrrsssssstttuuuuvxyy
 Custom Scan|
 Custom Scan|partsupp
 Custom Scan|supplier
@@ -63,7 +59,6 @@ Hash Join||  ()..=__ccccdeeeekkmooorrrsssstttuuuyy
 Hash|
 Sort|
 -- q14
-Aggregate|
 Custom Scan|
 -- q15
 Aggregate|
@@ -83,7 +78,6 @@ Nested Loop||  ()..=__aeeeikklpppppppppprrsssssstuuuuyy
 Sort|
 Sort|
 -- q17
-Aggregate|
 Custom Scan|
 -- q18
 Aggregate|
@@ -91,7 +85,6 @@ Custom Scan|
 Limit|
 Sort|
 -- q19
-Aggregate|
 Custom Scan|
 -- q20
 Custom Scan|

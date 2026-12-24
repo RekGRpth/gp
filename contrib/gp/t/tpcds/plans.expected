@@ -203,7 +203,6 @@ Sort|
 Sort|
 WindowAgg|
 -- query13
-Aggregate|
 Custom Scan|
 -- query14
 Aggregate|
@@ -276,7 +275,6 @@ Custom Scan|
 Limit|
 Sort|
 -- query19
-Aggregate|
 Custom Scan|
 Limit|
 Sort|
@@ -603,7 +601,6 @@ Sort|
 WindowAgg|
 WindowAgg|
 -- query48
-Aggregate|
 Custom Scan|
 -- query49
 Append|
@@ -1291,7 +1288,6 @@ Seq Scan|web_site|  ''()::=__aaabbcceehimmnnoppprrwy
 Sort|
 Sort|
 -- query96
-Aggregate|
 Custom Scan|
 Limit|
 Sort|
