@@ -221,7 +221,32 @@ run('CREATE VIEW v AS SELECT a FROM d2 WHERE a < 50');
 is(run('SELECT count(*) FROM v'), 16, 'a view of a distributed table');
 my $plan = run(q{EXPLAIN (VERBOSE, COSTS off) SELECT a FROM d2 WHERE a < 50});
 like($plan, qr/Custom Scan \(GpGather\) on public\.d2/, 'the plan has the node of the cluster');
-like($plan, qr/Remote SQL: SELECT a, e FROM ONLY public\.d2/, 'and shows what the segments run');
+like($plan, qr/Remote SQL: SELECT a, NULL::text AS e FROM ONLY public\.d2/,
+	'and names every column the plan does not read as a typed null');
+
+# The query of the segments names the columns the plan reads by name: the
+# rest of the table rides as typed nulls under the names of the columns, and
+# the node still answers a row of the shape of the table
+my $cut = 'SELECT a, b, NULL::timestamp with time zone AS ts, NULL::integer AS k FROM ONLY public\.d';
+like(run(q{EXPLAIN (VERBOSE, COSTS off) SELECT b, a FROM d}), qr/Remote SQL: $cut/,
+	'the columns of the table keep their places');
+like(run(q{EXPLAIN (VERBOSE, COSTS off) SELECT a FROM d WHERE k > 2}),
+	qr/Remote SQL: SELECT a, NULL::text AS b, NULL::timestamp with time zone AS ts, k FROM ONLY public\.d/,
+	'a column of a condition rides by name');
+like(run(q{EXPLAIN (VERBOSE, COSTS off) SELECT a::text, k + 1 FROM d}),
+	qr/Remote SQL: SELECT a, NULL::text AS b, NULL::timestamp with time zone AS ts, k FROM ONLY public\.d/,
+	'a projection on the node reads the columns of it');
+same_result('SELECT a::text || b, k * 2 FROM d WHERE a % 7 = 3 AND a < 1000 ORDER BY 1',
+	'a projection and a condition over the cut columns');
+like(run(q{EXPLAIN (VERBOSE, COSTS off) SELECT d FROM d ORDER BY ts LIMIT 1}),
+	qr/Remote SQL: SELECT a, b, ts, k FROM ONLY public\.d[^\n]*ORDER BY ts ASC NULLS LAST LIMIT 1/,
+	'a whole row keeps every column');
+like(run(q{EXPLAIN (VERBOSE, COSTS off) SELECT a FROM d ORDER BY ts LIMIT 3}),
+	qr/Remote SQL: SELECT a, NULL::text AS b, ts, NULL::integer AS k FROM ONLY public\.d WHERE gp\.row_owned\(\d+, ARRAY\[[\d,]+\], a\) ORDER BY ts ASC NULLS LAST LIMIT 3/,
+	'the sorted gather cuts the columns and keeps the order and the limit');
+is(run(q{SELECT a FROM d ORDER BY ts LIMIT 3 OFFSET 4}),
+	run(q{SELECT a FROM r ORDER BY ts LIMIT 3 OFFSET 4}),
+	'the sorted and cut gather answers the same');
 unlike(run('EXPLAIN (COSTS off) SELECT a FROM loc'), qr/GpGather/, 'a local table has the usual plan');
 
 # A partitioned table
