@@ -153,6 +153,7 @@ extern Query *gp_slice_agg_query(Query *parse);
 extern bool gp_slice_agg_plan(Query *original, Query *parse,
 				PlannedStmt *stmt);
 extern Query *gp_slice_join_query(Query *parse);
+extern Query *gp_slice_join_statement_query(Query *parse);
 extern bool gp_slice_join_plan(Query *original, PlannedStmt *stmt,
 							   Index keep_rti, AttrNumber keep_attno);
 extern void gp_slice_subquery_plans(Query *parse, PlannedStmt *stmt);
@@ -220,6 +221,11 @@ extern bool gp_is_motion(Plan *plan);
 extern char *gp_fragment_plan(const char *sql);
 extern char *gp_fragment_plan_nosort(const char *sql);
 extern GpSnapshots *gp_fragment_snapshots(void);
+
+/* The name of a column of the answer in the list of the columns of the
+ * function that returns record: a name that repeats names itself by the
+ * position of its column */
+extern const char *gp_fragment_col_name(TupleDesc tupdesc, int col);
 
 /* recovery.c */
 extern void gp_recovery_init(void);
