@@ -16067,13 +16067,14 @@ gp_slice_single_partial_combine(List *combfns, int k, AttrNumber pos,
  * answers the aggregates of it: the whole join rides the pull as partials
  * of the groups, and the level combines them by its own grouping, so the
  * pull carries the partials of the groups alone, never the rows of the
- * tables.  Every other table of the level must be whole on every segment
- * already, and the aggregates must move through one plain column: min and
- * max keep their own names, a sum keeps its result type, a count moves
- * through a sum of the counts.  The grouping and the windows of the level
- * stay above the pull: a window over the aggregates of the level — the
- * running sum of the sums of the groups of TPC-DS q51 — reads their
- * combines.
+ * tables.  Every table of the level is whole on every segment already, or
+ * it sits by the hash of its key in one colocation group, and the join
+ * pairs the hashed tables by their whole keys.  The aggregates must move
+ * through one plain column: min and max keep their own names, a sum keeps
+ * its result type, a count moves through a sum of the counts.  The
+ * grouping and the windows of the level stay above the pull: a window over
+ * the aggregates of the level — the running sum of the sums of the groups
+ * of TPC-DS q51 — reads their combines.
  */
 static bool
 gp_slice_single_partial(Query *sub)
@@ -16088,8 +16089,8 @@ gp_slice_single_partial(Query *sub)
 	Query	   *remote;
 	RangeTblEntry *rte;
 	RangeTblRef *rtr;
-	GpJoinTable table;
-	bool		found = false;
+	List	   *tables = NIL;
+	List	   *conds = NIL;
 	StringInfoData sql;
 	RangeTblFunction *rtf;
 	FuncExpr   *func;
@@ -16102,6 +16103,7 @@ gp_slice_single_partial(Query *sub)
 	int			p;
 	int			k;
 	int			kp;
+	int			nhashed = 0;
 	ListCell   *lc;
 	ListCell   *lg;
 
@@ -16138,34 +16140,43 @@ gp_slice_single_partial(Query *sub)
 	}
 
 	/*
-	 * Exactly one table of the level moves its share: every other one must
-	 * be whole on every segment already, so the join of the partial reads
-	 * the rows whole on every segment and answers the partials of the
-	 * groups alone
+	 * Every table of the level that is not whole on every segment already
+	 * sits by the hash of its key, and the hashed tables join by their whole
+	 * keys: one colocation group, where every row of the join lives on one
+	 * segment.  The partials of the groups of a share are the partials of
+	 * whole groups then, and the level combines them.  A table with a share
+	 * on the coordinator keeps out
 	 */
-	foreach(lc, sub->jointree->fromlist)
+	if (!gp_slice_join_from(sub, &tables, &conds))
+		return false;
+	if (!gp_slice_join_load_policies(sub, tables))
+		return false;
+	foreach(lc, tables)
 	{
-		if (!IsA(lfirst(lc), RangeTblRef))
-			return false;
-		rtr = lfirst_node(RangeTblRef, lc);
+		GpJoinTable *move = lfirst(lc);
 
-		memset(&table, 0, sizeof(table));
-		table.rti = rtr->rtindex;
-		table.query = sub;
-		if (!gp_slice_join_load_policies(sub, list_make1(&table)))
+		if (move->policy.replicated)
+			continue;
+		if (gp_policy_has_coordinator(&move->policy))
 			return false;
-		if (!table.policy.replicated)
-		{
-			if (found || gp_policy_has_coordinator(&table.policy))
-				return false;
-			found = true;
-			rte = rt_fetch(rtr->rtindex, sub->rtable);
-			rel = table_open(rte->relid, AccessShareLock);
+		nhashed++;
+		rte = rt_fetch(move->rti, sub->rtable);
+		rel = table_open(rte->relid, AccessShareLock);
+		if (rel->rd_rel->reltuples > rows)
 			rows = rel->rd_rel->reltuples;
-			table_close(rel, AccessShareLock);
-		}
+		table_close(rel, AccessShareLock);
 	}
-	if (!found)
+	if (nhashed == 0)
+		return false;
+
+	/*
+	 * A join of two hashed tables and more takes the partial where the join
+	 * pairs the tables by their whole keys: every row of such a join sits on
+	 * one segment.  A join that pairs the tables by other columns spreads
+	 * the pairs of a key over the segments, and the partials of a share
+	 * would count a part of a group
+	 */
+	if (nhashed > 1 && !gp_slice_join_colocated(sub, tables, conds))
 		return false;
 
 	nkeys = list_length(sub->groupClause);
