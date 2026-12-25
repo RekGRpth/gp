@@ -67,6 +67,12 @@ coordinator by `pg_hba.conf`, certificates or a password file.  `SET
 SESSION AUTHORIZATION` may take the session to a role that cannot log in,
 so the connection always takes the login user.
 
+Every connection to another node gives up connecting after
+`gp.connect_timeout` seconds, and a connection that stays idle asks the
+node to answer after `gp.keepalive_idle` seconds: a node that stopped
+answering fails a statement in a minute, where the system on its own can
+wait hours.
+
 Before a command, the segments get the settings of the session: those a
 user may change, set for the database, the role, the client or the session
 rather than in the configuration of the server, and the role of the
@@ -194,8 +200,11 @@ for the transactions it keeps prepared under a name of ours, looks into
 the clog of the coordinator for the fate of each, and runs `COMMIT
 PREPARED` or `ROLLBACK PREPARED` on the segment as the clog says — a
 coordinator lost before it told is rolled back, as the safest of the two.
-A pass runs under the lock of the distributed snapshot above, so it never
-touches a transaction whose commit is running.  `gp.recovery_pass_now()`
+A pass asks the segments outside the lock of the distributed snapshot
+above: a long query holds back neither the pass nor the statements that
+start after it.  What waits for the recovery ends under the lock, so the
+pass never touches a transaction whose commit is running, and a query
+never sees a transaction end on some segments only.  `gp.recovery_pass_now()`
 runs a pass at once.
 
 #### Commands outside a transaction
@@ -745,6 +754,8 @@ All are set at server start unless noted.
 | `gp.register_retry_interval` | 5s | Time between attempts of a segment to register |
 | `gp.max_segments` | 64 | Size of the copy of `gp.segments` on the coordinator |
 | `gp.recovery_interval` | 5s | Time between the passes of the recovery worker, on the coordinator |
+| `gp.connect_timeout` | 5s | Seconds a connection to another node takes to give up connecting; 0 waits as long as the system does; settable by reload |
+| `gp.keepalive_idle` | 30s | Seconds a connection to another node stays idle before it asks the node to answer; the connection fails when three probes ten seconds apart get no answer; 0 keeps the interval of the system; settable by reload |
 | `gp.dispatch_oids` | | OIDs of a command from the coordinator; set per command by the coordinator, not in the configuration of a server |
 | `gp.dispatch_oids_session` | off | Keeps `gp.dispatch_oids` for the next transaction, for a command out of a transaction block |
 | `gp.allow_local_ddl` | off | Lets a segment create objects of its own; superuser, for maintenance |

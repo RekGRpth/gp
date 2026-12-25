@@ -583,14 +583,15 @@ gp_snapshots_serialize(GpSnapshots *snapshots)
 static GpSnapshots *
 gp_snapshots_open(void)
 {
-	const char *keywords[] = {"host", "port", "dbname", "user",
-	"application_name", "client_encoding", NULL};
-	const char *values[7];
+	const char *keywords[6 + GP_NET_OPTIONS + 1] = {"host", "port", "dbname",
+	"user", "application_name", "client_encoding"};
+	const char *values[6 + GP_NET_OPTIONS];
 	GpSegment  *segments;
 	GpSnapshots *snapshots;
 	int			nsegments;
 	MemoryContext oldcontext;
 
+	keywords[gp_net_options(keywords, values, 6)] = NULL;
 	nsegments = gp_segments_get(&segments);
 	if (nsegments == 0)
 		return NULL;
@@ -617,7 +618,6 @@ gp_snapshots_open(void)
 		values[3] = GetConfigOptionResetString("session_authorization");
 		values[4] = "gp snapshot";
 		values[5] = GetDatabaseEncodingName();
-		values[6] = NULL;
 		entry->segment_id = segments[i].segment_id;
 		entry->holder = libpqsrv_connect_params(keywords, values, true,
 										 wait_event_connect);
@@ -954,6 +954,58 @@ gp_connections_forget(const GpSegment *segments, int nsegments)
 	}
 }
 
+/* Whether a connection names an option already */
+static bool
+gp_net_named(const char **keywords, int n, const char *name)
+{
+	for (int i = 0; i < n; i++)
+		if (strcmp(keywords[i], name) == 0)
+			return true;
+	return false;
+}
+
+/*
+ * The options of the network that every connection to another node of the
+ * cluster takes, appended to the keywords and the values of the
+ * connection, which hold GP_NET_OPTIONS entries past their own.  A connect
+ * gives up after gp.connect_timeout seconds.  A connection that stays idle
+ * asks the node to answer after gp.keepalive_idle seconds, and fails when
+ * three probes ten seconds apart get no answer: a node that stopped
+ * answering fails a statement in a minute, where the system on its own can
+ * wait hours.  An option the connection names already stays.  Returns the
+ * length of the arrays, for the caller to end them
+ */
+int
+gp_net_options(const char **keywords, const char **values, int n)
+{
+	static char	timeout[16];
+	static char	idle[16];
+
+	if (!gp_net_named(keywords, n, "connect_timeout"))
+	{
+		snprintf(timeout, sizeof(timeout), "%d", gp_connect_timeout);
+		keywords[n] = "connect_timeout";
+		values[n] = timeout;
+		n++;
+	}
+	if (gp_keepalive_idle > 0 &&
+		!gp_net_named(keywords, n, "keepalives_idle"))
+	{
+		snprintf(idle, sizeof(idle), "%d", gp_keepalive_idle);
+		keywords[n] = "keepalives_idle";
+		values[n] = idle;
+		n++;
+		keywords[n] = "keepalives_interval";
+		values[n] = "10";
+		n++;
+		keywords[n] = "keepalives_count";
+		values[n] = "3";
+		n++;
+	}
+
+	return n;
+}
+
 /*
  * The connection of the session to a segment, opened if there is none or
  * the one there is cannot be used
@@ -961,9 +1013,9 @@ gp_connections_forget(const GpSegment *segments, int nsegments)
 static GpConnection *
 gp_connection_open(const GpSegment *segment)
 {
-	const char *keywords[] = {"host", "port", "dbname", "user",
-	"application_name", "client_encoding", NULL};
-	const char *values[7];
+	const char *keywords[6 + GP_NET_OPTIONS + 1] = {"host", "port", "dbname",
+	"user", "application_name", "client_encoding"};
+	const char *values[6 + GP_NET_OPTIONS];
 	char		port[12];
 	GpConnection *entry;
 	PGconn	   *conn;
@@ -1005,7 +1057,7 @@ gp_connection_open(const GpSegment *segment)
 	values[3] = GetConfigOptionResetString("session_authorization");
 	values[4] = "gp coordinator";
 	values[5] = GetDatabaseEncodingName();
-	values[6] = NULL;
+	keywords[gp_net_options(keywords, values, 6)] = NULL;
 
 	conn = libpqsrv_connect_params_start(keywords, values, false);
 	if (conn != NULL)
