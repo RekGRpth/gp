@@ -135,8 +135,8 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 					  GpSegment *wanted, int nsegments,
 					  const char *db, const char *user)
 {
-	const char *keywords[] = {"host", "port", "dbname", "user",
-	"application_name", "client_encoding", NULL};
+	const char *keywords[6 + GP_NET_OPTIONS + 1] = {"host", "port", "dbname",
+	"user", "application_name", "client_encoding"};
 	FmgrInfo   *recvfns;
 	Oid		   *ioparam;
 	PGconn	  **conns;
@@ -233,7 +233,7 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 	{
 		for (int i = 0; i < nsegments; i++)
 		{
-			const char *values[6];
+			const char *values[6 + GP_NET_OPTIONS];
 
 			snprintf(port, sizeof(port), "%d", wanted[i].port);
 			values[0] = wanted[i].host;
@@ -242,6 +242,7 @@ gp_motion_fetch_libpq(Tuplestorestate *store, TupleDesc tupdesc,
 			values[3] = user;
 			values[4] = "gp motion";
 			values[5] = GetDatabaseEncodingName();
+			keywords[gp_net_options(keywords, values, 6)] = NULL;
 			conns[i] = libpqsrv_connect_params(keywords, values, true,
 											   gp_motion_event());
 			if (PQstatus(conns[i]) != CONNECTION_OK)
@@ -539,9 +540,9 @@ static void
 gp_motion_fetch_run(Tuplestorestate *store, TupleDesc tupdesc,
 					const char *serialized, const char *db)
 {
-	const char *coord_keywords[] = {"dbname", "dbname", "application_name",
-	NULL};
-	const char *coord_values[3];
+	const char *coord_keywords[3 + GP_NET_OPTIONS + 1] = {"dbname", "dbname",
+	"application_name"};
+	const char *coord_values[3 + GP_NET_OPTIONS];
 	GpSnapshots *snapshots = gp_fragment_snapshots();
 	PGconn	   *conn;
 	PGresult   *segments;
@@ -552,6 +553,7 @@ gp_motion_fetch_run(Tuplestorestate *store, TupleDesc tupdesc,
 	coord_values[0] = gp_coordinator_conninfo();
 	coord_values[1] = gp_database;
 	coord_values[2] = "gp motion";
+	coord_keywords[gp_net_options(coord_keywords, coord_values, 3)] = NULL;
 	conn = libpqsrv_connect_params(coord_keywords, coord_values, true,
 								   gp_motion_event());
 	if (PQstatus(conn) != CONNECTION_OK)

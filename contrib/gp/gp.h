@@ -82,6 +82,11 @@ extern bool gp_def_spool;
 extern char *gp_database;
 extern int	gp_max_segments;
 extern int	gp_default_distribution;
+/* Seconds a connection to another node takes to give up connecting */
+extern int	gp_connect_timeout;
+/* Seconds a connection to another node stays idle before it asks the node
+ * to answer; 0 keeps the interval of the system */
+extern int	gp_keepalive_idle;
 
 /* segments.c */
 extern void gp_segments_init(void);
@@ -231,6 +236,11 @@ extern const char *gp_fragment_col_name(TupleDesc tupdesc, int col);
 extern void gp_recovery_init(void);
 
 /* dispatch.c */
+/* The options of the network that gp_net_options() adds to a connection:
+ * the arrays of the connection hold so many entries past their own */
+#define GP_NET_OPTIONS 4
+extern int	gp_net_options(const char **keywords, const char **values,
+						  int n);
 extern void gp_dispatch_init(void);
 extern bool gp_dispatch_in_xact(void);
 extern void gp_dtx_exclusive_enter(void);

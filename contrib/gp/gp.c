@@ -119,6 +119,8 @@ static int	gp_requester_segment = 0;
 char	   *gp_database = NULL;
 int			gp_max_segments = 64;
 int			gp_default_distribution = GP_DEFAULT_COORDINATOR;
+int			gp_connect_timeout = 5;
+int			gp_keepalive_idle = 30;
 static char *gp_coordinator = NULL;
 static char *gp_host = NULL;
 static int	gp_register_retry_interval = 5;
@@ -238,6 +240,32 @@ _PG_init(void)
 							NULL,
 							NULL);
 
+	DefineCustomIntVariable("gp.connect_timeout",
+							"Seconds a connection to another node takes to give up connecting.",
+							"0 waits as long as the system does.",
+							&gp_connect_timeout,
+							5,
+							0,
+							3600,
+							PGC_SIGHUP,
+							GUC_UNIT_S,
+							NULL,
+							NULL,
+							NULL);
+
+	DefineCustomIntVariable("gp.keepalive_idle",
+							"Seconds a connection to another node stays idle before it asks the node to answer.",
+							"The connection fails when three probes ten seconds apart get no answer. 0 keeps the interval of the system.",
+							&gp_keepalive_idle,
+							30,
+							0,
+							3600,
+							PGC_SIGHUP,
+							GUC_UNIT_S,
+							NULL,
+							NULL,
+							NULL);
+
 	DefineCustomIntVariable("gp.max_segments",
 							"Maximum number of segments in the cluster.",
 							"The coordinator keeps the segments in shared memory of this size.",
@@ -329,8 +357,6 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 
-	MarkGUCPrefixReserved("gp");
-
 	/* A misconfigured node does not start */
 	if (gp_role == GP_ROLE_SEGMENT && gp_segment_id == 0)
 		ereport(ERROR,
@@ -377,6 +403,14 @@ _PG_init(void)
 		strlcpy(worker.bgw_type, "gp register segment", BGW_MAXLEN);
 		RegisterBackgroundWorker(&worker);
 	}
+
+	/*
+	 * The prefix is reserved once every setting of the extension is
+	 * defined: the reservation drops the placeholders of the prefix, and a
+	 * setting of the configuration of the server that is still a
+	 * placeholder there loses its value
+	 */
+	MarkGUCPrefixReserved("gp");
 }
 
 /* The connection string of the coordinator, for the motion of a segment */
@@ -525,8 +559,10 @@ void
 gp_register_main(Datum main_arg)
 {
 	/* A second dbname overrides one in the connection string */
-	const char *keywords[] = {"dbname", "dbname", "application_name", NULL};
-	const char *values[] = {gp_coordinator, gp_database, "gp register segment", NULL};
+	const char *keywords[3 + GP_NET_OPTIONS + 1] =
+	{"dbname", "dbname", "application_name"};
+	const char *values[3 + GP_NET_OPTIONS] =
+	{gp_coordinator, gp_database, "gp register segment"};
 	char		segment_id[12];
 	char		port[12];
 	const char *params[3] = {segment_id, gp_host, port};
@@ -539,6 +575,7 @@ gp_register_main(Datum main_arg)
 
 	wait_event = WaitEventExtensionNew("GpRegisterSegment");
 
+	keywords[gp_net_options(keywords, values, 3)] = NULL;
 	conn = libpqsrv_connect_params(keywords, values, true, wait_event);
 	if (PQstatus(conn) != CONNECTION_OK)
 	{

@@ -112,12 +112,60 @@ gp_recovery_init(void)
 	RegisterBackgroundWorker(&worker);
 }
 
+/*
+ * The fate of a prepared transaction of the extension, as the clog of the
+ * coordinator says: COMMIT, ROLLBACK, or NULL while the transaction still
+ * runs here, which is a commit on its way and no business of the recovery
+ */
+static const char *
+gp_recovery_fate(const char *gid)
+{
+	const char *fate;
+	uint64_t	xid64;
+	TransactionId xid;
+
+	/* The number of the transaction is the rest of the name */
+	xid64 = strtoull(gid + strlen("gp_"), NULL, 10);
+	{
+		FullTransactionId fxid;
+
+		fxid.value = xid64;
+		xid = XidFromFullTransactionId(fxid);
+	}
+
+	if (TransactionIdIsInProgress(xid))
+	{
+		elog(DEBUG1, "transaction %u of %s is still running", xid, gid);
+		return NULL;
+	}
+	if (TransactionIdDidCommit(xid))
+		return "COMMIT";
+
+	/*
+	 * Aborted, or the coordinator died before it said: the safest of the two
+	 * is to undo
+	 */
+	fate = "ROLLBACK";
+	if (!TransactionIdDidAbort(xid))
+		elog(WARNING, "the fate of transaction %u of %s is unknown; rolling it back",
+			 xid, gid);
+	return fate;
+}
+
+/*
+ * The transactions of the extension that a segment keeps prepared.  The
+ * count is of those that wait for the recovery alone, a transaction that
+ * still runs on the coordinator being a commit on its way, and with
+ * resolve each one of them ends the way the clog of the coordinator says.
+ * False, and a warning, where the segment does not answer
+ */
 static bool
-gp_recovery_segment(int segment_id, const char *shost, int sport)
+gp_recovery_segment(int segment_id, const char *shost, int sport,
+					bool resolve, int *waiting)
 {
 	const char *keywords[] = {"host", "port", "dbname", "application_name",
-	NULL};
-	const char *values[5];
+	NULL, NULL, NULL, NULL, NULL};
+	const char *values[4 + GP_NET_OPTIONS];
 	char		port[12];
 	PGconn	   *conn = NULL;
 	PGresult   *res;
@@ -128,7 +176,7 @@ gp_recovery_segment(int segment_id, const char *shost, int sport)
 	values[1] = port;
 	values[2] = gp_database;
 	values[3] = "gp recovery";
-	values[4] = NULL;
+	keywords[gp_net_options(keywords, values, 4)] = NULL;
 
 	PG_TRY();
 	{
@@ -163,39 +211,15 @@ gp_recovery_segment(int segment_id, const char *shost, int sport)
 		for (int i = 0; i < nrows; i++)
 		{
 			char	   *gid = pstrdup(PQgetvalue(res, i, 0));
-			const char *fate;
-			uint64		xid64;
-			TransactionId xid;
+			const char *fate = gp_recovery_fate(gid);
 			StringInfoData cmd;
 			PGresult   *done;
 
-			/* The fate of the transaction, as the clog of the coordinator says */
-			xid64 = strtoull(gid + strlen("gp_"), NULL, 10);
-			{
-				FullTransactionId fxid;
-
-				fxid.value = xid64;
-				xid = XidFromFullTransactionId(fxid);
-			}
-
-			if (TransactionIdIsInProgress(xid))
-			{
-				elog(DEBUG1, "transaction %u of %s is still running", xid, gid);
+			if (fate == NULL)
 				continue;
-			}
-			if (TransactionIdDidCommit(xid))
-				fate = "COMMIT";
-			else
-			{
-				/*
-				 * Aborted, or the coordinator died before it said: the
-				 * safest of the two is to undo
-				 */
-				fate = "ROLLBACK";
-				if (!TransactionIdDidAbort(xid))
-					elog(WARNING, "the fate of transaction %u of %s is unknown; rolling it back",
-						 xid, gid);
-			}
+			(*waiting)++;
+			if (!resolve)
+				continue;
 
 			initStringInfo(&cmd);
 			appendStringInfoString(&cmd, fate);
@@ -238,11 +262,17 @@ gp_recovery_segment(int segment_id, const char *shost, int sport)
 }
 
 /*
- * One pass: every segment, under the lock of the distributed snapshot.  The
- * pass runs in a context of its own, thrown away at its end: whatever the
- * pass leaves behind goes with the context, and an error that jumps over the
- * clearing of a result does not outlive the pass either.  No error of a pass
- * gets out: the worker tries again later.
+ * One pass.  The watch of the segments runs outside the gate of the
+ * distributed snapshot: a segment that keeps nothing that waits for the
+ * recovery needs no exclusion, and a connect to a segment that stopped
+ * answering must not hold the statements of the cluster.  What waits ends
+ * under the gate, the way a commit of the cluster runs, for a query must
+ * not see a transaction end on one segment and go on on another, and the
+ * gate keeps the pass off a transaction whose commit is running.
+ * The pass runs in a context of its own, thrown away at its end: whatever
+ * the pass leaves behind goes with the context, and an error that jumps
+ * over the clearing of a result does not outlive the pass either.  No
+ * error of a pass gets out: the worker tries again later.
  */
 
 /*
@@ -279,6 +309,7 @@ gp_mirrors_take_over(int segment_id)
 	const char *dirs;
 	char		sockdir[108];
 	char		cport[16];
+	char		timeout[16];
 	char		mhost[GP_HOST_LEN] = "";
 	int			mport = 0;
 	bool		found = false;
@@ -308,11 +339,12 @@ gp_mirrors_take_over(int segment_id)
 	}
 	snprintf(cport, sizeof(cport), "%d", PostPortNumber);
 	snprintf(sidstr, sizeof(sidstr), "%d", segment_id);
+	snprintf(timeout, sizeof(timeout), "%d", gp_connect_timeout);
 	avalues[0] = sidstr;
 	vals[0] = sockdir;
 	vals[1] = cport;
 	vals[2] = gp_database;
-	vals[3] = "5";
+	vals[3] = timeout;
 	vals[4] = NULL;
 
 	/*
@@ -381,7 +413,7 @@ gp_mirrors_take_over(int segment_id)
 	vals[0] = mhost;
 	vals[1] = psprintf("%d", mport);
 	vals[2] = gp_database;
-	vals[3] = "5";
+	vals[3] = timeout;
 	vals[4] = NULL;
 	mirror = libpqsrv_connect_params(keys, vals, false, gp_recovery_wait_event);
 	if (mirror == NULL || PQstatus(mirror) != CONNECTION_OK)
@@ -463,27 +495,48 @@ gp_recovery_pass(void)
 	PG_TRY();
 	{
 		GpSegment  *segments;
+		GpSegment  *addresses;
+		int		   *waiting;
 		int			nsegments;
+		int			nwaiting = 0;
 
 		MemoryContextSwitchTo(passcxt);
 		nsegments = gp_segments_get(&segments);
 		if (nsegments > 0)
 		{
-			gp_dtx_exclusive_enter();
-			locked = true;
+			/*
+			 * Copy the addresses out: the array is shared with the loader,
+			 * which rewrites it when the cluster changes
+			 */
+			addresses = palloc_array(GpSegment, nsegments);
+			waiting = palloc0_array(int, nsegments);
+			for (int i = 0; i < nsegments; i++)
+				addresses[i] = segments[i];
+
+			/* The watch: outside the gate, and with nothing resolved */
 			for (int i = 0; i < nsegments; i++)
 			{
-				/*
-				 * Copy the address out: the array is shared with the
-				 * loader, which rewrites it when the cluster changes
-				 */
-				char		shost[GP_HOST_LEN];
-				int			sid = segments[i].segment_id;
-				int			sport = segments[i].port;
+				GpSegment  *segment = &addresses[i];
 
-				strlcpy(shost, segments[i].host, sizeof(shost));
-				if (!gp_recovery_segment(sid, shost, sport))
-					gp_mirrors_take_over(sid);
+				if (!gp_recovery_segment(segment->segment_id, segment->host,
+										 segment->port, false,
+										 &waiting[i]))
+					gp_mirrors_take_over(segment->segment_id);
+			}
+
+			/* What waits for the recovery ends under the gate alone */
+			for (int i = 0; i < nsegments; i++)
+				nwaiting += waiting[i];
+			if (nwaiting > 0)
+			{
+				gp_dtx_exclusive_enter();
+				locked = true;
+				for (int i = 0; i < nsegments; i++)
+					if (waiting[i] > 0)
+						(void) gp_recovery_segment(addresses[i].segment_id,
+												   addresses[i].host,
+												   addresses[i].port, true,
+												   &waiting[i]);
 			}
 		}
 	}
