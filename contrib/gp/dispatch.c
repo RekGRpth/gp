@@ -41,6 +41,7 @@
  */
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include "executor/executor.h"
 #include "fmgr.h"
@@ -52,6 +53,7 @@
 #include "miscadmin.h"
 #include "replication/message.h"
 #include "storage/condition_variable.h"
+#include "storage/procarray.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -62,6 +64,8 @@
 #include "utils/hsearch.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
+#include "utils/resowner.h"
+#include "utils/snapmgr.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -76,6 +80,8 @@ typedef struct GpConnection
 	int			port;
 	PGconn	   *conn;
 	bool		busy;			/* a command runs, its result is not read */
+	bool		pinned;			/* in a read only transaction that keeps the snapshot
+						 * of a statement, until the statement ends */
 	bool		in_xact;		/* in a transaction of the coordinator */
 	bool		prepared;		/* has prepared the transaction as gid */
 	bool		one_phase;		/* commits with the coordinator, alone */
@@ -138,11 +144,19 @@ static int	dtx_gate_inside = 0;
 /* The wait event of the sleeps of the gate */
 static uint32 dtx_gate_wait_event = 0;
 
-/* Estates whose remote scans share one distributed commit-exclusion gate */
+/*
+ * A statement that reads the segments.  Its remote scans either keep the
+ * gate of the distributed snapshot to the end of the statement, or pin the
+ * state of the cluster at the start and leave the gate at once
+ */
 typedef struct GpDtxStatement
 {
 	EState	   *estate;
 	GpSnapshots *snapshots;
+	Snapshot	coordinator;	/* the snapshot of the coordinator that goes with
+								 * them; on the owner of the transaction */
+	bool		pinned;			/* the connections of the session keep the snapshots,
+						 * and the gate is left */
 	bool		inside;			/* the gate counts this statement */
 } GpDtxStatement;
 static List *dtx_statements = NIL;
@@ -172,6 +186,13 @@ PG_FUNCTION_INFO_V1(gp_exec_on_all);
 static PGresult **gp_dispatch(const GpSegment *segments, GpConnection **entries,
 							  int nsegments, char **commands, const char *what);
 static void gp_connection_drain(GpConnection *entry);
+static int	gp_connections_ready(GpSegment **segments,
+								 GpConnection ***entries, int only);
+static PGresult **gp_dispatch_wait(GpConnection **entries, int nsegments,
+								   char **commands);
+static GpConnection *gp_connection_try_open(const GpSegment *segment,
+								   const char **message);
+static GpConnection *gp_connection_open(const GpSegment *segment);
 
 static void
 gp_connection_close(GpConnection *entry)
@@ -654,6 +675,237 @@ fail:
 	return NULL;
 }
 
+/* The statement whose snapshots the connections of the session keep */
+static GpDtxStatement *dtx_pin_owner = NULL;
+
+/* The snapshot of the coordinator of a pin, built here and not through
+ * GetLatestSnapshot(): a parallel operation forbids that one, and a query
+ * with a parallel plan reads the segments in its leader all the same.  The
+ * arrays of the running transactions stay with the structure from one
+ * snapshot to the next, the way they do in the snapshot manager */
+static SnapshotData gp_pin_snapshot = {SNAPSHOT_MVCC};
+
+/*
+ * The start of a pin: a transaction that takes its snapshot at once, for
+ * the first statement of it takes one.  A statement that runs long keeps
+ * the transaction open between its reads, and a timeout of an idle
+ * transaction on the segment must not end it under the statement
+ */
+static const char *const gp_pin_begin =
+	"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; "
+	"SET LOCAL idle_in_transaction_session_timeout = 0; SELECT 1";
+
+/* End the transactions the connections keep for a statement by a command */
+static void
+gp_pins_end(const char *command)
+{
+	HASH_SEQ_STATUS status;
+	GpConnection *entry;
+
+	if (connections == NULL)
+		return;
+
+	hash_seq_init(&status, connections);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (!entry->pinned)
+			continue;
+
+		/* A broken connection keeps no transaction: the next use replaces it */
+		if (PQstatus(entry->conn) != CONNECTION_OK)
+		{
+			entry->pinned = false;
+			continue;
+		}
+		entry->busy = PQsendQuery(entry->conn, command);
+		if (!entry->busy)
+			gp_connection_close(entry);
+	}
+
+	hash_seq_init(&status, connections);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		PGresult   *res;
+
+		if (!entry->pinned || !entry->busy)
+			continue;
+		res = libpqsrv_get_result_last(entry->conn, wait_event_result);
+		entry->busy = false;
+		entry->pinned = false;
+
+		/* The settings a rolled back transaction got are gone with it */
+		if (strcmp(command, "ROLLBACK") == 0)
+			entry->settings_len = -1;
+		if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
+			gp_connection_close(entry);
+		PQclear(res);
+	}
+}
+
+/* The snapshots the connections keep, as the map the readers of a pull
+ * import.  The transaction of a pin keeps its snapshot, so the export
+ * names the state the statement pinned whatever a commit did since */
+static GpSnapshots *
+gp_pins_export(void)
+{
+	HASH_SEQ_STATUS status;
+	GpConnection *entry;
+	GpConnection **entries;
+	GpSegment  *segments;
+	char	  **commands;
+	PGresult  **results;
+	GpSnapshots *snapshots;
+	MemoryContext oldcontext;
+	int			n = 0;
+
+	n = connections != NULL ? hash_get_num_entries(connections) : 0;
+	entries = palloc_array(GpConnection *, Max(n, 1));
+	segments = palloc_array(GpSegment, Max(n, 1));
+	commands = palloc_array(char *, Max(n, 1));
+	n = 0;
+	if (connections != NULL)
+	{
+		hash_seq_init(&status, connections);
+		while ((entry = hash_seq_search(&status)) != NULL)
+		{
+			if (!entry->pinned)
+				continue;
+			segments[n].segment_id = entry->segment_id;
+			segments[n].port = entry->port;
+			strlcpy(segments[n].host, entry->host, sizeof(segments[n].host));
+			entries[n] = entry;
+			commands[n] = "SELECT pg_export_snapshot()";
+			n++;
+		}
+	}
+	if (n == 0)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("the statement keeps no snapshot on the segments"));
+	results = gp_dispatch(segments, entries, n, commands,
+						  "exporting the snapshots of the statement");
+
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	snapshots = palloc0(sizeof(*snapshots));
+	snapshots->count = n;
+	snapshots->entries = palloc0_array(GpSnapshotEntry, n);
+	for (int i = 0; i < n; i++)
+	{
+		snapshots->entries[i].segment_id = segments[i].segment_id;
+		snapshots->entries[i].name = pstrdup(PQgetvalue(results[i], 0, 0));
+		PQclear(results[i]);
+	}
+	MemoryContextSwitchTo(oldcontext);
+	return snapshots;
+}
+
+/*
+ * Pin the state of the cluster for a statement, and leave the gate.  The
+ * connections of the session take a snapshot on every segment while the
+ * statement is a reader of the gate, and the coordinator takes one of its
+ * own: no distributed commit comes between them.  From then on the
+ * statement reads what it pinned, whatever the other transactions commit,
+ * so it holds back neither a commit nor a statement of another session
+ */
+static void
+gp_dtx_statement_pin(GpDtxStatement *statement)
+{
+	GpSegment  *segments;
+	GpConnection **entries;
+	char	  **commands;
+	PGresult  **results;
+	MemoryContext oldcontext;
+	int			nsegments;
+	int			n = 0;
+
+	/*
+	 * A segment that does not answer stays out of the pin: a statement that
+	 * reads none of its rows goes on, and one that reads them fails where
+	 * it connects to it
+	 */
+	nsegments = gp_segments_get(&segments);
+	entries = palloc_array(GpConnection *, Max(nsegments, 1));
+	commands = palloc_array(char *, Max(nsegments, 1));
+	for (int i = 0; i < nsegments; i++)
+	{
+		GpConnection *entry;
+		const char *message;
+
+		entry = gp_connection_try_open(&segments[i], &message);
+		if (entry == NULL)
+			continue;
+		entries[n] = entry;
+		commands[n] = entry->pinned ? NULL : unconstify(char *, gp_pin_begin);
+		n++;
+	}
+	results = gp_dispatch_wait(entries, n, commands);
+	for (int i = 0; i < n; i++)
+	{
+		ExecStatusType status = results[i] != NULL ? PQresultStatus(results[i]) : PGRES_FATAL_ERROR;
+		bool		ok = commands[i] == NULL ? results[i] == NULL :
+		status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK;
+
+		/*
+		 * A segment whose pin failed takes no part in the statement, as one
+		 * that is down
+		 */
+		if (!ok)
+			gp_connection_close(entries[i]);
+		else
+			entries[i]->pinned = true;
+		PQclear(results[i]);
+	}
+
+	/*
+	 * The snapshot lives on the owner of the transaction: the statement
+	 * ends under the owner of its portal or under none, not under the
+	 * owner it began with
+	 */
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	(void) GetSnapshotData(&gp_pin_snapshot);
+	statement->coordinator = RegisterSnapshotOnOwner(&gp_pin_snapshot,
+													  TopTransactionResourceOwner);
+	MemoryContextSwitchTo(oldcontext);
+	statement->pinned = true;
+	dtx_pin_owner = statement;
+
+	gp_dtx_read_exit();
+	statement->inside = false;
+}
+
+/*
+ * A statement that writes to the segments needs their connections out of
+ * the transactions of the pin.  The statement that pinned goes back into
+ * the gate for the reads it still makes: they come from a state at or
+ * after the one it pinned, under the gate as before this pin
+ */
+static void
+gp_pins_yield(void)
+{
+	GpDtxStatement *statement = dtx_pin_owner;
+
+	if (statement == NULL)
+		return;
+	gp_pins_end("COMMIT");
+	dtx_pin_owner = NULL;
+	if (statement->coordinator != NULL)
+	{
+		UnregisterSnapshotFromOwner(statement->coordinator,
+									TopTransactionResourceOwner);
+		statement->coordinator = NULL;
+	}
+	statement->pinned = false;
+
+	/* The exports of the pin die with its transactions */
+	gp_snapshots_free(statement->snapshots);
+	statement->snapshots = NULL;
+	if (!statement->inside)
+	{
+		gp_dtx_read_enter();
+		statement->inside = true;
+	}
+}
+
 /* All remote scans of one statement exclude distributed commits together */
 void
 gp_dtx_statement_start(EState *estate)
@@ -661,7 +913,7 @@ gp_dtx_statement_start(EState *estate)
 	GpDtxStatement *statement;
 	MemoryContext oldcontext;
 
-	if (gp_dtx_statement_find(estate) != NULL)
+	if (gp_dtx_statement_find(estate) != NULL || dtx_pin_owner != NULL)
 		return;
 	gp_dtx_read_enter();
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
@@ -672,16 +924,53 @@ gp_dtx_statement_start(EState *estate)
 	MemoryContextSwitchTo(oldcontext);
 }
 
-/* The snapshots of all autonomous readers of this statement, if they can open */
+/*
+ * A statement that reads the segments pins the state of the cluster where
+ * it can, and leaves the gate at once.  In a transaction with a
+ * transaction snapshot, or one that sent a write to the segments, the
+ * remote transactions take their snapshots their own way: there the
+ * statement stays a reader of the gate to its end.  The paths that read
+ * the segments are never parallel safe, so the leader of a parallel plan
+ * pins for the whole statement, and a worker reads nothing there
+ */
+void
+gp_dtx_read_start(EState *estate)
+{
+	GpDtxStatement *statement;
+
+	gp_dtx_statement_start(estate);
+	statement = gp_dtx_statement_find(estate);
+	if (statement != NULL && statement->inside &&
+		!IsolationUsesXactSnapshot() && !gp_dispatch_in_xact() &&
+		!IsParallelWorker())
+		gp_dtx_statement_pin(statement);
+}
+
+/* The snapshot of the coordinator that goes with the pinned state, or NULL
+ * where the statement holds the gate instead */
+Snapshot
+gp_dtx_statement_coordinator(void)
+{
+	return dtx_pin_owner != NULL ? dtx_pin_owner->coordinator : NULL;
+}
+
+/*
+ * The snapshots of all autonomous readers of this statement, if they can
+ * open.  A pinned statement exports the snapshots its connections keep;
+ * the others open a holder on every segment
+ */
 GpSnapshots *
 gp_dtx_statement_snapshots(EState *estate)
 {
 	GpDtxStatement *statement = gp_dtx_statement_find(estate);
 
 	if (statement == NULL)
+		statement = dtx_pin_owner;
+	if (statement == NULL)
 		return NULL;
 	if (statement->snapshots == NULL)
-		statement->snapshots = gp_snapshots_open();
+		statement->snapshots = statement->pinned ? gp_pins_export() :
+			gp_snapshots_open();
 	return statement->snapshots;
 }
 
@@ -692,6 +981,14 @@ gp_dtx_statement_end(EState *estate)
 
 	if (statement == NULL)
 		return;
+	if (statement == dtx_pin_owner)
+	{
+		gp_pins_end("COMMIT");
+		dtx_pin_owner = NULL;
+	}
+	if (statement->coordinator != NULL)
+		UnregisterSnapshotFromOwner(statement->coordinator,
+									TopTransactionResourceOwner);
 	if (statement->inside)
 	{
 		gp_dtx_read_exit();
@@ -704,10 +1001,12 @@ gp_dtx_statement_end(EState *estate)
 
 /*
  * The statements that an error stopped leave the gate: the abort of the
- * transaction releases no lock of it
+ * transaction releases no lock of it.  The abort of a subtransaction
+ * keeps the pin of the statement that goes on: its reads stay on one
+ * state, and the end of that statement ends the pin
  */
 static void
-gp_dtx_statements_exit(void)
+gp_dtx_statements_exit(bool keep_pin)
 {
 	ListCell   *lc;
 
@@ -715,28 +1014,48 @@ gp_dtx_statements_exit(void)
 	{
 		GpDtxStatement *statement = lfirst(lc);
 
+		if (keep_pin && statement == dtx_pin_owner)
+			continue;
 		if (statement->inside)
 		{
 			gp_dtx_read_exit();
 			statement->inside = false;
 		}
+		if (statement->coordinator != NULL)
+		{
+			UnregisterSnapshotFromOwner(statement->coordinator,
+										TopTransactionResourceOwner);
+			statement->coordinator = NULL;
+		}
+	}
+
+	/* The transactions of a pin end with the statement that asked for them */
+	if (dtx_pin_owner != NULL && !keep_pin)
+	{
+		gp_pins_end("ROLLBACK");
+		dtx_pin_owner = NULL;
 	}
 }
 
 static void
-gp_dtx_statements_clear(void)
+gp_dtx_statements_clear(bool keep_pin)
 {
 	GpDtxStatement *statement;
 
 	while (dtx_statements != NIL)
 	{
 		statement = linitial(dtx_statements);
+		if (keep_pin && statement == dtx_pin_owner)
+			break;
 		gp_snapshots_free(statement->snapshots);
 		dtx_statements = list_delete_ptr(dtx_statements, statement);
 		pfree(statement);
 	}
-	list_free(dtx_statements);
-	dtx_statements = NIL;
+	if (dtx_statements == NIL)
+	{
+		list_free(dtx_statements);
+		dtx_statements = NIL;
+	}
 }
 
 /* A transaction snapshot needs commit exclusion from its explicit BEGIN */
@@ -869,8 +1188,8 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 		one_phase_any = false;
 		copy_segments = NULL;
 		copy_nsegments = 0;
-		gp_dtx_statements_exit();
-		gp_dtx_statements_clear();
+		gp_dtx_statements_exit(false);
+		gp_dtx_statements_clear(false);
 		if (dtx_xact_held)
 		{
 			/* The abort releases no lock of the gate: the snapshot the
@@ -909,8 +1228,8 @@ gp_connections_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			}
 			/* The gates of the aborted statements: the surviving scans
 			 * register again on their next call */
-			gp_dtx_statements_exit();
-			gp_dtx_statements_clear();
+			gp_dtx_statements_exit(true);
+			gp_dtx_statements_clear(true);
 			break;
 		default:
 			break;
@@ -1008,10 +1327,11 @@ gp_net_options(const char **keywords, const char **values, int n)
 
 /*
  * The connection of the session to a segment, opened if there is none or
- * the one there is cannot be used
+ * the one there is cannot be used.  NULL, with the message of the
+ * failure, where the segment does not answer
  */
 static GpConnection *
-gp_connection_open(const GpSegment *segment)
+gp_connection_try_open(const GpSegment *segment, const char **message)
 {
 	const char *keywords[6 + GP_NET_OPTIONS + 1] = {"host", "port", "dbname",
 	"user", "application_name", "client_encoding"};
@@ -1020,6 +1340,7 @@ gp_connection_open(const GpSegment *segment)
 	GpConnection *entry;
 	PGconn	   *conn;
 
+	*message = NULL;
 	if (connections == NULL)
 	{
 		HASHCTL		ctl;
@@ -1066,14 +1387,9 @@ gp_connection_open(const GpSegment *segment)
 	libpqsrv_connect_complete(conn, wait_event_connect);
 	if (PQstatus(conn) != CONNECTION_OK)
 	{
-		char	   *message = pchomp(PQerrorMessage(conn));
-
+		*message = pchomp(PQerrorMessage(conn));
 		libpqsrv_disconnect(conn);
-		ereport(ERROR,
-				errcode(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION),
-				errmsg("could not connect to segment %d at %s:%d",
-					   segment->segment_id, segment->host, segment->port),
-				errdetail_internal("%s", message));
+		return NULL;
 	}
 
 	entry = hash_search(connections, &segment->segment_id, HASH_ENTER, NULL);
@@ -1081,11 +1397,30 @@ gp_connection_open(const GpSegment *segment)
 	entry->port = segment->port;
 	entry->conn = conn;
 	entry->busy = false;
+	entry->pinned = false;
 	entry->in_xact = false;
 	entry->prepared = false;
 	entry->one_phase = false;
 	entry->settings = NULL;
 	entry->settings_len = 0;
+	return entry;
+}
+
+/* The connection of the session to a segment: a segment that does not
+ * answer fails the statement */
+static GpConnection *
+gp_connection_open(const GpSegment *segment)
+{
+	GpConnection *entry;
+	const char *message;
+
+	entry = gp_connection_try_open(segment, &message);
+	if (entry == NULL)
+		ereport(ERROR,
+				errcode(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION),
+				errmsg("could not connect to segment %d at %s:%d",
+					   segment->segment_id, segment->host, segment->port),
+				errdetail_internal("%s", message));
 	return entry;
 }
 
@@ -1545,6 +1880,7 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 	gp_dispatches_bump();
 	if (user_dml)
 		gp_dtx_require_xact_snapshot();
+	gp_pins_yield();
 	nsegments = gp_connections_ready(&segments, &entries, 0);
 	commands = palloc_array(char *, nsegments);
 	results = palloc0_array(PGresult *, nsegments);
@@ -1589,6 +1925,7 @@ gp_copy_open(const char *sql, int only, GpSegment **segments)
 
 	gp_dispatches_bump();
 	gp_dtx_require_xact_snapshot();
+	gp_pins_yield();
 	nsegments = gp_connections_ready(segments, &entries, only);
 	commands = palloc_array(char *, nsegments);
 	results = palloc0_array(PGresult *, nsegments);
@@ -1719,6 +2056,14 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
 	gp_dispatches_bump();
 	gp_dtx_require_xact_snapshot();
 	query->nsegments = gp_connections_ready(&query->segments, &entries, only);
+	if (dtx_pin_owner != NULL)
+		for (int i = 0; i < query->nsegments; i++)
+			if (!entries[i]->pinned)
+				ereport(ERROR,
+						errcode(ERRCODE_CONNECTION_FAILURE),
+						errmsg("segment %d has no snapshot of the statement",
+							   query->segments[i].segment_id),
+						errhint("The segment joined or answered after the statement took its snapshots. Run the statement again."));
 	query->first = palloc0_array(PGresult *, query->nsegments);
 	query->local = palloc0_array(bool, query->nsegments);
 
@@ -1783,7 +2128,11 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
 			const char *command = attach;
 			PGresult   *res;
 
-			if (!entries[i]->in_xact)
+			/*
+			 * A pinned connection is in its transaction already, and
+			 * keeps it to the end of the statement
+			 */
+			if (!entries[i]->in_xact && !entries[i]->pinned)
 			{
 				/*
 				 * The fragment of a read query runs read-only, the way
@@ -2288,6 +2637,7 @@ gp_exec_on_all(PG_FUNCTION_ARGS)
 	PGresult  **results;
 
 	InitMaterializedSRF(fcinfo, 0);
+	gp_pins_yield();
 	nsegments = gp_connections_ready(&segments, &entries, 0);
 
 	commands = palloc_array(char *, nsegments);

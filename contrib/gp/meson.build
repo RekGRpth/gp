@@ -146,6 +146,7 @@ tests += {
       't/083_tpch_plans.pl',
       't/084_broadcast_failure.pl',
       't/085_gate_pass.pl',
+      't/086_gate_pin.pl',
     ],
   },
 }

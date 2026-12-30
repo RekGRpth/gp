@@ -1195,7 +1195,7 @@ ScanState  *ss = &state->css.ss;
 	}
 
 	state->store = tuplestore_begin_heap(true, false, work_mem);
-	gp_dtx_statement_start(ss->ps.state);
+	gp_dtx_read_start(ss->ps.state);
 	loadslot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
 	rowcxt = AllocSetContextCreate(CurrentMemoryContext, "slice row",
 								   ALLOCSET_DEFAULT_SIZES);
@@ -1348,7 +1348,7 @@ gp_slice_next(ScanState *ss)
 	GpSliceState *state = (GpSliceState *) ss;
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
 
-	gp_dtx_statement_start(ss->ps.state);
+	gp_dtx_read_start(ss->ps.state);
 	if (state->store == NULL)
 		gp_slice_load(state);
 

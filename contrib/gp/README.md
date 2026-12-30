@@ -185,7 +185,21 @@ from the moment the segments prepare to the moment they all hear `COMMIT
 PREPARED`, the query either waits or sees its snapshots taken with no
 transaction in between, so every query sees a distributed transaction in
 full or not at all.  This makes the commits run one at a time, and a
-query wait out the one that is running; a faster scheme can come later.
+query wait out the one that is running.
+
+A query that reads the segments outside a write transaction takes the lock
+for an instant only.  The connections of its session start a `REPEATABLE
+READ`, `READ ONLY` transaction on every segment, which takes its snapshot
+there, and the coordinator takes one of its own.  The query then leaves
+the lock and reads through these transactions until `ExecutorEnd`: a long
+query holds back no commit and no statement of another session, and sees
+one state of the cluster from its first row to its last.  A segment that
+does not answer stays out: a query that reads none of its rows goes on.  A
+write of the same transaction ends these transactions first, and the query
+keeps the lock for the reads it still makes.  A query in a transaction
+with a transaction snapshot keeps the lock as well.  A parallel plan
+changes nothing: the paths that read the segments are not parallel safe,
+so its leader pins and its workers read nothing there.
 
 A transaction that wrote one segment alone ends with a plain `COMMIT`
 there, with no prepared transaction: a segment lost in that moment rolls
@@ -446,8 +460,10 @@ TRANSACTION` (or `SET TRANSACTION`) before distributed access.  From then
 until `PRE_COMMIT`, a shared lock excludes distributed commits, so a local
 coordinator snapshot and the first remote snapshot cannot drift apart; an
 implicit transaction with that isolation is refused instead.  Remote
-transactions use the same isolation level.  All remote scans of one statement
-share a commit-exclusion lock until `ExecutorEnd`, so a distributed commit is
+transactions use the same isolation level.  Outside a write transaction
+the remote scans of one statement read through the transactions that keep
+its snapshots (see "DDL on the segments").  In one, they share a
+commit-exclusion lock until `ExecutorEnd`, so a distributed commit is
 visible everywhere or nowhere and cannot appear between two inputs of the
 statement.  A caught subtransaction restores those locks on its abort path.
 `FOR UPDATE` and `TABLESAMPLE` on a
