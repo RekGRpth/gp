@@ -21,6 +21,7 @@
 #include "tcop/cmdtag.h"
 #include "utils/guc.h"
 #include "utils/relcache.h"
+#include "utils/snapshot.h"
 #include "utils/tuplestore.h"
 
 typedef struct EState EState;

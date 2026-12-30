@@ -15,7 +15,11 @@ use Time::HiRes qw(time sleep);
 
 use GpTest qw(start_cluster);
 
-my ($coordinator, @segments) = start_cluster();
+# The plans of the coordinator get a parallel plan wherever the planner can:
+# a query inside a parallel operation takes no snapshot the usual way, and
+# must pin all the same
+my ($coordinator, @segments) = start_cluster(
+	coordinator_conf => "debug_parallel_query = 'regress'\n");
 
 sub run { return $coordinator->safe_psql('postgres', shift); }
 

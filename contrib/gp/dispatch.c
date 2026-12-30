@@ -53,6 +53,7 @@
 #include "miscadmin.h"
 #include "replication/message.h"
 #include "storage/condition_variable.h"
+#include "storage/procarray.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -677,6 +678,13 @@ fail:
 /* The statement whose snapshots the connections of the session keep */
 static GpDtxStatement *dtx_pin_owner = NULL;
 
+/* The snapshot of the coordinator of a pin, built here and not through
+ * GetLatestSnapshot(): a parallel operation forbids that one, and a query
+ * with a parallel plan reads the segments in its leader all the same.  The
+ * arrays of the running transactions stay with the structure from one
+ * snapshot to the next, the way they do in the snapshot manager */
+static SnapshotData gp_pin_snapshot = {SNAPSHOT_MVCC};
+
 /*
  * The start of a pin: a transaction that takes its snapshot at once, for
  * the first statement of it takes one.  A statement that runs long keeps
@@ -854,7 +862,8 @@ gp_dtx_statement_pin(GpDtxStatement *statement)
 	 * owner it began with
 	 */
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-	statement->coordinator = RegisterSnapshotOnOwner(GetLatestSnapshot(),
+	(void) GetSnapshotData(&gp_pin_snapshot);
+	statement->coordinator = RegisterSnapshotOnOwner(&gp_pin_snapshot,
 													  TopTransactionResourceOwner);
 	MemoryContextSwitchTo(oldcontext);
 	statement->pinned = true;
@@ -920,9 +929,9 @@ gp_dtx_statement_start(EState *estate)
  * it can, and leaves the gate at once.  In a transaction with a
  * transaction snapshot, or one that sent a write to the segments, the
  * remote transactions take their snapshots their own way: there the
- * statement stays a reader of the gate to its end.  A parallel operation
- * takes no snapshot of its own, so the statement that runs inside one
- * keeps the gate as well
+ * statement stays a reader of the gate to its end.  The paths that read
+ * the segments are never parallel safe, so the leader of a parallel plan
+ * pins for the whole statement, and a worker reads nothing there
  */
 void
 gp_dtx_read_start(EState *estate)
@@ -933,7 +942,7 @@ gp_dtx_read_start(EState *estate)
 	statement = gp_dtx_statement_find(estate);
 	if (statement != NULL && statement->inside &&
 		!IsolationUsesXactSnapshot() && !gp_dispatch_in_xact() &&
-		!IsParallelWorker() && !IsInParallelMode())
+		!IsParallelWorker())
 		gp_dtx_statement_pin(statement);
 }
 

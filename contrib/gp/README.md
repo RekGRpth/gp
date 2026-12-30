@@ -196,9 +196,10 @@ query holds back no commit and no statement of another session, and sees
 one state of the cluster from its first row to its last.  A segment that
 does not answer stays out: a query that reads none of its rows goes on.  A
 write of the same transaction ends these transactions first, and the query
-keeps the lock for the reads it still makes.  A query inside a parallel
-operation keeps the lock as well, as one in a transaction with a
-transaction snapshot does.
+keeps the lock for the reads it still makes.  A query in a transaction
+with a transaction snapshot keeps the lock as well.  A parallel plan
+changes nothing: the paths that read the segments are not parallel safe,
+so its leader pins and its workers read nothing there.
 
 A transaction that wrote one segment alone ends with a plain `COMMIT`
 there, with no prepared transaction: a segment lost in that moment rolls
