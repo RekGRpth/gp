@@ -83,8 +83,11 @@ $segments[0]->stop('immediate');
 my $reached = '';
 for (1 .. 40)
 {
+	# The statement is known by its text: between two of its sleeps its
+	# wait is no event for a moment, and a stop of a segment takes long
+	# enough for the loop to meet that moment
 	my $running = $coordinator->safe_psql('postgres',
-		"SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+		"SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%pg_sleep(0.02) WHERE t.a > 0%'"
 	);
 
 	last if $running ne '1';
