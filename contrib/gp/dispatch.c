@@ -82,6 +82,9 @@ typedef struct GpConnection
 	bool		busy;			/* a command runs, its result is not read */
 	bool		pinned;			/* in a read only transaction that keeps the snapshot
 						 * of a statement, until the statement ends */
+	bool		xact_pin;		/* in the transaction the BEGIN of the coordinator
+								 * started for a transaction snapshot, where
+								 * nothing has written yet */
 	bool		in_xact;		/* in a transaction of the coordinator */
 	bool		prepared;		/* has prepared the transaction as gid */
 	bool		one_phase;		/* commits with the coordinator, alone */
@@ -134,7 +137,16 @@ typedef struct GpDtxShared
 } GpDtxShared;
 static GpDtxShared *dtx_shared = NULL;
 static bool dtx_held = false;
-static bool dtx_xact_held = false;
+/* Whether the transaction of this backend keeps its snapshots on the
+ * segments from its explicit BEGIN: a transaction with a transaction
+ * snapshot, which needs the gate no more */
+static bool dtx_xact_pinned = false;
+
+/* Whether the first read of a transaction with a transaction snapshot
+ * counted as a dispatch: the statements after it take the transaction for
+ * one that reached the segments, the way they did when that read began
+ * the transactions there */
+static bool dtx_xact_counted = false;
 
 /* Whether a query of this backend is inside the gate already: a query
  * inside the gate enters again without waiting, the way a second shared
@@ -190,6 +202,15 @@ static int	gp_connections_ready(GpSegment **segments,
 								 GpConnection ***entries, int only);
 static PGresult **gp_dispatch_wait(GpConnection **entries, int nsegments,
 								   char **commands);
+static void	gp_settings_collect(StringInfo settings);
+static const char *gp_xact_begin(void);
+/* The BEGIN of a transaction of the coordinator on a segment, with the
+ * statement that takes its snapshot */
+static char *gp_xact_begin_str(void);
+
+static char *gp_settings_command(const GpConnection *entry,
+							  StringInfo wanted);
+static void	gp_settings_remember(GpConnection *entry, const StringInfo settings);
 static GpConnection *gp_connection_try_open(const GpSegment *segment,
 								   const char **message);
 static GpConnection *gp_connection_open(const GpSegment *segment);
@@ -280,6 +301,7 @@ gp_connections_finish(const char *command, int which)
 			res = libpqsrv_get_result_last(entry->conn, wait_event_result);
 		entry->busy = false;
 		entry->in_xact = false;
+		entry->xact_pin = false;
 		entry->prepared = false;
 		entry->one_phase = false;
 
@@ -327,6 +349,58 @@ gp_connections_finish(const char *command, int which)
  * A segment that cannot fails the commit, and the abort rolls back the
  * prepared ones.
  */
+/*
+ * The transactions that the BEGIN of the coordinator started and nothing
+ * wrote on roll back before the coordinator commits: they keep a snapshot
+ * and have nothing to commit, so they need no prepare and no gate
+ */
+static void
+gp_xact_pins_rollback(void)
+{
+	HASH_SEQ_STATUS status;
+	GpConnection *entry;
+
+	if (connections == NULL)
+		return;
+
+	hash_seq_init(&status, connections);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (!entry->in_xact || !entry->xact_pin)
+			continue;
+		if (PQstatus(entry->conn) != CONNECTION_OK)
+		{
+			entry->in_xact = false;
+			continue;
+		}
+		entry->busy = PQsendQuery(entry->conn, "ROLLBACK");
+		if (!entry->busy)
+		{
+			entry->in_xact = false;
+			gp_connection_close(entry);
+		}
+	}
+
+	hash_seq_init(&status, connections);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		PGresult   *res;
+
+		if (!entry->xact_pin || !entry->busy)
+			continue;
+		res = libpqsrv_get_result_last(entry->conn, wait_event_result);
+		entry->busy = false;
+		entry->in_xact = false;
+		entry->xact_pin = false;
+
+		/* The settings a rolled back transaction got are gone with it */
+		entry->settings_len = -1;
+		if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
+			gp_connection_close(entry);
+		PQclear(res);
+	}
+}
+
 static void
 gp_connections_prepare(void)
 {
@@ -342,6 +416,7 @@ gp_connections_prepare(void)
 	if (connections == NULL)
 		return;
 
+	gp_xact_pins_rollback();
 	segments = palloc_array(GpSegment, hash_get_num_entries(connections));
 	entries = palloc_array(GpConnection *, hash_get_num_entries(connections));
 	hash_seq_init(&status, connections);
@@ -744,9 +819,11 @@ gp_pins_end(const char *command)
 
 /* The snapshots the connections keep, as the map the readers of a pull
  * import.  The transaction of a pin keeps its snapshot, so the export
- * names the state the statement pinned whatever a commit did since */
+ * names the state the statement pinned whatever a commit did since.  The
+ * transactions of a transaction snapshot keep theirs as well: with xact
+ * set, the map names the state of the BEGIN of the coordinator */
 static GpSnapshots *
-gp_pins_export(void)
+gp_pins_export(bool xact)
 {
 	HASH_SEQ_STATUS status;
 	GpConnection *entry;
@@ -768,7 +845,7 @@ gp_pins_export(void)
 		hash_seq_init(&status, connections);
 		while ((entry = hash_seq_search(&status)) != NULL)
 		{
-			if (!entry->pinned)
+			if (xact ? !entry->in_xact : !entry->pinned)
 				continue;
 			segments[n].segment_id = entry->segment_id;
 			segments[n].port = entry->port;
@@ -781,8 +858,10 @@ gp_pins_export(void)
 	if (n == 0)
 		ereport(ERROR,
 				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				errmsg("the statement keeps no snapshot on the segments"));
+				errmsg("%s keeps no snapshot on the segments",
+					   xact ? "the transaction" : "the statement"));
 	results = gp_dispatch(segments, entries, n, commands,
+						  xact ? "exporting the snapshots of the transaction" :
 						  "exporting the snapshots of the statement");
 
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
@@ -874,6 +953,102 @@ gp_dtx_statement_pin(GpDtxStatement *statement)
 }
 
 /*
+ * Pin the state of the cluster for a transaction with a transaction
+ * snapshot, and leave the gate.  The connections of the session start a
+ * transaction of that isolation on every segment while the BEGIN of the
+ * coordinator is a reader of the gate, and the first statement of each
+ * takes its snapshot; the coordinator takes its own snapshot there too.
+ * The transactions stay open to the end of the coordinator's, so every
+ * statement of the transaction reads the state of its BEGIN, and a
+ * transaction that only reads, or waits between its statements, holds
+ * back no commit and no statement of another session
+ */
+static void
+gp_dtx_xact_pin(void)
+{
+	GpSegment  *segments;
+	GpConnection **entries;
+	char	  **commands;
+	char	  **settings;
+	PGresult  **results;
+	StringInfoData wanted;
+	int			nsegments;
+	int			n = 0;
+
+	/*
+	 * A segment that does not answer stays out of the pin: a statement that
+	 * reads none of its rows goes on, and one that reads them fails where
+	 * it connects to it
+	 */
+	initStringInfo(&wanted);
+	gp_settings_collect(&wanted);
+	nsegments = gp_segments_get(&segments);
+	entries = palloc_array(GpConnection *, Max(nsegments, 1));
+	commands = palloc_array(char *, Max(nsegments, 1));
+	settings = palloc0_array(char *, Max(nsegments, 1));
+	for (int i = 0; i < nsegments; i++)
+	{
+		GpConnection *entry;
+		const char *message;
+
+		entry = gp_connection_try_open(&segments[i], &message);
+		if (entry == NULL)
+			continue;
+		entries[n] = entry;
+		commands[n] = NULL;
+		settings[n] = entry->in_xact ? NULL :
+			gp_settings_command(entry, &wanted);
+		n++;
+	}
+
+	/*
+	 * The settings of the session go in commands of their own: a BEGIN that
+	 * names an isolation level must come before any query of its
+	 * transaction
+	 */
+	results = gp_dispatch_wait(entries, n, settings);
+	for (int i = 0; i < n; i++)
+	{
+		if (settings[i] == NULL)
+			continue;
+		if (results[i] != NULL && PQresultStatus(results[i]) == PGRES_TUPLES_OK)
+			gp_settings_remember(entries[i], &wanted);
+		PQclear(results[i]);
+	}
+
+	for (int i = 0; i < n; i++)
+	{
+		if (entries[i]->in_xact)
+			continue;
+		commands[i] = gp_xact_begin_str();
+		entries[i]->in_xact = true;
+	}
+	results = gp_dispatch_wait(entries, n, commands);
+	for (int i = 0; i < n; i++)
+	{
+		ExecStatusType status = results[i] != NULL ? PQresultStatus(results[i]) : PGRES_FATAL_ERROR;
+		bool		ok = commands[i] == NULL ? results[i] == NULL :
+		status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK;
+
+		/*
+		 * A segment whose transaction did not start reads nothing of the
+		 * transaction, as one that is down
+		 */
+		if (!ok)
+		{
+			entries[i]->in_xact = false;
+			gp_connection_close(entries[i]);
+		}
+		else
+			entries[i]->xact_pin = true;
+		PQclear(results[i]);
+	}
+
+	/* The coordinator reads the state of its BEGIN from its first statement on */
+	(void) GetTransactionSnapshot();
+}
+
+/*
  * A statement that writes to the segments needs their connections out of
  * the transactions of the pin.  The statement that pinned goes back into
  * the gate for the reads it still makes: they come from a state at or
@@ -915,11 +1090,18 @@ gp_dtx_statement_start(EState *estate)
 
 	if (gp_dtx_statement_find(estate) != NULL || dtx_pin_owner != NULL)
 		return;
-	gp_dtx_read_enter();
+
+	/*
+	 * The statements of a transaction with a transaction snapshot read the
+	 * transactions its BEGIN keeps: they need the gate no more than a
+	 * statement that pinned
+	 */
+	if (!dtx_xact_pinned)
+		gp_dtx_read_enter();
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
 	statement = palloc0(sizeof(*statement));
 	statement->estate = estate;
-	statement->inside = true;
+	statement->inside = !dtx_xact_pinned;
 	dtx_statements = lappend(dtx_statements, statement);
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -956,8 +1138,9 @@ gp_dtx_statement_coordinator(void)
 
 /*
  * The snapshots of all autonomous readers of this statement, if they can
- * open.  A pinned statement exports the snapshots its connections keep;
- * the others open a holder on every segment
+ * open.  A pinned statement exports the snapshots its connections keep,
+ * and a statement of a transaction with a transaction snapshot the
+ * snapshots of its BEGIN; the others open a holder on every segment
  */
 GpSnapshots *
 gp_dtx_statement_snapshots(EState *estate)
@@ -969,7 +1152,8 @@ gp_dtx_statement_snapshots(EState *estate)
 	if (statement == NULL)
 		return NULL;
 	if (statement->snapshots == NULL)
-		statement->snapshots = statement->pinned ? gp_pins_export() :
+		statement->snapshots = statement->pinned ? gp_pins_export(false) :
+			dtx_xact_pinned ? gp_pins_export(true) :
 			gp_snapshots_open();
 	return statement->snapshots;
 }
@@ -1058,29 +1242,42 @@ gp_dtx_statements_clear(bool keep_pin)
 	}
 }
 
-/* A transaction snapshot needs commit exclusion from its explicit BEGIN */
+/*
+ * A transaction with a transaction snapshot pins the state of the cluster
+ * at its explicit BEGIN and leaves the gate at once.  A transaction that
+ * is not a block cannot: distributed access in one is refused below
+ */
 void
 gp_dtx_xact_snapshot(void)
 {
-	if (!IsolationUsesXactSnapshot() || dtx_xact_held)
+	if (!IsolationUsesXactSnapshot() || dtx_xact_pinned ||
+		gp_role != GP_ROLE_COORDINATOR)
 		return;
 	gp_dtx_read_enter();
-	dtx_xact_held = true;
+	PG_TRY();
+	{
+		gp_dtx_xact_pin();
+	}
+	PG_CATCH();
+	{
+		gp_dtx_read_exit();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	dtx_xact_pinned = true;
+	gp_dtx_read_exit();
 }
 
 static void
 gp_dtx_xact_release(void)
 {
-	if (!dtx_xact_held)
-		return;
-	gp_dtx_read_exit();
-	dtx_xact_held = false;
+	dtx_xact_pinned = false;
 }
 
 static void
 gp_dtx_require_xact_snapshot(void)
 {
-	if (IsolationUsesXactSnapshot() && !dtx_xact_held)
+	if (IsolationUsesXactSnapshot() && !dtx_xact_pinned)
 		ereport(ERROR,
 				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				errmsg("distributed access in a transaction with a transaction snapshot requires an explicit BEGIN"),
@@ -1190,13 +1387,8 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 		copy_nsegments = 0;
 		gp_dtx_statements_exit(false);
 		gp_dtx_statements_clear(false);
-		if (dtx_xact_held)
-		{
-			/* The abort releases no lock of the gate: the snapshot the
-			 * explicit BEGIN took leaves through the gate itself */
-			gp_dtx_read_exit();
-			dtx_xact_held = false;
-		}
+		dtx_xact_pinned = false;
+		dtx_xact_counted = false;
 		dtx_gate_inside = 0;
 	}
 }
@@ -1863,6 +2055,12 @@ gp_xact_begin(void)
 	return "BEGIN";
 }
 
+static char *
+gp_xact_begin_str(void)
+{
+	return psprintf("%s; SELECT 1", gp_xact_begin());
+}
+
 /*
  * Send a command in the transaction of the coordinator, and set the number
  * of the rows the segments changed, as the command tags of them say
@@ -1895,6 +2093,7 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 			commands[i] = entries[i]->in_xact ? unconstify(char *, sql) :
 				psprintf("%s; %s", gp_xact_begin(), sql);
 		entries[i]->in_xact = true;
+		entries[i]->xact_pin = false;
 	}
 	ndispatched++;
 
@@ -1933,6 +2132,7 @@ gp_copy_open(const char *sql, int only, GpSegment **segments)
 	{
 		commands[i] = entries[i]->in_xact ? NULL : unconstify(char *, gp_xact_begin());
 		entries[i]->in_xact = true;
+		entries[i]->xact_pin = false;
 	}
 	ndispatched++;
 	results = gp_dispatch(*segments, entries, nsegments, commands, NULL);
@@ -2084,6 +2284,18 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
 				commands[i] = NULL;
 				continue;
 			}
+
+			/*
+			 * The transactions began at the BEGIN of the coordinator: a
+			 * segment without one was down or came back since, and reads
+			 * another state than the transaction
+			 */
+			if (dtx_xact_pinned)
+				ereport(ERROR,
+						errcode(ERRCODE_CONNECTION_FAILURE),
+						errmsg("segment %d has no snapshot of the transaction",
+							   query->segments[i].segment_id),
+						errhint("The segment was down at the BEGIN of the transaction, or came back after it. Run the transaction again."));
 			commands[i] = unconstify(char *, gp_xact_begin());
 			entries[i]->in_xact = true;
 			begin = true;
@@ -2095,6 +2307,14 @@ gp_query_start(const char *sql, int only, GpSnapshots *snapshots,
 			ndispatched++;
 			for (int i = 0; i < query->nsegments; i++)
 				PQclear(results[i]);
+		}
+		else if (dtx_xact_pinned && !dtx_xact_counted)
+		{
+			/* The statements after this read take the transaction for one
+			 * that reached the segments, as when this read began their
+			 * transactions */
+			ndispatched++;
+			dtx_xact_counted = true;
 		}
 	}
 

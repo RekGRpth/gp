@@ -157,27 +157,26 @@ SELECT count(*) FROM d WHERE a > 1000;
 COMMIT}), 10, 'including those of COPY');
 is(run('SELECT count(*) FROM d WHERE a > 1000'), 10, 'and after a commit');
 
-# An explicit repeatable-read transaction excludes distributed commits from
-# BEGIN to PRE_COMMIT, so local and remote snapshots cannot drift apart
-sub insert_blocked
+# An explicit repeatable-read transaction takes its snapshots at BEGIN and
+# leaves the gate of the distributed snapshot at once: a commit beside it
+# answers, and no statement of the transaction sees it
+sub insert_beside
 {
 	my ($value) = @_;
 	my $writer = $coordinator->background_psql('postgres', on_error_stop => 1);
 
 	$writer->query_until(qr/start/,
-		"\\echo start\nINSERT INTO d (a) VALUES ($value);\n");
-	$coordinator->poll_query_until('postgres',
-		"SELECT count(*) = 1 FROM pg_stat_activity
-		 WHERE wait_event = 'GpDtxGate' AND backend_type = 'client backend'")
-	  or die 'the writer does not wait for the repeatable read';
+		"\\echo start\nINSERT INTO d (a) VALUES ($value);\n\\echo written\n");
+	$writer->query_until(qr/written/, '');
 	return $writer;
 }
 
 my $repeatable = $coordinator->background_psql('postgres', on_error_stop => 1);
 $repeatable->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
 is($repeatable->query_safe('SELECT count(*) FROM d'), 510,
-	'a repeatable read takes its first snapshot');
-my $writer = insert_blocked(2000);
+	'a repeatable read takes its snapshot');
+my $writer = insert_beside(2000);
+is(run('SELECT count(*) FROM d'), 511, 'a commit lands beside an open repeatable read');
 is($repeatable->query_safe('SELECT count(*) FROM d'), 510,
 	'a later commit is invisible in the same repeatable read');
 $repeatable->query_safe('ROLLBACK');
@@ -186,7 +185,9 @@ run('DELETE FROM d WHERE a = 2000');
 
 $repeatable->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
 $repeatable->query_safe('INSERT INTO d (a) VALUES (2000)');
-$writer = insert_blocked(2001);
+$writer = insert_beside(2001);
+is(run('SELECT count(*) FROM d WHERE a >= 2000'), 1,
+	'a commit lands beside a repeatable read that wrote');
 is($repeatable->query_safe('SELECT count(*) FROM d WHERE a >= 2000'), 1,
 	'a transaction that wrote first keeps its isolation level');
 $repeatable->query_safe('ROLLBACK');
@@ -195,10 +196,10 @@ run('DELETE FROM d WHERE a >= 2000');
 
 $repeatable->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
 is($repeatable->query_safe('SELECT count(*) FROM r'), 500,
-	'a local statement takes the coordinator snapshot first');
-$writer = insert_blocked(2000);
+	'a local statement sees the tables of the coordinator');
+$writer = insert_beside(2000);
 is($repeatable->query_safe('SELECT count(*) FROM d WHERE a = 2000'), 0,
-	'a later distributed read uses that same cluster state');
+	'a later distributed read uses the state of the BEGIN');
 $repeatable->query_safe('ROLLBACK');
 $writer->quit;
 run('DELETE FROM d WHERE a = 2000');
