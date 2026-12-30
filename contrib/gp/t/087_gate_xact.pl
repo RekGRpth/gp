@@ -110,6 +110,53 @@ eval { run("SET default_transaction_isolation = 'repeatable read'; SELECT count(
 like($@, qr/ERROR:  distributed access in a transaction with a transaction snapshot requires an explicit BEGIN/,
 	'a transaction without a block is refused as before');
 
+# The transactions of the BEGIN export their snapshots for a motion.
+# PostgreSQL refuses to prepare a transaction that exported a snapshot, so
+# the writes of the transaction go to new transactions that import what
+# the old ones exported.  The load of x into w moves its rows
+run('CREATE TABLE x (a int, c int)');
+run("SELECT gp.distribute('x', ARRAY['a'])");
+run('INSERT INTO x SELECT g, g FROM generate_series(1, 300) g');
+like(run('EXPLAIN (COSTS OFF) INSERT INTO w SELECT a, c FROM x'), qr/Motion/,
+	'the load of a table into a table of another distribution moves its rows');
+run('TRUNCATE w');
+is(run('BEGIN ISOLATION LEVEL REPEATABLE READ;'
+	. 'INSERT INTO w SELECT a, c FROM x;'
+	. 'SELECT count(*) FROM w;'
+	. 'COMMIT;'), '300',
+	'a load that moves rows starts a transaction with a transaction snapshot and commits');
+is(run('SELECT count(*) FROM w'), 300, 'and its rows are there');
+
+# A read that moves rows, then a write
+my $before = run('SELECT count(*) FROM t JOIN w ON t.a = w.a');
+is(run('BEGIN ISOLATION LEVEL REPEATABLE READ;'
+	. 'SELECT count(*) FROM t JOIN w ON t.a = w.a;'
+	. 'INSERT INTO w VALUES (5000, 5000);'
+	. 'UPDATE w SET a = 6000 WHERE c = 5000;'
+	. 'SELECT count(*) FROM w WHERE a = 6000;'
+	. 'COMMIT;'), "$before\n1",
+	'a transaction with a transaction snapshot writes after a read that moves rows');
+is(run('SELECT count(*) FROM w WHERE a = 6000'), 1, 'and commits the rows');
+
+# A read that moves rows after the write, in a repeatable read and in a
+# serializable transaction: both read the state of the BEGIN
+is(run('BEGIN ISOLATION LEVEL REPEATABLE READ;'
+	. 'SELECT count(*) FROM t JOIN w ON t.a = w.a;'
+	. 'INSERT INTO w VALUES (8000, 8000);'
+	. 'SELECT count(*) FROM t JOIN w ON t.a = w.a;'
+	. 'COMMIT;'), "$before\n$before",
+	'a read that moves rows comes after the write and reads the state of the BEGIN');
+is(run('BEGIN ISOLATION LEVEL SERIALIZABLE;'
+	. 'SELECT count(*) FROM t JOIN w ON t.a = w.a;'
+	. 'INSERT INTO w SELECT a + 7000, c FROM x WHERE a <= 10;'
+	. 'DELETE FROM w WHERE a = 6000;'
+	. 'SELECT count(*) FROM w;'
+	. 'COMMIT;'), "$before\n311", 'a serializable transaction writes after a read that moves rows');
+is(run('SELECT count(*) FROM w'), 311, 'and commits its rows');
+is(open_transactions(), '0 0 0', 'no transaction of them stays open on a segment');
+is(join(' ', map { $_->safe_psql('postgres', 'SELECT count(*) FROM pg_prepared_xacts') }
+		  @segments), '0 0 0', 'and none stays prepared');
+
 $_->stop foreach (@segments, $coordinator);
 
 done_testing();
