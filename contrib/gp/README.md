@@ -200,6 +200,13 @@ keeps the lock for the reads it still makes.  A parallel plan changes
 nothing: the paths that read the segments are not parallel safe, so its
 leader pins and its workers read nothing there.
 
+An `INSERT … SELECT` whose rows move between the segments leaves the lock
+the same way when no statement of its transaction wrote before it. The
+segments start a transaction with the snapshots of the load and nothing
+else, the load leaves the lock before its own command runs, and every
+reader of the load reads through these snapshots. In a transaction that
+wrote before, the load runs as one command and keeps the lock to its end.
+
 A transaction with a transaction snapshot, `REPEATABLE READ` or
 `SERIALIZABLE`, pins the state of the cluster at its explicit `BEGIN` the
 same way.  The connections of its session start a transaction of that
