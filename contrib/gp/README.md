@@ -214,6 +214,14 @@ coordinator commits, the transactions that nothing wrote on roll back: a
 transaction that only read has nothing to commit, so it takes neither a
 prepare nor the lock.
 
+A motion makes these transactions export their snapshots for the readers
+that move rows. PostgreSQL refuses to prepare a transaction that exported
+a snapshot, so from then on they read only. The first write of the
+transaction opens a new transaction on every segment, which imports the
+snapshot that the old one exported, and the new one takes the writes. The
+old transactions stay open to the end, for the motions that come later,
+and roll back with it.
+
 A transaction that wrote one segment alone ends with a plain `COMMIT`
 there, with no prepared transaction: a segment lost in that moment rolls
 back rather than stay prepared, and the coordinator warns that its rows

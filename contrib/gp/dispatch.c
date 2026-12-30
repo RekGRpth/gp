@@ -148,6 +148,21 @@ static bool dtx_xact_pinned = false;
  * the transactions there */
 static bool dtx_xact_counted = false;
 
+/* Whether a motion exported the snapshots of the transactions that the BEGIN
+ * of the coordinator started: from then on those transactions read only, and
+ * a write goes to new ones */
+static bool dtx_xact_exported = false;
+
+/*
+ * Copies of the connections that the BEGIN of the coordinator started and a
+ * motion made export.  PostgreSQL refuses to prepare a transaction that
+ * exported a snapshot, so these transactions write nothing and live to the
+ * end of the transaction of the coordinator: the motions that come later
+ * import what they exported.  They live in TopMemoryContext until the end of
+ * the transaction
+ */
+static List *dtx_xact_keepers = NIL;
+
 /* Whether a query of this backend is inside the gate already: a query
  * inside the gate enters again without waiting, the way a second shared
  * lock of the old gate did */
@@ -207,6 +222,13 @@ static const char *gp_xact_begin(void);
 /* The BEGIN of a transaction of the coordinator on a segment, with the
  * statement that takes its snapshot */
 static char *gp_xact_begin_str(void);
+static PGconn *gp_connect_segment(const GpSegment *segment,
+								  const char **message);
+static void gp_xact_writers(void);
+static void gp_xact_keepers_free(void);
+static void gp_dispatch_check(const GpSegment *segments, GpConnection **entries,
+						  int nsegments, char **commands,
+						  PGresult **results, const char *what, int elevel);
 
 static char *gp_settings_command(const GpConnection *entry,
 							  StringInfo wanted);
@@ -833,9 +855,11 @@ gp_pins_export(bool xact)
 	PGresult  **results;
 	GpSnapshots *snapshots;
 	MemoryContext oldcontext;
+	ListCell   *lc;
 	int			n = 0;
 
 	n = connections != NULL ? hash_get_num_entries(connections) : 0;
+	n += list_length(dtx_xact_keepers);
 	entries = palloc_array(GpConnection *, Max(n, 1));
 	segments = palloc_array(GpSegment, Max(n, 1));
 	commands = palloc_array(char *, Max(n, 1));
@@ -845,7 +869,8 @@ gp_pins_export(bool xact)
 		hash_seq_init(&status, connections);
 		while ((entry = hash_seq_search(&status)) != NULL)
 		{
-			if (xact ? !entry->in_xact : !entry->pinned)
+			/* A transaction that writes exports nothing: see gp_xact_writers() */
+			if (xact ? !entry->xact_pin : !entry->pinned)
 				continue;
 			segments[n].segment_id = entry->segment_id;
 			segments[n].port = entry->port;
@@ -855,6 +880,22 @@ gp_pins_export(bool xact)
 			n++;
 		}
 	}
+	foreach(lc, dtx_xact_keepers)
+	{
+		entry = lfirst(lc);
+		if (PQstatus(entry->conn) != CONNECTION_OK)
+			ereport(ERROR,
+					errcode(ERRCODE_CONNECTION_FAILURE),
+					errmsg("segment %d has lost the snapshot of the transaction",
+							   entry->segment_id),
+					errhint("The segment went down after the BEGIN of the transaction. Run the transaction again."));
+		segments[n].segment_id = entry->segment_id;
+		segments[n].port = entry->port;
+		strlcpy(segments[n].host, entry->host, sizeof(segments[n].host));
+		entries[n] = entry;
+		commands[n] = "SELECT pg_export_snapshot()";
+		n++;
+	}
 	if (n == 0)
 		ereport(ERROR,
 				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -863,6 +904,8 @@ gp_pins_export(bool xact)
 	results = gp_dispatch(segments, entries, n, commands,
 						  xact ? "exporting the snapshots of the transaction" :
 						  "exporting the snapshots of the statement");
+	if (xact)
+		dtx_xact_exported = true;
 
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
 	snapshots = palloc0(sizeof(*snapshots));
@@ -1046,6 +1089,168 @@ gp_dtx_xact_pin(void)
 
 	/* The coordinator reads the state of its BEGIN from its first statement on */
 	(void) GetTransactionSnapshot();
+}
+
+/*
+ * The connections of the session are about to write, and a motion exported
+ * the snapshots of the transactions that the BEGIN of the coordinator
+ * started.  PostgreSQL refuses to prepare a transaction that exported a
+ * snapshot, so those transactions read only from now on.  Each keeps its
+ * export alive to the end of the transaction of the coordinator, for the
+ * motions that come later, and a new transaction takes the writes of its
+ * segment.  The new one gets the settings of the session and imports the
+ * snapshot that the old one exported, so it reads the state of the BEGIN of
+ * the coordinator as the old one does
+ */
+static void
+gp_xact_writers(void)
+{
+	HASH_SEQ_STATUS status;
+	GpSegment  *segments;
+	GpConnection *entry;
+	GpConnection **entries;
+	PGconn     **fresh;
+	char      **names;
+	char      **commands;
+	PGresult  **results;
+	StringInfoData wanted;
+	MemoryContext oldcontext;
+	int			n;
+
+	if (!dtx_xact_exported || dtx_xact_keepers != NIL)
+		return;
+
+	/* A segment whose transaction broke has no state of the BEGIN to give */
+	n = hash_get_num_entries(connections);
+	entries = palloc_array(GpConnection *, n);
+	segments = palloc_array(GpSegment, n);
+	commands = palloc_array(char *, n);
+	n = 0;
+	hash_seq_init(&status, connections);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (!entry->xact_pin)
+			continue;
+		if (PQstatus(entry->conn) != CONNECTION_OK)
+			ereport(ERROR,
+					errcode(ERRCODE_CONNECTION_FAILURE),
+					errmsg("segment %d has lost the snapshot of the transaction",
+							   entry->segment_id),
+					errhint("The segment went down after the BEGIN of the transaction. Run the transaction again."));
+		segments[n].segment_id = entry->segment_id;
+		segments[n].port = entry->port;
+		strlcpy(segments[n].host, entry->host, sizeof(segments[n].host));
+		entries[n] = entry;
+		commands[n] = "SELECT pg_export_snapshot()";
+		n++;
+	}
+	if (n == 0)
+	{
+		dtx_xact_exported = false;
+		return;
+	}
+	results = gp_dispatch(segments, entries, n, commands,
+						  "exporting the snapshots of the transaction");
+	names = palloc_array(char *, n);
+	for (int i = 0; i < n; i++)
+	{
+		names[i] = pstrdup(PQgetvalue(results[i], 0, 0));
+		PQclear(results[i]);
+	}
+
+	fresh = palloc0_array(PGconn *, n);
+	for (int i = 0; i < n; i++)
+	{
+		const char *message;
+
+		fresh[i] = gp_connect_segment(&segments[i], &message);
+		if (fresh[i] == NULL)
+		{
+			for (int j = 0; j < i; j++)
+				libpqsrv_disconnect(fresh[j]);
+			ereport(ERROR,
+						errcode(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION),
+						errmsg("could not connect to segment %d at %s:%d",
+								   segments[i].segment_id, segments[i].host,
+								   segments[i].port),
+						errdetail_internal("%s", message));
+		}
+	}
+
+	/*
+	 * From here the old transactions live in the list of the keepers, which
+	 * the end of the transaction closes, an abort included
+	 */
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	for (int i = 0; i < n; i++)
+	{
+		GpConnection *keeper = palloc_object(GpConnection);
+
+		*keeper = *entries[i];
+		keeper->busy = false;
+		dtx_xact_keepers = lappend(dtx_xact_keepers, keeper);
+
+		entries[i]->conn = fresh[i];
+		entries[i]->settings = NULL;
+		entries[i]->settings_len = 0;
+	}
+	MemoryContextSwitchTo(oldcontext);
+
+	/* The settings go before the BEGIN, which must start the transaction */
+	initStringInfo(&wanted);
+	gp_settings_collect(&wanted);
+	for (int i = 0; i < n; i++)
+		commands[i] = gp_settings_command(entries[i], &wanted);
+	results = gp_dispatch_wait(entries, n, commands);
+	for (int i = 0; i < n; i++)
+	{
+		if (commands[i] != NULL && results[i] != NULL &&
+			PQresultStatus(results[i]) == PGRES_TUPLES_OK)
+			gp_settings_remember(entries[i], &wanted);
+		PQclear(results[i]);
+	}
+
+	for (int i = 0; i < n; i++)
+	{
+		entries[i]->in_xact = true;
+		entries[i]->xact_pin = false;
+		commands[i] = psprintf("%s; SET TRANSACTION SNAPSHOT %s",
+							   gp_xact_begin(),
+							   quote_literal_cstr(names[i]));
+	}
+	results = gp_dispatch_wait(entries, n, commands);
+	gp_dispatch_check(segments, entries, n, commands, results,
+					  "importing the snapshot of the transaction", ERROR);
+	for (int i = 0; i < n; i++)
+		PQclear(results[i]);
+}
+
+/*
+ * The transactions that a motion made export end with the transaction of the
+ * coordinator.  They read only, so they roll back whatever it did
+ */
+static void
+gp_xact_keepers_free(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, dtx_xact_keepers)
+	{
+		GpConnection *keeper = lfirst(lc);
+		PGresult   *res = NULL;
+
+		if (PQstatus(keeper->conn) == CONNECTION_OK &&
+			PQsendQuery(keeper->conn, "ROLLBACK"))
+			res = libpqsrv_get_result_last(keeper->conn, wait_event_result);
+		PQclear(res);
+		libpqsrv_disconnect(keeper->conn);
+		if (keeper->settings != NULL)
+			pfree(keeper->settings);
+		pfree(keeper);
+	}
+	list_free(dtx_xact_keepers);
+	dtx_xact_keepers = NIL;
+	dtx_xact_exported = false;
 }
 
 /*
@@ -1387,9 +1592,11 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 		copy_nsegments = 0;
 		gp_dtx_statements_exit(false);
 		gp_dtx_statements_clear(false);
+		gp_xact_keepers_free();
 		dtx_xact_pinned = false;
 		dtx_xact_counted = false;
 		dtx_gate_inside = 0;
+
 	}
 }
 
@@ -1517,6 +1724,40 @@ gp_net_options(const char **keywords, const char **values, int n)
 	return n;
 }
 
+/* A new connection to a segment, as the session user.  NULL, with the
+ * message of the failure, where the segment does not answer */
+static PGconn *
+gp_connect_segment(const GpSegment *segment, const char **message)
+{
+	const char *keywords[6 + GP_NET_OPTIONS + 1] = {"host", "port", "dbname",
+		"user", "application_name", "client_encoding"};
+	const char *values[6 + GP_NET_OPTIONS];
+	char		port[12];
+	PGconn	   *conn;
+
+	snprintf(port, sizeof(port), "%d", segment->port);
+	values[0] = segment->host;
+	values[1] = port;
+	values[2] = get_database_name(MyDatabaseId);
+	values[3] = GetConfigOptionResetString("session_authorization");
+	values[4] = "gp coordinator";
+	values[5] = GetDatabaseEncodingName();
+	keywords[gp_net_options(keywords, values, 6)] = NULL;
+
+	conn = libpqsrv_connect_params_start(keywords, values, false);
+	if (conn != NULL)
+		PQsetNoticeReceiver(conn, libpqsrv_notice_receiver,
+							"received message from a segment");
+	libpqsrv_connect_complete(conn, wait_event_connect);
+	if (PQstatus(conn) != CONNECTION_OK)
+	{
+		*message = pchomp(PQerrorMessage(conn));
+		libpqsrv_disconnect(conn);
+		return NULL;
+	}
+	return conn;
+}
+
 /*
  * The connection of the session to a segment, opened if there is none or
  * the one there is cannot be used.  NULL, with the message of the
@@ -1525,10 +1766,6 @@ gp_net_options(const char **keywords, const char **values, int n)
 static GpConnection *
 gp_connection_try_open(const GpSegment *segment, const char **message)
 {
-	const char *keywords[6 + GP_NET_OPTIONS + 1] = {"host", "port", "dbname",
-	"user", "application_name", "client_encoding"};
-	const char *values[6 + GP_NET_OPTIONS];
-	char		port[12];
 	GpConnection *entry;
 	PGconn	   *conn;
 
@@ -1540,7 +1777,7 @@ gp_connection_try_open(const GpSegment *segment, const char **message)
 		ctl.keysize = sizeof(int);
 		ctl.entrysize = sizeof(GpConnection);
 		connections = hash_create("gp connections", 16, &ctl,
-								  HASH_ELEM | HASH_BLOBS);
+							  HASH_ELEM | HASH_BLOBS);
 		wait_event_connect = WaitEventExtensionNew("GpConnect");
 		wait_event_result = WaitEventExtensionNew("GpResult");
 	}
@@ -1563,26 +1800,9 @@ gp_connection_try_open(const GpSegment *segment, const char **message)
 		gp_connection_close(entry);
 	}
 
-	snprintf(port, sizeof(port), "%d", segment->port);
-	values[0] = segment->host;
-	values[1] = port;
-	values[2] = get_database_name(MyDatabaseId);
-	values[3] = GetConfigOptionResetString("session_authorization");
-	values[4] = "gp coordinator";
-	values[5] = GetDatabaseEncodingName();
-	keywords[gp_net_options(keywords, values, 6)] = NULL;
-
-	conn = libpqsrv_connect_params_start(keywords, values, false);
-	if (conn != NULL)
-		PQsetNoticeReceiver(conn, libpqsrv_notice_receiver,
-							"received message from a segment");
-	libpqsrv_connect_complete(conn, wait_event_connect);
-	if (PQstatus(conn) != CONNECTION_OK)
-	{
-		*message = pchomp(PQerrorMessage(conn));
-		libpqsrv_disconnect(conn);
+	conn = gp_connect_segment(segment, message);
+	if (conn == NULL)
 		return NULL;
-	}
 
 	entry = hash_search(connections, &segment->segment_id, HASH_ENTER, NULL);
 	strlcpy(entry->host, segment->host, sizeof(entry->host));
@@ -2080,6 +2300,7 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 	if (user_dml)
 		gp_dtx_require_xact_snapshot();
 	gp_pins_yield();
+	gp_xact_writers();
 	nsegments = gp_connections_ready(&segments, &entries, 0);
 	commands = palloc_array(char *, nsegments);
 	results = palloc0_array(PGresult *, nsegments);
@@ -2126,6 +2347,7 @@ gp_copy_open(const char *sql, int only, GpSegment **segments)
 	gp_dispatches_bump();
 	gp_dtx_require_xact_snapshot();
 	gp_pins_yield();
+	gp_xact_writers();
 	nsegments = gp_connections_ready(segments, &entries, only);
 	commands = palloc_array(char *, nsegments);
 	results = palloc0_array(PGresult *, nsegments);
@@ -2859,6 +3081,7 @@ gp_exec_on_all(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 	gp_pins_yield();
+	gp_xact_writers();
 	nsegments = gp_connections_ready(&segments, &entries, 0);
 
 	commands = palloc_array(char *, nsegments);
