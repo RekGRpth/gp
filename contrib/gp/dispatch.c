@@ -386,7 +386,7 @@ gp_xact_pins_rollback(void)
 	{
 		PGresult   *res;
 
-		if (!entry->xact_pin || !entry->busy)
+		if (!entry->in_xact || !entry->xact_pin || !entry->busy)
 			continue;
 		res = libpqsrv_get_result_last(entry->conn, wait_event_result);
 		entry->busy = false;
@@ -1590,6 +1590,7 @@ gp_connection_try_open(const GpSegment *segment, const char **message)
 	entry->conn = conn;
 	entry->busy = false;
 	entry->pinned = false;
+	entry->xact_pin = false;
 	entry->in_xact = false;
 	entry->prepared = false;
 	entry->one_phase = false;
