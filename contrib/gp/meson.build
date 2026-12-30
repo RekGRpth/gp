@@ -147,6 +147,7 @@ tests += {
       't/084_broadcast_failure.pl',
       't/085_gate_pass.pl',
       't/086_gate_pin.pl',
+      't/087_gate_xact.pl',
     ],
   },
 }

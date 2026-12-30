@@ -196,10 +196,23 @@ query holds back no commit and no statement of another session, and sees
 one state of the cluster from its first row to its last.  A segment that
 does not answer stays out: a query that reads none of its rows goes on.  A
 write of the same transaction ends these transactions first, and the query
-keeps the lock for the reads it still makes.  A query in a transaction
-with a transaction snapshot keeps the lock as well.  A parallel plan
-changes nothing: the paths that read the segments are not parallel safe,
-so its leader pins and its workers read nothing there.
+keeps the lock for the reads it still makes.  A parallel plan changes
+nothing: the paths that read the segments are not parallel safe, so its
+leader pins and its workers read nothing there.
+
+A transaction with a transaction snapshot, `REPEATABLE READ` or
+`SERIALIZABLE`, pins the state of the cluster at its explicit `BEGIN` the
+same way.  The connections of its session start a transaction of that
+isolation on every segment under the lock, the coordinator takes its
+snapshot there, and the lock is left at once.  The transactions stay open
+to the end of the transaction of the coordinator: every statement of it
+reads the state of its `BEGIN`, and a transaction that only reads, or
+waits between its statements, holds back no commit and no statement of
+another session.  The price is one round to every segment at the `BEGIN`,
+and a snapshot that stays open on every segment to the end.  Before the
+coordinator commits, the transactions that nothing wrote on roll back: a
+transaction that only read has nothing to commit, so it takes neither a
+prepare nor the lock.
 
 A transaction that wrote one segment alone ends with a plain `COMMIT`
 there, with no prepared transaction: a segment lost in that moment rolls
@@ -456,11 +469,11 @@ uses their dispatched libpq connections, which belong to the same transaction
 and therefore see its writes.  RLS tables and `SET ROLE`/SECURITY DEFINER use
 that path too, preserving session settings, `session_user` and `current_user`.
 REPEATABLE READ and SERIALIZABLE require an explicit `BEGIN`/`START
-TRANSACTION` (or `SET TRANSACTION`) before distributed access.  From then
-until `PRE_COMMIT`, a shared lock excludes distributed commits, so a local
-coordinator snapshot and the first remote snapshot cannot drift apart; an
-implicit transaction with that isolation is refused instead.  Remote
-transactions use the same isolation level.  Outside a write transaction
+TRANSACTION` (or `SET TRANSACTION`) before distributed access.  That
+`BEGIN` pins the state of the cluster (see "DDL on the segments"), so a
+local snapshot and the remote ones cannot drift apart; an implicit
+transaction with that isolation is refused instead.  Remote transactions
+use the same isolation level.  Outside a write transaction
 the remote scans of one statement read through the transactions that keep
 its snapshots (see "DDL on the segments").  In one, they share a
 commit-exclusion lock until `ExecutorEnd`, so a distributed commit is
