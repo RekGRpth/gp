@@ -57,6 +57,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 #include "utils/tuplestore.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
@@ -144,6 +145,7 @@ gp_gather_load_libpq(GpGatherState *state)
 	GpQuery    *query;
 	PGresult   *res;
 	int			only = 0;
+	Snapshot	coordinator;
 
 	for (int i = 0; i < natts; i++)
 	{
@@ -288,6 +290,13 @@ gp_gather_load_libpq(GpGatherState *state)
 	 * live in the copy of the table here, and the gather reads them the
 	 * way it reads any rows, as datums of the columns of the table
 	 */
+	/*
+	 * The share of the coordinator reads under the snapshot that goes with
+	 * the state the statement pinned, where it pinned one
+	 */
+	coordinator = gp_dtx_statement_coordinator();
+	if (coordinator != NULL)
+		PushActiveSnapshot(coordinator);
 	if (!state->replicated)
 	{
 		GpPolicy	policy;
@@ -356,6 +365,8 @@ gp_gather_load_libpq(GpGatherState *state)
 			(void) gp_local_routing;
 		}
 	}
+	if (coordinator != NULL)
+		PopActiveSnapshot();
 
 	query = gp_query_start(state->sql, only, NULL, NULL);
 	{
@@ -432,7 +443,7 @@ gp_gather_load_libpq(GpGatherState *state)
 static void
 gp_gather_load(GpGatherState *state)
 {
-	gp_dtx_statement_start(state->css.ss.ps.state);
+	gp_dtx_read_start(state->css.ss.ps.state);
 	gp_gather_load_libpq(state);
 }
 
@@ -538,7 +549,7 @@ gp_gather_next(ScanState *ss)
 	GpGatherState *state = (GpGatherState *) ss;
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
 
-	gp_dtx_statement_start(state->css.ss.ps.state);
+	gp_dtx_read_start(state->css.ss.ps.state);
 	if (state->store == NULL && state->stores == NULL)
 		gp_gather_load(state);
 
