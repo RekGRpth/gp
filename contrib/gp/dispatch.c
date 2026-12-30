@@ -1342,6 +1342,29 @@ gp_dtx_statement_coordinator(void)
 }
 
 /*
+ * The statements that opened holders under the gate leave it once all
+ * their readers read through the exports: nothing of theirs takes a
+ * snapshot of its own from then on, so a commit can run.  The holders
+ * stay to the end of the statement and keep the exports alive
+ */
+void
+gp_dtx_holders_leave(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, dtx_statements)
+	{
+		GpDtxStatement *statement = lfirst(lc);
+
+		if (statement->inside && statement->snapshots != NULL)
+		{
+			gp_dtx_read_exit();
+			statement->inside = false;
+		}
+	}
+}
+
+/*
  * The snapshots of all autonomous readers of this statement, if they can
  * open.  A pinned statement exports the snapshots its connections keep,
  * and a statement of a transaction with a transaction snapshot the
@@ -2295,6 +2318,7 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 	int			nsegments;
 	char	  **commands;
 	PGresult  **results;
+	bool		fresh = true;
 
 	gp_dispatches_bump();
 	if (user_dml)
@@ -2314,10 +2338,41 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 		else
 			commands[i] = entries[i]->in_xact ? unconstify(char *, sql) :
 				psprintf("%s; %s", gp_xact_begin(), sql);
+
+		/* Whether this statement begins the transaction of the segment */
+		fresh = fresh && !entries[i]->in_xact;
 		entries[i]->in_xact = true;
 		entries[i]->xact_pin = false;
 	}
 	ndispatched++;
+
+	/*
+	 * A statement whose rows move begins the transactions of the segments
+	 * with the snapshots of the statement and nothing else: the first
+	 * statement of a transaction imports a snapshot, and every reader of
+	 * the statement reads through them from then on.  The gate was needed
+	 * until this moment alone, so the statement leaves it before its own
+	 * command runs, and a load of many rows holds back no commit.  A
+	 * transaction that began before keeps the snapshots its own statements
+	 * took: there the statement runs in one command, as before, and
+	 * stays in the gate to its end
+	 */
+	if (snapshots != NULL && fresh)
+	{
+		char	  **begins = palloc_array(char *, nsegments);
+
+		for (int i = 0; i < nsegments; i++)
+			begins[i] = psprintf(
+				"BEGIN; SELECT gp.attach_statement_snapshots('%s');",
+				snapshots);
+		results = gp_dispatch(segments, entries, nsegments, begins,
+							  "attaching the snapshots of the statement");
+		for (int i = 0; i < nsegments; i++)
+			PQclear(results[i]);
+		gp_dtx_holders_leave();
+		for (int i = 0; i < nsegments; i++)
+			commands[i] = unconstify(char *, sql);
+	}
 
 	results = gp_dispatch(segments, entries, nsegments, commands, NULL);
 	for (int i = 0; i < nsegments; i++)

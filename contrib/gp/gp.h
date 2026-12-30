@@ -252,6 +252,7 @@ extern void gp_dtx_statement_start(EState *estate);
 extern void gp_dtx_read_start(EState *estate);
 extern GpSnapshots *gp_dtx_statement_snapshots(EState *estate);
 extern Snapshot gp_dtx_statement_coordinator(void);
+extern void gp_dtx_holders_leave(void);
 extern void gp_snapshots_free(GpSnapshots *snapshots);
 extern char *gp_snapshots_serialize(GpSnapshots *snapshots);
 extern void gp_dtx_xact_snapshot(void);
