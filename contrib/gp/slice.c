@@ -13025,21 +13025,22 @@ gp_slice_join_share_path(Query *level, GpJoinTable *table, List **path)
  * distinct, a grouping set or a set operation, answers from all the rows
  * of the table, and the share of one segment answers wrong;
  *
- * a derived table of a join of two tables that groups its rows by other
- * columns than the whole key of the table answers each group over every
- * segment, when no condition of the join pairs a plain grouping column
- * of the table with a column of the other table.  The other table comes
- * to the segments whole or by its own hash, and meets the parts of a
- * group there, one by one.
+ * the derived table that owns the table, or a level above it, that groups
+ * its rows by other columns than the whole key of the table answers each
+ * group over every segment, when no condition of the join pairs a plain
+ * grouping column of the table with a column of another table.  The other
+ * table comes to the segments whole or by its own hash, and meets the
+ * parts of a group there, one by one.  In a join of more tables, a level
+ * above the owner of the table that groups its rows brings the groups
+ * together its own way: the machinery of that join places the table
+ * through it, and this check leaves it there.
  *
  * Such a table must move whole instead, and the join answers on one
- * segment or on the coordinator.  A derived table that groups its rows
- * inside a join of more tables keeps the placement that the machinery of
- * that join gives it: this check leaves it there.
+ * segment or on the coordinator.
  */
 static bool
 gp_slice_join_reads_share(Query *original, GpJoinTable *table, List *tables,
-						  List *conds, bool grouped)
+						  List *conds, bool grouped, bool multiway)
 {
 	List	   *path;
 	ListCell   *lc;
@@ -13057,11 +13058,30 @@ gp_slice_join_reads_share(Query *original, GpJoinTable *table, List *tables,
 
 		if (gp_slice_join_level_cuts(level))
 			return false;
-		if (!grouped || !level->hasAggs || level != table->query)
+		/* A level groups its rows with an aggregate or by a GROUP BY alone */
+		if (!grouped || !(level->hasAggs || level->groupClause != NIL))
 			continue;
-		if (gp_slice_join_groups_whole(level, table) ||
-			gp_slice_derived_pairs(table, original, tables, conds) != NIL)
-			continue;
+
+		/*
+		 * The levels above the one that owns the table bring the groups of
+		 * it together their own way: the machinery of the join of more
+		 * tables places the table through them, and this check leaves it
+		 * there
+		 */
+		if (level != table->query)
+			return multiway;
+		{
+			Query	   *container = original;
+			ListCell   *lo;
+
+			/* The level above the owner of the table: its join conditions pair the derived table */
+			foreach(lo, path)
+				if (lnext(path, lo) != NULL)
+					container = lfirst(lo);
+			if (gp_slice_join_groups_whole(level, table) ||
+				gp_slice_derived_pairs(table, container, tables, conds) != NIL)
+				continue;
+		}
 		return false;
 	}
 	return true;
@@ -13171,7 +13191,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 			if (move == stay || move->policy.replicated)
 				continue;
 			if (!gp_slice_join_reads_share(original, stay,
-										   tables, conds, true))
+										   tables, conds, true, false))
 				return false;
 			if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 				return false;
@@ -13308,7 +13328,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 			if (gp_slice_join_rows(original, stay, &rows) &&
 				gp_slice_join_rows(original, move, &other_rows) && rows < other_rows &&
 				gp_slice_join_reads_share(original, lsecond(tables),
-										  tables, conds, true))
+										  tables, conds, true, false))
 			{
 				stay = lsecond(tables);
 				move = linitial(tables);
@@ -13329,7 +13349,7 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 
 		if (!table->policy.replicated && table->depth > 0 &&
 			!gp_slice_join_reads_share(original, table, tables, conds,
-									   table == stay && !multiway))
+									   table == stay, multiway))
 			return false;
 	}
 	switch (jointype)
