@@ -626,6 +626,16 @@ condition the planner pushed into the aggregate's `HAVING` and outputs it
 pruned.  A plan that answers the `ORDER BY` by its own order is left alone,
 and so is a subquery with a limit of its own.
 
+The side that stays is never a table inside a derived table that cuts its
+rows, with a limit, an offset, a window, a distinct, a grouping set or a
+set operation: a segment would cut its share of the table alone, and the
+answer would be wrong. The table of that derived table moves whole, or
+the join leaves the segments. In a join of two tables, the same holds for
+a derived table that groups its rows by other columns than the whole key
+of its table, when no join condition pairs a plain grouping column of the
+derived table with a column of the other table: a segment would answer
+each group from its share alone.
+
 One derived `FROM` level can also be analyzed recursively.  Its base tables
 keep their owning query for Motion, and its output columns can feed a full
 aggregate redistributed by the outer grouping columns.  This supports an

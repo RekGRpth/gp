@@ -149,6 +149,7 @@ tests += {
       't/086_gate_pin.pl',
       't/087_gate_xact.pl',
       't/088_gate_dml.pl',
+      't/089_derived_stay.pl',
     ],
   },
 }

@@ -12916,6 +12916,157 @@ gp_slice_union_rides_distributed(Query *query, List *tables)
 	return false;
 }
 
+/*
+ * Whether a level of a derived table cuts the rows it reads: a limit, a
+ * window, a distinct, a grouping set or a set operation answers from all
+ * the rows of its input, and a segment that holds a share of them alone
+ * answers wrong
+ */
+static bool
+gp_slice_join_level_cuts(Query *level)
+{
+	return level->limitCount != NULL || level->limitOffset != NULL ||
+		level->hasWindowFuncs || level->distinctClause != NIL ||
+		level->groupingSets != NIL || level->setOperations != NULL;
+}
+
+/*
+ * Whether the aggregate of the level that owns the table groups the rows by
+ * the whole key of the table: a group then stands whole on one segment
+ */
+static bool
+gp_slice_join_groups_whole(Query *level, GpJoinTable *table)
+{
+	for (int i = 0; i < table->policy.nkeys; i++)
+	{
+		ListCell   *lc;
+		bool		found = false;
+
+		foreach(lc, level->groupClause)
+		{
+			SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+			TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef,
+													level->targetList);
+
+			if (IsA(tle->expr, Var))
+			{
+				Var		   *var = (Var *) tle->expr;
+
+				if (var->varlevelsup == 0 && var->varno == table->rti &&
+					var->varattno == table->policy.keys[i])
+					found = true;
+			}
+		}
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The levels from the first derived table below the query down to the one
+ * that owns the table.  False when none of them does: a table inside a
+ * sublink is one that this walk does not see
+ */
+static bool
+gp_slice_join_share_path(Query *level, GpJoinTable *table, List **path)
+{
+	ListCell   *lc;
+
+	*path = NIL;
+	foreach(lc, level->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		List	   *below;
+
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL ||
+			rte->subquery == level)
+			continue;
+		if (rte->subquery == table->query)
+		{
+			*path = list_make1(rte->subquery);
+			return true;
+		}
+		if (gp_slice_join_share_path(rte->subquery, table, &below))
+		{
+			*path = lcons(rte->subquery, below);
+			return true;
+		}
+	}
+	foreach(lc, level->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+		List	   *below;
+
+		if (cte->cterecursive || !IsA(cte->ctequery, Query))
+			continue;
+		if ((Query *) cte->ctequery == table->query)
+		{
+			*path = list_make1(cte->ctequery);
+			return true;
+		}
+		if (gp_slice_join_share_path((Query *) cte->ctequery, table, &below))
+		{
+			*path = lcons(cte->ctequery, below);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether a table that stays on its segments reads its rows whole there.
+ * A table of the outer level does, and so does a replicated one.  A table
+ * inside a derived table reads them through the levels of the derived
+ * tables above it, and a segment must not answer one of them from its
+ * share alone:
+ *
+ * a level that cuts its rows, with a limit, an offset, a window, a
+ * distinct, a grouping set or a set operation, answers from all the rows
+ * of the table, and the share of one segment answers wrong;
+ *
+ * a derived table of a join of two tables that groups its rows by other
+ * columns than the whole key of the table answers each group over every
+ * segment, when no condition of the join pairs a plain grouping column
+ * of the table with a column of the other table.  The other table comes
+ * to the segments whole or by its own hash, and meets the parts of a
+ * group there, one by one.
+ *
+ * Such a table must move whole instead, and the join answers on one
+ * segment or on the coordinator.  A derived table that groups its rows
+ * inside a join of more tables keeps the placement that the machinery of
+ * that join gives it: this check leaves it there.
+ */
+static bool
+gp_slice_join_reads_share(Query *original, GpJoinTable *table, List *tables,
+						  List *conds, bool grouped)
+{
+	List	   *path;
+	ListCell   *lc;
+
+	if (table->depth == 0 || table->policy.replicated || table->synthetic)
+		return true;
+
+	/* A table inside a sublink has a placement of its own, and stays as it was */
+	if (!gp_slice_join_share_path(original, table, &path))
+		return true;
+
+	foreach(lc, path)
+	{
+		Query	   *level = lfirst(lc);
+
+		if (gp_slice_join_level_cuts(level))
+			return false;
+		if (!grouped || !level->hasAggs || level != table->query)
+			continue;
+		if (gp_slice_join_groups_whole(level, table) ||
+			gp_slice_derived_pairs(table, original, tables, conds) != NIL)
+			continue;
+		return false;
+	}
+	return true;
+}
+
 static bool
 gp_slice_join_motion(Query *original, List *tables, List *conds,
 					 bool *single_segment, GpJoinTable **agg_stay,
@@ -13019,6 +13170,9 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 
 			if (move == stay || move->policy.replicated)
 				continue;
+			if (!gp_slice_join_reads_share(original, stay,
+										   tables, conds, true))
+				return false;
 			if (!gp_slice_redistribute_rte(original, stay, move, true, 0, 0))
 				return false;
 		}
@@ -13152,13 +13306,31 @@ gp_slice_join_motion(Query *original, List *tables, List *conds,
 			double		other_rows;
 
 			if (gp_slice_join_rows(original, stay, &rows) &&
-				gp_slice_join_rows(original, move, &other_rows) && rows < other_rows)
+				gp_slice_join_rows(original, move, &other_rows) && rows < other_rows &&
+				gp_slice_join_reads_share(original, lsecond(tables),
+										  tables, conds, true))
 			{
 				stay = lsecond(tables);
 				move = linitial(tables);
 			}
 		}
 		*agg_stay = stay;
+	}
+
+	/*
+	 * The tables that stay read their rows on their segments alone, beside
+	 * the tables that move.  A table of a derived table that cuts or
+	 * groups its rows cannot: the join then answers on one segment, or on
+	 * the coordinator
+	 */
+	foreach(lc, tables)
+	{
+		GpJoinTable *table = lfirst(lc);
+
+		if (!table->policy.replicated && table->depth > 0 &&
+			!gp_slice_join_reads_share(original, table, tables, conds,
+									   table == stay && !multiway))
+			return false;
 	}
 	switch (jointype)
 	{
