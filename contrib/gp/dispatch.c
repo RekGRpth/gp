@@ -87,7 +87,6 @@ typedef struct GpConnection
 								 * nothing has written yet */
 	bool		in_xact;		/* in a transaction of the coordinator */
 	bool		prepared;		/* has prepared the transaction as gid */
-	bool		one_phase;		/* commits with the coordinator, alone */
 	char	   *settings;		/* settings sent, "name\0value\0" pairs */
 	int			settings_len;	/* -1 if unknown after a rollback */
 } GpConnection;
@@ -189,15 +188,11 @@ typedef struct GpDtxStatement
 static List *dtx_statements = NIL;
 static ExecutorEnd_hook_type prev_executor_end = NULL;
 
-/* The transaction has a segment that commits with it, alone */
-static bool one_phase_any = false;
-
 /* How gp_connections_finish() picks the connections to talk to */
 enum
 {
 	GP_FINISH_IN_XACT,
 	GP_FINISH_PREPARED,
-	GP_FINISH_ONE_PHASE,
 };
 
 static void gp_dispatch_shmem_request(void *arg);
@@ -291,8 +286,6 @@ gp_finish_selects(const GpConnection *entry, int which)
 			return entry->in_xact;
 		case GP_FINISH_PREPARED:
 			return entry->prepared;
-		case GP_FINISH_ONE_PHASE:
-			return entry->one_phase;
 	}
 	return false;
 }
@@ -325,7 +318,6 @@ gp_connections_finish(const char *command, int which)
 		entry->in_xact = false;
 		entry->xact_pin = false;
 		entry->prepared = false;
-		entry->one_phase = false;
 
 		/* Settings sent in a rolled back transaction are gone */
 		if (which == GP_FINISH_IN_XACT && strcmp(command, "ROLLBACK") == 0)
@@ -356,8 +348,6 @@ gp_connections_finish(const char *command, int which)
 					which == GP_FINISH_PREPARED ?
 					errhint("The transaction stays prepared on the segment; run %s there.",
 							command) :
-					which == GP_FINISH_ONE_PHASE ?
-					errhint("The segment rolled back, and the rows of the transaction may be lost; run the command again.") :
 					0);
 			if (PQstatus(entry->conn) != CONNECTION_OK)
 				gp_connection_close(entry);
@@ -453,20 +443,6 @@ gp_connections_prepare(void)
 	}
 	if (n == 0)
 		return;
-
-	/*
-	 * A transaction that wrote one segment alone needs no GID: the
-	 * segment commits with the coordinator, in one phase.  A segment
-	 * lost in that moment rolls back rather than stay prepared, and the
-	 * rows may be lost with a warning.
-	 */
-	if (n == 1)
-	{
-		entries[0]->in_xact = false;
-		entries[0]->one_phase = true;
-		one_phase_any = true;
-		return;
-	}
 
 	prepared_any = true;
 	snprintf(gid, sizeof(gid), "gp_" UINT64_FORMAT,
@@ -1537,7 +1513,7 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 						errdetail("A subtransaction that sent DDL to the segments was rolled back, or a connection to a segment was closed."),
 						errhint("Roll back the whole transaction."));
 			gp_connections_prepare();
-			if (prepared_any || one_phase_any)
+			if (prepared_any)
 			{
 				/*
 				 * The distributed snapshot: from the moment the gate is
@@ -1550,8 +1526,7 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 				 */
 				gp_dtx_exclusive_enter();
 				dtx_held = true;
-				if (prepared_any)
-					INJECTION_POINT("gp-after-prepare-transaction", NULL);
+				INJECTION_POINT("gp-after-prepare-transaction", NULL);
 			}
 			break;
 		case XACT_EVENT_PRE_PREPARE:
@@ -1570,11 +1545,6 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 											   quote_literal_cstr(gid)),
 									  GP_FINISH_PREPARED);
 			}
-			if (one_phase_any)
-			{
-				INJECTION_POINT("gp-before-one-phase-commit", NULL);
-				gp_connections_finish("COMMIT", GP_FINISH_ONE_PHASE);
-			}
 			if (dtx_held)
 			{
 				gp_dtx_exclusive_exit();
@@ -1585,8 +1555,6 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 		case XACT_EVENT_PARALLEL_ABORT:
 			gp_connections_abort();
 			gp_connections_finish("ROLLBACK", GP_FINISH_IN_XACT);
-			/* A commit that failed after its prepare may have one of these */
-			gp_connections_finish("ROLLBACK", GP_FINISH_ONE_PHASE);
 			if (prepared_any)
 				gp_connections_finish(psprintf("ROLLBACK PREPARED %s",
 											   quote_literal_cstr(gid)),
@@ -1610,7 +1578,6 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 		subxact_marks = NIL;
 		diverged = false;
 		prepared_any = false;
-		one_phase_any = false;
 		copy_segments = NULL;
 		copy_nsegments = 0;
 		gp_dtx_statements_exit(false);
@@ -1836,7 +1803,6 @@ gp_connection_try_open(const GpSegment *segment, const char **message)
 	entry->xact_pin = false;
 	entry->in_xact = false;
 	entry->prepared = false;
-	entry->one_phase = false;
 	entry->settings = NULL;
 	entry->settings_len = 0;
 	return entry;

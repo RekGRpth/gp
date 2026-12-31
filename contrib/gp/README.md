@@ -229,10 +229,10 @@ snapshot that the old one exported, and the new one takes the writes. The
 old transactions stay open to the end, for the motions that come later,
 and roll back with it.
 
-A transaction that wrote one segment alone ends with a plain `COMMIT`
-there, with no prepared transaction: a segment lost in that moment rolls
-back rather than stay prepared, and the coordinator warns that its rows
-may be lost.
+A transaction that wrote one segment alone prepares there as well.  A
+segment lost before it hears `COMMIT PREPARED` keeps the transaction
+prepared, and the worker of the coordinator commits it when the segment
+is back.
 
 A segment lost between the commit of the coordinator and `COMMIT PREPARED`
 keeps its transaction prepared, holding its locks, and the coordinator
@@ -429,7 +429,8 @@ segments.
 
 The rows of UPDATE and DELETE are on the segments, and the statement runs
 there, over its own rows, in the transaction of the coordinator, under the
-two-phase commit; one segment that wrote alone commits in one phase.  The
+two-phase commit, a transaction that wrote one segment alone among them.
+The
 plan of the coordinator goes away, and a custom scan, `GpDml`, sends the
 statement to the segments on the first call, and answers with the sum of
 their counts of rows.  The coordinator takes an exclusive lock on the table
@@ -885,7 +886,7 @@ and the dispatch counters.
 | `018_gather.pl` | `SELECT` from distributed tables against the same rows in ordinary tables: aggregates, joins, windows, rescans, replicated and partitioned tables, types, own writes, privileges, what is refused |
 | `019_default_distribution.pl` | `gp.default_distribution`: the key of a new table, partitions, temporary tables, `CREATE TABLE AS`, `SELECT INTO`, a database's setting |
 | `020_dtx_snapshot.pl` | The lock of the distributed snapshot: a reader waits out a commit stopped between its prepare and `COMMIT PREPARED`; writers and readers together keep every transaction whole |
-| `021_one_phase.pl` | A transaction that wrote one segment commits there in one phase; a segment lost in the window rolls back and its rows are lost with a warning |
+| `021_two_phase.pl` | Every transaction that wrote on the segments prepares there first, one that wrote one segment alone too; a segment lost before `COMMIT PREPARED` keeps the transaction, and the worker commits it when the segment is back |
 | `022_unique_key.pl` | Unique indexes of a distributed table must include the whole key of the distribution; equal keys stay on one segment, and its index tells them apart |
 | `023_update_delete.pl` | `UPDATE` and `DELETE` run on the segments: distributed and replicated tables, rollbacks, a second writer waiting out the first, what is refused |
 | `024_recovery.pl` | The recovery worker of the coordinator: a segment lost during `COMMIT PREPARED` has its transaction committed, a coordinator lost between the prepare and its commit has it rolled back on the segments |
@@ -941,7 +942,7 @@ by the patch and `contrib/gp`.
    segments whose rows pass; next are stable functions of time on the
    coordinator and a comparison with a vanilla server.
 4. **Distributed transactions and DML** — done: two-phase commit of all
-   writes, and one phase for a transaction that wrote one segment;
+   writes of any number of segments, and no commit in one phase;
    distributed snapshots; `UPDATE` and `DELETE` on the segments; unique
    indexes made to include the key of the distribution; and the recovery
    worker that resolves the transactions lost segments keep prepared.
