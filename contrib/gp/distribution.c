@@ -212,6 +212,20 @@ gp_self_segment(PG_FUNCTION_ARGS)
 }
 
 /*
+ * The ownership of the buckets of one map on one segment, built once for
+ * the rows of a query: the condition runs for every row of a gather, and
+ * the map of a group names a thousand buckets
+ */
+typedef struct GpRowOwned
+{
+	const ArrayType *map;		/* the map the ownership comes from */
+	int			nbuckets;		/* buckets in the map */
+	int			capacity;		/* buckets that fit in the array below */
+	int32		self;			/* the segment the ownership answers for */
+	bool	   *owned;			/* per bucket: the segment owns it */
+} GpRowOwned;
+
+/*
  * Whether the segment that runs the query owns the row: the bucket of
  * the key, by the map of the group that rides in the query, names it.
  * The ownership conditions of the gathered rows run by it
@@ -224,11 +238,10 @@ gp_row_owned(PG_FUNCTION_ARGS)
 	Datum	   *args;
 	Oid		   *types;
 	bool	   *nulls;
-	Datum	   *mapvals;
-	bool	   *mapnulls;
 	int			nargs;
-	int			nmap;
 	int			bucket;
+	int32		self = gp_self_segment_value();
+	GpRowOwned *state = fcinfo->flinfo->fn_extra;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_NARGS() < 3)
 		PG_RETURN_BOOL(false);
@@ -238,13 +251,45 @@ gp_row_owned(PG_FUNCTION_ARGS)
 				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				errmsg("number of buckets must be positive"));
 	map = PG_GETARG_ARRAYTYPE_P(1);
-	deconstruct_array(map, INT4OID, sizeof(int32), true, 'i',
-					  &mapvals, &mapnulls, &nmap);
-	if (nmap != nbuckets)
-		ereport(ERROR,
-				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				errmsg("the map has %d buckets, %d are named", nmap,
-					   nbuckets));
+
+	/*
+	 * The map of the query is a constant: its ownership is built at the
+	 * first row and answers every row after it
+	 */
+	if (state == NULL)
+	{
+		state = MemoryContextAllocZero(fcinfo->flinfo->fn_mcxt,
+									   sizeof(GpRowOwned));
+		fcinfo->flinfo->fn_extra = state;
+	}
+	if (state->map != map || state->nbuckets != nbuckets || state->self != self)
+	{
+		Datum	   *mapvals;
+		bool	   *mapnulls;
+		int			nmap;
+
+		deconstruct_array(map, INT4OID, sizeof(int32), true, 'i',
+						  &mapvals, &mapnulls, &nmap);
+		if (nmap != nbuckets)
+			ereport(ERROR,
+					errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					errmsg("the map has %d buckets, %d are named", nmap,
+						   nbuckets));
+		if (state->capacity < nbuckets)
+		{
+			state->owned = MemoryContextAllocZero(fcinfo->flinfo->fn_mcxt,
+												  sizeof(bool) * nbuckets);
+			state->capacity = nbuckets;
+		}
+		else
+			memset(state->owned, 0, sizeof(bool) * nbuckets);
+		for (int i = 0; i < nbuckets; i++)
+			state->owned[i] = !mapnulls[i] &&
+				DatumGetInt32(mapvals[i]) == self;
+		state->map = map;
+		state->nbuckets = nbuckets;
+		state->self = self;
+	}
 
 	nargs = extract_variadic_args(fcinfo, 2, true, &args, &types, &nulls);
 	if (nargs < 1)
@@ -254,9 +299,9 @@ gp_row_owned(PG_FUNCTION_ARGS)
 
 	bucket = gp_key_bucket(nbuckets, nargs, args, nulls, types,
 						   PG_GET_COLLATION());
-	if (bucket < 0 || bucket >= nmap || mapnulls[bucket])
+	if (bucket < 0 || bucket >= nbuckets || !state->owned[bucket])
 		PG_RETURN_BOOL(false);
-	PG_RETURN_BOOL(DatumGetInt32(mapvals[bucket]) == gp_self_segment_value());
+	PG_RETURN_BOOL(true);
 }
 
 Datum

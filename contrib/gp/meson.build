@@ -151,6 +151,7 @@ tests += {
       't/088_gate_dml.pl',
       't/089_derived_stay.pl',
       't/090_gather_empty.pl',
+      't/091_row_owned.pl',
     ],
   },
 }
