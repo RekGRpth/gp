@@ -260,6 +260,8 @@ gp_gather_load_libpq(GpGatherState *state)
 				state->nstores++;
 			else
 			{
+				/* An empty store has no slot to peek from either */
+				ExecDropSingleTupleTableSlot(state->peeks[state->nstores]);
 				tuplestore_end(state->stores[state->nstores]);
 				state->stores[state->nstores] = NULL;
 			}
