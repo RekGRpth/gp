@@ -56,6 +56,7 @@ like(run("EXPLAIN (COSTS off) $load"), qr/Motion: true/,
 	'the rows of the load move between the segments');
 
 # A commit beside the load
+my $load_started = time();
 my $writer = $coordinator->background_psql('postgres', on_error_stop => 1);
 $writer->query_until(qr/start/,
 	"\\echo start\n$load;\n\\echo loaded\n");
@@ -71,10 +72,17 @@ sleep(0.2);
 my $started = time();
 run("INSERT INTO src VALUES ($late, 0)");
 my $took = time() - $started;
-cmp_ok($took, '<', 3, sprintf('a commit answers beside the load (%.1f s)', $took));
 is(loads(), 1, 'and the load went on all the while');
 
 my $answer = $writer->query_until(qr/loaded/, '');
+my $load_time = time() - $load_started;
+
+# The commit must answer long before the load ends.  Half of the load is
+# the bound on every machine: a slow one makes the commit slow as well,
+# and a load that holds the commit makes it wait for the whole load
+cmp_ok($took, '<', $load_time / 2,
+	sprintf('a commit answers beside the load (the commit took %.1f s, the load %.1f s)',
+		$took, $load_time));
 unlike($answer, qr/ERROR/, 'and nothing stopped the load');
 is(run('SELECT count(*) FROM dst'), "$rows",
 	'the load read the state of its start: the row of the commit is not in it');
