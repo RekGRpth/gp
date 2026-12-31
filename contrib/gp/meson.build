@@ -150,6 +150,7 @@ tests += {
       't/087_gate_xact.pl',
       't/088_gate_dml.pl',
       't/089_derived_stay.pl',
+      't/090_gather_empty.pl',
     ],
   },
 }
