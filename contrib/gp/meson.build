@@ -153,6 +153,7 @@ tests += {
       't/090_gather_empty.pl',
       't/091_row_owned.pl',
       't/092_write_xact.pl',
+      't/093_copy_to.pl',
     ],
   },
 }
