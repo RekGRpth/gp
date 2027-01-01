@@ -398,6 +398,18 @@ A failure of a row on a segment, or in the input, fails the statement
 everywhere.  The hook does not call the hooks that were set before it for
 such a `COPY`.
 
+### COPY out of a distributed table
+
+`COPY … TO` of a distributed table reads its rows from the segments.  A
+`COPY` of a table alone reads the copy of the table on the coordinator, and
+that copy holds no row of a distributed table, so the extension turns the
+statement into a `COPY` of a `SELECT` of the table before the server runs
+it.  The columns, the format and the privilege are those of the `COPY`.
+`pg_dump` copies every table through `COPY`, so a dump holds every row of
+the distributed tables.  The dump keeps no distribution: a restored table
+takes the distribution that the database gives to its new tables, so set
+`gp.default_distribution = first_column` in the database you restore into.
+
 ### INSERT into distributed tables (`insert.c`, `route.c`)
 
 The planner hook takes the plan of an `INSERT` into a distributed table

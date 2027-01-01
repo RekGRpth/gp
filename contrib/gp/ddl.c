@@ -42,6 +42,7 @@
 
 #include "access/genam.h"
 #include "access/relation.h"
+#include "access/table.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am_d.h"
@@ -1155,6 +1156,77 @@ gp_create_table_as(PlannedStmt *pstmt, const char *queryString,
 	return true;
 }
 
+/*
+ * COPY of a distributed table to a file or to the client reads the rows
+ * where they are, on the segments.  A COPY of a table reads the table of
+ * the coordinator alone, and the copy of a distributed table there holds
+ * no row of it: the statement becomes a COPY of a query, which the planner
+ * answers with a gather.  pg_dump copies every table this way.  The copy
+ * of a replicated table is on the coordinator, and a COPY of it stays as
+ * it is
+ */
+static bool
+gp_copy_to_query(CopyStmt *stmt)
+{
+	RangeVar   *from;
+	SelectStmt *select;
+	Relation	relation;
+	GpPolicy	policy;
+
+	if (stmt->is_from || stmt->relation == NULL || stmt->query != NULL)
+		return false;
+	relation = table_openrv(stmt->relation, AccessShareLock);
+	if (relation->rd_rel->relkind != RELKIND_RELATION ||
+		!gp_policy_get(RelationGetRelid(relation), &policy) ||
+		policy.replicated)
+	{
+		table_close(relation, AccessShareLock);
+		return false;
+	}
+
+	/* The lock stays: the query takes it again */
+	table_close(relation, NoLock);
+
+	/* COPY reads the table alone, without the tables that inherit it */
+	from = makeNode(RangeVar);
+	*from = *stmt->relation;
+	from->inh = false;
+	select = makeNode(SelectStmt);
+	select->fromClause = list_make1(from);
+	if (stmt->attlist == NIL)
+	{
+		ColumnRef  *star = makeNode(ColumnRef);
+		ResTarget  *target = makeNode(ResTarget);
+
+		star->fields = list_make1(makeNode(A_Star));
+		star->location = -1;
+		target->val = (Node *) star;
+		target->location = -1;
+		select->targetList = list_make1(target);
+	}
+	else
+	{
+		ListCell   *lc;
+
+		foreach(lc, stmt->attlist)
+		{
+			ColumnRef  *column = makeNode(ColumnRef);
+			ResTarget  *target = makeNode(ResTarget);
+
+			column->fields = list_make1(lfirst(lc));
+			column->location = -1;
+			target->val = (Node *) column;
+			target->location = -1;
+			select->targetList = lappend(select->targetList, target);
+		}
+	}
+	select->whereClause = stmt->whereClause;
+	stmt->whereClause = NULL;
+	stmt->relation = NULL;
+	stmt->query = (Node *) select;
+	return true;
+}
+
 static void
 gp_process_utility(PlannedStmt *pstmt, const char *queryString,
 				   bool readOnlyTree, ProcessUtilityContext context,
@@ -1170,6 +1242,29 @@ gp_process_utility(PlannedStmt *pstmt, const char *queryString,
 
 	/* The tables the cluster has changed past the threshold, analyzed */
 	gp_autoanalyze_check();
+
+	/*
+	 * COPY of a distributed table out reads the segments.  The tree of a
+	 * statement that came from a plan cache must not change: the statement
+	 * runs on a copy of it
+	 */
+	if (IsA(parsetree, CopyStmt) && dispatch_depth == 0 && IsUnderPostmaster &&
+		!((CopyStmt *) parsetree)->is_from)
+	{
+		CopyStmt  *copy = readOnlyTree ?
+			copyObject((CopyStmt *) parsetree) : (CopyStmt *) parsetree;
+
+		if (gp_copy_to_query(copy))
+		{
+			if (readOnlyTree)
+			{
+				pstmt = copyObject(pstmt);
+				pstmt->utilityStmt = (Node *) copy;
+				parsetree = pstmt->utilityStmt;
+				readOnlyTree = false;
+			}
+		}
+	}
 
 	/* COPY into a distributed table goes to the segments instead */
 	if (IsA(parsetree, CopyStmt) && dispatch_depth == 0 && IsUnderPostmaster &&
