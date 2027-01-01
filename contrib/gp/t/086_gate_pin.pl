@@ -66,31 +66,41 @@ $writer->query_until(qr/start/,
 );
 $writer->query_until(qr/written/, '');
 my $took = time() - $started;
-cmp_ok($took, '<', 3, sprintf('a commit answers beside the long read (%.1f s)', $took));
+note(sprintf('the commit beside the long read took %.1f s', $took));
+is($coordinator->safe_psql('postgres',
+	"SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%pg_sleep(0.02)%'"),
+	1, 'and the long statement went on all the while');
 like($long->query_until(qr/^300$/m, ''), qr/^300$/m,
 	'and the read that started before it sees none of its rows');
 is(run('SELECT count(*) FROM t'), 330, 'the commit landed in t');
 is(run('SELECT count(*) FROM u'), 330, 'and in u');
 $writer->quit;
 
-# A statement reads t, waits two seconds, reads u.  A transaction that
-# writes both and commits in between shows in both of its halves or in none
+# A statement reads t, waits, reads u.  A transaction that writes both and
+# commits in between shows in both of its halves or in none.  The statement
+# waits for an advisory lock that a session of the test holds, not for a
+# fixed time: on a slow machine it still waits when the write comes
+my $holder = $coordinator->background_psql('postgres', on_error_stop => 1);
+$holder->query_until(qr/locked/,
+	"\\echo start\nSELECT pg_advisory_lock(7531);\n\\echo locked\n");
 for my $i (1 .. 3)
 {
 	my $base = 1000 + $i * 100;
 
 	$long = $coordinator->background_psql('postgres', on_error_stop => 1);
 	$long->query_until(qr/start/,
-		"\\echo start\nSELECT (SELECT count(*) + 0 * (SELECT count(pg_sleep(0.1)) FROM generate_series(1, 20)) FROM t WHERE a > 900), (SELECT count(*) FROM u WHERE a > 900);\n"
+		"\\echo start\nSELECT (SELECT count(*) + 0 * (SELECT count(pg_advisory_xact_lock(7531)) FROM generate_series(1, 1)) FROM t WHERE a > 900), (SELECT count(*) FROM u WHERE a > 900);\n"
 	);
 	$coordinator->poll_query_until('postgres',
-		"SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+		"SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'"
 	) or die 'the reading statement does not wait';
 	run("BEGIN;\nINSERT INTO t SELECT g + $base, 'x' || g FROM generate_series(1, 40) gs(g);\nINSERT INTO u SELECT g + $base, 'x' || g FROM generate_series(1, 40) gs(g);\nCOMMIT;"
 	);
+	$holder->query_until(qr/locked/, "SELECT pg_advisory_unlock(7531);\nSELECT pg_advisory_lock(7531);\n\\echo locked\n");
 	like($long->query_until(qr/^\d+\|\d+$/m, ''), qr/^(\d+)\|\1$/m,
 		"the two reads of one statement see the same state ($i)");
 }
+$holder->quit;
 is(run('SELECT count(*) FROM t'), 450, 'the writes of the three rounds landed');
 is(run('SELECT count(*) FROM u'), 450, 'in both tables');
 

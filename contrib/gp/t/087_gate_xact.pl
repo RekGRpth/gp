@@ -54,21 +54,24 @@ $open->query_until(qr/open/,
 	. "SELECT pg_sleep(6);\n"
 	. "\\echo open\n");
 
-# A write of two tables over several segments commits beside it.  The
-# write gives up after five seconds: a transaction that held the gate
-# would hold the commit, and the write with it, for good
+# A write of two tables over several segments commits beside it, while
+# the open transaction still sleeps: a transaction that held the gate
+# would hold the commit to the end of its sleep
 sleep(1);
 my $writer = $coordinator->background_psql('postgres', on_error_stop => 0);
 my $started = time();
 $writer->query_until(qr/start/,
-	"\\echo start\nSET statement_timeout = '5s';\nBEGIN;\n"
+	"\\echo start\nBEGIN;\n"
 	. "INSERT INTO t SELECT g + 1000, 'w' || g FROM generate_series(1, 30) gs(g);\n"
 	. "INSERT INTO u SELECT g + 1000, 'w' || g FROM generate_series(1, 30) gs(g);\n"
 	. "INSERT INTO w SELECT g + 1000, 0 FROM generate_series(1, 30) gs(g);\n"
 	. "COMMIT;\n\\echo written\n");
 $writer->query_until(qr/written/, '');
 my $took = time() - $started;
-cmp_ok($took, '<', 3, sprintf('a commit answers beside an open transaction with a transaction snapshot (%.1f s)', $took));
+note(sprintf('the commit beside the open transaction took %.1f s', $took));
+is($coordinator->safe_psql('postgres',
+	"SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND wait_event = 'PgSleep'"),
+	1, 'a commit answers beside an open transaction with a transaction snapshot');
 unlike($writer->{stderr}, qr/ERROR/, 'and nothing stopped the commit');
 
 # The open transaction goes on: each of its statements reads the BEGIN
