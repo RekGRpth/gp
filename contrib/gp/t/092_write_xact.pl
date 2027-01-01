@@ -56,23 +56,25 @@ is(run('SELECT count(*) FROM t'), $rows + 1, 'the write of the block commits');
 # that come after it: on the segments, in a motion, and on the coordinator
 {
 	my $session = $coordinator->background_psql('postgres', on_error_stop => 1);
-	$session->query_until(qr/wrote/,
-		"\\echo start\nBEGIN;\nINSERT INTO u VALUES ($rows + 1, 'own');\n\\echo wrote\n");
+	$session->query_until(qr/^WROTE1\R/m,
+		"\\echo start\nBEGIN;\nINSERT INTO u VALUES ($rows + 1, 'own');\n\\echo WROTE1\n");
 	run("INSERT INTO t VALUES ($rows + 2, 'other');"
 		. "INSERT INTO l VALUES ($rows + 2);");
 
 	# t has the row of the block and u the own write, both with the same
 	# key, and l has no row of the other session
+	# The markers must not be words of the answer, as the level of the
+	# transaction: the wait ends at the first line that matches
 	my $expect = join '\\R', ($rows + 1, $rows + 1, $rows, $rows + 1);
-	my $answer = $session->query_until(qr/read/, ''
+	my $answer = $session->query_until(qr/^STATEREAD\R/m, ''
 		. "SELECT count(*) FROM t;\n"
 		. "SELECT count(*) FROM t JOIN u ON t.a = u.a;\n"
 		. "SELECT count(*) FROM l;\n"
 		. "SELECT count(*) FROM u;\n"
 		. "SHOW transaction_isolation;\n"
-		. "\\echo read\n");
+		. "\\echo STATEREAD\n");
 	like($answer,
-		qr/^$expect\Rrepeatable read\Rread$/,
+		qr/^$expect\Rrepeatable read\RSTATEREAD\R$/m,
 		'a read after a write sees the state of the write, and no commit after it');
 	$session->query('COMMIT');
 	$session->quit;
