@@ -147,6 +147,10 @@ static bool dtx_xact_pinned = false;
  * the transactions there */
 static bool dtx_xact_counted = false;
 
+/* The snapshot of the coordinator of a writing transaction, on the owner of
+ * the transaction: the vacuum waits for it as for any registered snapshot */
+static Snapshot dtx_xact_registered = NULL;
+
 /* Whether a motion exported the snapshots of the transactions that the BEGIN
  * of the coordinator started: from then on those transactions read only, and
  * a write goes to new ones */
@@ -973,17 +977,19 @@ gp_dtx_statement_pin(GpDtxStatement *statement)
 
 /*
  * Pin the state of the cluster for a transaction with a transaction
- * snapshot, and leave the gate.  The connections of the session start a
- * transaction of that isolation on every segment while the BEGIN of the
- * coordinator is a reader of the gate, and the first statement of each
- * takes its snapshot; the coordinator takes its own snapshot there too.
- * The transactions stay open to the end of the coordinator's, so every
- * statement of the transaction reads the state of its BEGIN, and a
- * transaction that only reads, or waits between its statements, holds
- * back no commit and no statement of another session
+ * snapshot, and leave the gate to the caller.  The connections of the
+ * session start a transaction of that isolation on every segment while
+ * the coordinator is a reader of the gate, and the first statement of
+ * each takes its snapshot.  The transactions stay open to the end of the
+ * coordinator's, so every statement of the transaction reads the state of
+ * the pin, and a transaction that only reads, or waits between its
+ * statements, holds back no commit and no statement of another session.
+ * With writing, the transactions are REPEATABLE READ whatever the level
+ * of the coordinator was: a transaction of READ COMMITTED takes its
+ * transaction snapshot when it first writes
  */
 static void
-gp_dtx_xact_pin(void)
+gp_dtx_xact_pin(bool writing)
 {
 	GpSegment  *segments;
 	GpConnection **entries;
@@ -1039,7 +1045,9 @@ gp_dtx_xact_pin(void)
 	{
 		if (entries[i]->in_xact)
 			continue;
-		commands[i] = gp_xact_begin_str();
+		commands[i] = writing ?
+			"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1" :
+			gp_xact_begin_str();
 		entries[i]->in_xact = true;
 	}
 	results = gp_dispatch_wait(entries, n, commands);
@@ -1289,10 +1297,11 @@ gp_dtx_statement_start(EState *estate)
 
 /*
  * A statement that reads the segments pins the state of the cluster where
- * it can, and leaves the gate at once.  In a transaction with a
- * transaction snapshot, or one that sent a write to the segments, the
- * remote transactions take their snapshots their own way: there the
- * statement stays a reader of the gate to its end.  The paths that read
+ * it can, and leaves the gate at once.  A statement of a transaction with
+ * a transaction snapshot reads the transactions that keep it, and needs
+ * neither a pin nor the gate.  A statement of a transaction that reached
+ * the segments before it took one, a broken segment among them, stays a
+ * reader of the gate to its end.  The paths that read
  * the segments are never parallel safe, so the leader of a parallel plan
  * pins for the whole statement, and a worker reads nothing there
  */
@@ -1460,7 +1469,61 @@ gp_dtx_xact_snapshot(void)
 	gp_dtx_read_enter();
 	PG_TRY();
 	{
-		gp_dtx_xact_pin();
+		gp_dtx_xact_pin(false);
+	}
+	PG_CATCH();
+	{
+		gp_dtx_read_exit();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	dtx_xact_pinned = true;
+	gp_dtx_read_exit();
+}
+
+/*
+ * A transaction of READ COMMITTED takes a transaction snapshot when it
+ * sends its first command to the segments inside a block.  The segments
+ * start a REPEATABLE READ transaction under the gate, and the coordinator
+ * takes its snapshot under the same gate and turns into a transaction of
+ * REPEATABLE READ from that moment: every later statement of it reads
+ * that state on the segments and on the coordinator, whatever the others
+ * commit, and needs the gate no more.  Before, a read after a write of
+ * the transaction held the gate to its end, and a commit beside a long
+ * read waited for the read.
+ *
+ * The snapshot manager of the server answers the snapshot of a
+ * transaction of REPEATABLE READ from one structure, and takes it again
+ * only in READ COMMITTED: the snapshot of the coordinator is taken here,
+ * under the gate, and the level of the transaction changes after it.  The
+ * statement that writes registered a copy of an older snapshot of its
+ * own: it reads through that copy, the way a statement of READ COMMITTED
+ * does.
+ *
+ * A statement outside a block is one transaction alone: it keeps the
+ * snapshot of its statement.  A transaction that reached the segments
+ * before keeps the way it began
+ */
+static void
+gp_dtx_write_pin(void)
+{
+	MemoryContext oldcontext;
+
+	if (dtx_xact_pinned || ndispatched > 0 || !IsTransactionBlock() ||
+		IsolationUsesXactSnapshot() || gp_role != GP_ROLE_COORDINATOR)
+		return;
+
+	gp_dtx_read_enter();
+	PG_TRY();
+	{
+		gp_dtx_xact_pin(true);
+
+		/* The snapshot lives on the owner of the transaction */
+		oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+		dtx_xact_registered = RegisterSnapshotOnOwner(GetTransactionSnapshot(),
+													  TopTransactionResourceOwner);
+		MemoryContextSwitchTo(oldcontext);
+		XactIsoLevel = XACT_REPEATABLE_READ;
 	}
 	PG_CATCH();
 	{
@@ -1475,6 +1538,13 @@ gp_dtx_xact_snapshot(void)
 static void
 gp_dtx_xact_release(void)
 {
+	/* The transaction ends: its snapshot goes before the owner of it does */
+	if (dtx_xact_registered != NULL)
+	{
+		UnregisterSnapshotFromOwner(dtx_xact_registered,
+									TopTransactionResourceOwner);
+		dtx_xact_registered = NULL;
+	}
 	dtx_xact_pinned = false;
 }
 
@@ -1585,6 +1655,7 @@ gp_connections_xact_callback(XactEvent event, void *arg)
 		gp_xact_keepers_free();
 		dtx_xact_pinned = false;
 		dtx_xact_counted = false;
+		dtx_xact_registered = NULL;
 		dtx_gate_inside = 0;
 
 	}
@@ -2290,6 +2361,7 @@ gp_dispatch_xact_rows_impl(const char *sql, uint64 *rows, bool user_dml,
 	if (user_dml)
 		gp_dtx_require_xact_snapshot();
 	gp_pins_yield();
+	gp_dtx_write_pin();
 	gp_xact_writers();
 	nsegments = gp_connections_ready(&segments, &entries, 0);
 	commands = palloc_array(char *, nsegments);
@@ -2368,6 +2440,7 @@ gp_copy_open(const char *sql, int only, GpSegment **segments)
 	gp_dispatches_bump();
 	gp_dtx_require_xact_snapshot();
 	gp_pins_yield();
+	gp_dtx_write_pin();
 	gp_xact_writers();
 	nsegments = gp_connections_ready(segments, &entries, only);
 	commands = palloc_array(char *, nsegments);
@@ -3107,7 +3180,12 @@ gp_exec_on_all(PG_FUNCTION_ARGS)
 
 	commands = palloc_array(char *, nsegments);
 	for (int i = 0; i < nsegments; i++)
+	{
+		/* In the transaction of a segment the command writes in it */
+		if (entries[i]->in_xact)
+			entries[i]->xact_pin = false;
 		commands[i] = sql;
+	}
 	results = gp_dispatch(segments, entries, nsegments, commands, NULL);
 
 	for (int i = 0; i < nsegments; i++)

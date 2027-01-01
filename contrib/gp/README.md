@@ -195,8 +195,8 @@ the lock and reads through these transactions until `ExecutorEnd`: a long
 query holds back no commit and no statement of another session, and sees
 one state of the cluster from its first row to its last.  A segment that
 does not answer stays out: a query that reads none of its rows goes on.  A
-write of the same transaction ends these transactions first, and the query
-keeps the lock for the reads it still makes.  A parallel plan changes
+write of the same transaction ends these transactions first: the transaction
+takes a transaction snapshot there, see below.  A parallel plan changes
 nothing: the paths that read the segments are not parallel safe, so its
 leader pins and its workers read nothing there.
 
@@ -205,7 +205,8 @@ the same way when no statement of its transaction wrote before it. The
 segments start a transaction with the snapshots of the load and nothing
 else, the load leaves the lock before its own command runs, and every
 reader of the load reads through these snapshots. In a transaction that
-wrote before, the load runs as one command and keeps the lock to its end.
+wrote before, the load runs as one command, in the transactions that keep
+the snapshot of the transaction.
 
 A transaction with a transaction snapshot, `REPEATABLE READ` or
 `SERIALIZABLE`, pins the state of the cluster at its explicit `BEGIN` the
@@ -220,6 +221,22 @@ and a snapshot that stays open on every segment to the end.  Before the
 coordinator commits, the transactions that nothing wrote on roll back: a
 transaction that only read has nothing to commit, so it takes neither a
 prepare nor the lock.
+
+A transaction of `READ COMMITTED` takes a transaction snapshot when it
+first sends a command to the segments inside a block.  The segments start a
+`REPEATABLE READ` transaction under the lock, the coordinator takes its own
+snapshot under the same lock and turns into a `REPEATABLE READ` transaction
+from that moment.  Every statement after the write reads that state on the
+segments and on the coordinator, and the transaction reports `repeatable
+read` from its first write on.  No statement of it holds the lock from
+then on: a read that comes after a write holds back no commit.  A
+statement outside a block is a transaction alone, and keeps the snapshot
+of its statement.  The transactions that update one table still run one
+at a time: a transaction holds the table from its first update to its
+end, and a second one takes its snapshot when its own update goes on.
+Across tables nothing holds a writer back: an update of a row that
+changed after the snapshot fails with `could not serialize access due to
+concurrent update`, as in any transaction of `REPEATABLE READ`.
 
 A motion makes these transactions export their snapshots for the readers
 that move rows. PostgreSQL refuses to prepare a transaction that exported
@@ -489,12 +506,12 @@ TRANSACTION` (or `SET TRANSACTION`) before distributed access.  That
 `BEGIN` pins the state of the cluster (see "DDL on the segments"), so a
 local snapshot and the remote ones cannot drift apart; an implicit
 transaction with that isolation is refused instead.  Remote transactions
-use the same isolation level.  Outside a write transaction
-the remote scans of one statement read through the transactions that keep
-its snapshots (see "DDL on the segments").  In one, they share a
-commit-exclusion lock until `ExecutorEnd`, so a distributed commit is
-visible everywhere or nowhere and cannot appear between two inputs of the
-statement.  A caught subtransaction restores those locks on its abort path.
+use the same isolation level.  The remote scans of a statement read
+through transactions that keep one snapshot (see "DDL on the segments"):
+outside a write transaction, that of the statement; in one, the
+transaction snapshot that the first write to the segments took.  A
+distributed commit is visible everywhere or nowhere and cannot appear
+between two inputs of a statement.
 `FOR UPDATE` and `TABLESAMPLE` on a
 distributed table are refused.  `TRUNCATE` goes to the segments with the other
 DDL.

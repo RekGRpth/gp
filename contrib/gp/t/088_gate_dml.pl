@@ -113,6 +113,19 @@ is(run("SELECT count(*) FROM dst WHERE a = $late"), 2,
 is(open_transactions(), '0 0 0',
 	'no transaction of it stays open on a segment');
 
+# The same load starts a block of READ COMMITTED: the transaction takes
+# its snapshot there, and the load runs in the transactions that keep it
+run('TRUNCATE dst');
+is(run("BEGIN; $load; SELECT count(*) FROM dst WHERE a = $late; SELECT count(*) FROM dst; COMMIT;"),
+	"1\n" . ($rows + 1),
+	'a load that moves rows starts a block of READ COMMITTED and commits');
+run('TRUNCATE dst');
+run("BEGIN; $load; ROLLBACK");
+is(run('SELECT count(*) FROM dst'), 0,
+	'and a block that rolls back after the load leaves nothing');
+is(open_transactions(), '0 0 0',
+	'no transaction of the block stays open on a segment');
+
 $_->stop foreach (@segments, $coordinator);
 
 done_testing();
