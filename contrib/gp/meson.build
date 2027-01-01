@@ -152,6 +152,7 @@ tests += {
       't/089_derived_stay.pl',
       't/090_gather_empty.pl',
       't/091_row_owned.pl',
+      't/092_write_xact.pl',
     ],
   },
 }
