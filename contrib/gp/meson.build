@@ -83,7 +83,7 @@ tests += {
       't/018_gather.pl',
       't/019_default_distribution.pl',
       't/020_dtx_snapshot.pl',
-      't/021_one_phase.pl',
+      't/021_two_phase.pl',
       't/022_unique_key.pl',
       't/023_update_delete.pl',
       't/024_recovery.pl',
